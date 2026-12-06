@@ -1,0 +1,213 @@
+//! `theseus`: the builder's command line.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+const USAGE: &str = "\
+theseus: static recompilation framework
+
+usage:
+  theseus disasm <image> [--func <hex addr>]   decoded instructions per function
+  theseus lift   <image> [--gir] [-o <file>]   GIR (--gir) or LLVM IR
+  theseus build  <image> -o <exe> [--work <dir>] [--cc <clang>] [--opt <level>]
+  theseus stats  <image>                       functions, instructions, unsupported words
+
+environment:
+  THESEUS_RUNTIME   runtime source folder (default: the repository's runtime/)
+";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let r = match args.first().map(String::as_str) {
+        Some("disasm") => disasm(&args[1..]),
+        Some("lift") => lift(&args[1..]),
+        Some("build") => build(&args[1..]),
+        Some("stats") => stats(&args[1..]),
+        _ => {
+            eprint!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("theseus: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+struct Args {
+    positional: Vec<String>,
+    opts: Vec<(String, Option<String>)>,
+}
+
+impl Args {
+    fn parse(args: &[String], with_value: &[&str]) -> Args {
+        let mut a = Args { positional: Vec::new(), opts: Vec::new() };
+        let mut i = 0;
+        while i < args.len() {
+            let s = &args[i];
+            if s.starts_with('-') {
+                if with_value.contains(&s.as_str()) {
+                    a.opts.push((s.clone(), args.get(i + 1).cloned()));
+                    i += 1;
+                } else {
+                    a.opts.push((s.clone(), None));
+                }
+            } else {
+                a.positional.push(s.clone());
+            }
+            i += 1;
+        }
+        a
+    }
+    fn flag(&self, n: &str) -> bool {
+        self.opts.iter().any(|(k, _)| k == n)
+    }
+    fn value(&self, n: &str) -> Option<&str> {
+        self.opts.iter().find(|(k, _)| k == n).and_then(|(_, v)| v.as_deref())
+    }
+}
+
+fn load(a: &Args) -> Result<(PathBuf, image::Image), String> {
+    let p = a.positional.first().ok_or("no image given")?;
+    let path = std::fs::canonicalize(p).map_err(|e| format!("{p}: {e}"))?;
+    let img = image::Image::load(&path).map_err(|e| e.to_string())?;
+    if img.machine != image::EM_AARCH64 {
+        return Err(format!("{}: only AArch64 images are supported so far", path.display()));
+    }
+    Ok((path, img))
+}
+
+fn parse_hex(s: &str) -> Result<u64, String> {
+    u64::from_str_radix(s.trim_start_matches("0x"), 16).map_err(|e| format!("{s}: {e}"))
+}
+
+fn disasm(args: &[String]) -> Result<(), String> {
+    let a = Args::parse(args, &["--func"]);
+    let (_, img) = load(&a)?;
+    let starts = a64::discover(&img, &[]);
+    let only = a.value("--func").map(parse_hex).transpose()?;
+    for &f in &starts {
+        if only.is_some_and(|o| o != f) {
+            continue;
+        }
+        let t = a64::traverse(&img, f, &starts);
+        println!("{} @{f:#x}:", a64::function_name(&img, f));
+        for (pc, k) in &t.insns {
+            let mark = if t.leaders.contains(pc) { ">" } else { " " };
+            println!("{mark} {pc:#x}: {:08x}  {k:?}", img.read_u32(*pc).unwrap_or(0));
+        }
+        for e in &t.external {
+            println!("  -> tail {e:#x}");
+        }
+        println!();
+    }
+    Ok(())
+}
+
+fn lift(args: &[String]) -> Result<(), String> {
+    let a = Args::parse(args, &["-o"]);
+    let (path, img) = load(&a)?;
+    let funcs = a64::lift_program(&img);
+    let text = if a.flag("--gir") {
+        funcs.iter().map(|f| f.to_string()).collect::<Vec<_>>().join("\n")
+    } else {
+        llvm::emit_module(&funcs, &llvm::ModuleMeta { entry: img.entry, image_path: path.display().to_string() })
+    };
+    match a.value("-o") {
+        Some(o) => std::fs::write(o, text).map_err(|e| format!("{o}: {e}")),
+        None => {
+            print!("{text}");
+            Ok(())
+        }
+    }
+}
+
+fn unsupported(img: &image::Image) -> (usize, usize, Vec<(u64, u32)>) {
+    let starts = a64::discover(img, &[]);
+    let mut seen = std::collections::BTreeMap::new();
+    for &f in &starts {
+        for (pc, k) in a64::traverse(img, f, &starts).insns {
+            seen.insert(pc, k);
+        }
+    }
+    let unknown: Vec<(u64, u32)> = seen
+        .iter()
+        .filter(|(_, k)| matches!(k, a64::decode::Kind::Unknown))
+        .map(|(pc, _)| (*pc, img.read_u32(*pc).unwrap_or(0)))
+        .collect();
+    (starts.len(), seen.len(), unknown)
+}
+
+fn stats(args: &[String]) -> Result<(), String> {
+    let a = Args::parse(args, &[]);
+    let (_, img) = load(&a)?;
+    let (nf, ni, unknown) = unsupported(&img);
+    println!("{nf} functions, {ni} instructions, {} unsupported", unknown.len());
+    for (pc, w) in unknown.iter().take(50) {
+        println!("  {pc:#x}: {w:08x}");
+    }
+    Ok(())
+}
+
+fn runtime_dir() -> PathBuf {
+    match std::env::var_os("THESEUS_RUNTIME") {
+        Some(p) => PathBuf::from(p),
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime"),
+    }
+}
+
+/// The source platform pack's runtime half for this image. Only one exists so far.
+fn platform_runtime() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/source/a64-linux-test/runtime")
+}
+
+fn c_sources(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "c"))
+        .collect();
+    v.sort();
+    Ok(v)
+}
+
+fn build(args: &[String]) -> Result<(), String> {
+    let a = Args::parse(args, &["-o", "--work", "--cc", "--opt"]);
+    let (path, img) = load(&a)?;
+    let out = PathBuf::from(a.value("-o").ok_or("build needs -o <exe>")?);
+    let work = match a.value("--work") {
+        Some(w) => PathBuf::from(w),
+        None => PathBuf::from(format!("{}.work", out.display())),
+    };
+    std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+
+    let (_, _, unknown) = unsupported(&img);
+    if !unknown.is_empty() {
+        eprintln!("theseus: warning: {} unsupported instructions (they trap if reached)", unknown.len());
+    }
+    let funcs = a64::lift_program(&img);
+    let ll = llvm::emit_module(&funcs, &llvm::ModuleMeta { entry: img.entry, image_path: path.display().to_string() });
+    let ll_path = work.join("lifted.ll");
+    std::fs::write(&ll_path, ll).map_err(|e| format!("{}: {e}", ll_path.display()))?;
+
+    let rt = runtime_dir();
+    let plat = platform_runtime();
+    let mut cmd = Command::new(a.value("--cc").unwrap_or("clang"));
+    cmd.arg(format!("-{}", a.value("--opt").unwrap_or("O2")))
+        .arg("-g")
+        .arg("-Wno-override-module")
+        .arg("-I")
+        .arg(rt.join("include"))
+        .arg(&ll_path);
+    cmd.args(c_sources(&rt)?);
+    cmd.args(c_sources(&plat)?);
+    cmd.arg("-o").arg(&out);
+    let st = cmd.status().map_err(|e| format!("running the compiler: {e}"))?;
+    if !st.success() {
+        return Err(format!("compiler failed ({st})"));
+    }
+    Ok(())
+}

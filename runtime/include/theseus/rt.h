@@ -1,0 +1,52 @@
+// The runtime ABI shared by lifted code, the core runtime and source platform packs.
+// The context layout is mirrored in crates/llvm/src/lib.rs (loc_off, OFF_TPIDR*).
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct ThCtx {
+    uint64_t x[31];   // 0
+    uint64_t sp;      // 248
+    uint64_t pc;      // 256: last known guest pc (svc, trap)
+    uint8_t n, z, c, v; // 264..267
+    uint32_t pad0;    // 268
+    uint64_t tpidr;   // 272: TPIDR_EL0
+    uint64_t tpidrro; // 280: TPIDRRO_EL0
+} ThCtx;
+
+_Static_assert(offsetof(ThCtx, sp) == 248, "ThCtx layout");
+_Static_assert(offsetof(ThCtx, n) == 264, "ThCtx layout");
+_Static_assert(offsetof(ThCtx, tpidr) == 272, "ThCtx layout");
+_Static_assert(offsetof(ThCtx, tpidrro) == 280, "ThCtx layout");
+
+typedef void (*ThGuestFn)(ThCtx *);
+
+// Called by lifted code.
+ThGuestFn rt_lookup(ThCtx *c, uint64_t addr);
+void rt_svc(ThCtx *c, uint32_t imm, uint64_t pc);
+uint64_t rt_sysread(ThCtx *c, uint32_t reg);
+void rt_syswrite(ThCtx *c, uint32_t reg, uint64_t v);
+_Noreturn void rt_trap(ThCtx *c, uint64_t pc, const char *why);
+
+// Core helpers for platform packs.
+_Noreturn void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+// Provided by the source platform pack.
+void plat_start(ThCtx *c, uint64_t stack_top);
+void plat_svc(ThCtx *c, uint32_t imm);
+// Returns 1 and sets *out if the pack handles this system register.
+int plat_sysread(ThCtx *c, uint32_t reg, uint64_t *out);
+int plat_syswrite(ThCtx *c, uint32_t reg, uint64_t v);
+
+// System register numbers (AArch64 o0:op1:CRn:CRm:op2), as the a64 front end encodes them.
+enum {
+    TH_SYS_FPCR = 0x5a20,
+    TH_SYS_FPSR = 0x5a21,
+    TH_SYS_TPIDR_EL0 = 0x5e82,
+    TH_SYS_TPIDRRO_EL0 = 0x5e83,
+    TH_SYS_CNTFRQ_EL0 = 0x5f00,
+    TH_SYS_CNTPCT_EL0 = 0x5f01,
+    TH_SYS_CNTVCT_EL0 = 0x5f02,
+    TH_SYS_CTR_EL0 = 0x5801,
+    TH_SYS_DCZID_EL0 = 0x5807,
+};

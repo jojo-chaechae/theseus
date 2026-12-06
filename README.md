@@ -1,0 +1,39 @@
+# Theseus
+
+A static recompilation framework: a game's code from a source platform, lifted through shared
+intermediate representations, compiled into a native program for a target platform, with game
+packs that patch, hook and progressively replace it. Design: [docs/architecture.md](docs/architecture.md);
+the projects it learns from: [docs/study.md](docs/study.md).
+
+No game code, assets or keys are part of this repository. Everything Theseus builds from a game
+is built on the user's machine from their own copy.
+
+## Status
+
+Phase 1 has started; see [docs/status.md](docs/status.md).
+
+## Layout
+
+| Path | What |
+|---|---|
+| `crates/gir` | Guest IR: SSA over guest state and guest memory |
+| `crates/a64` | AArch64 front end: decoder, function discovery, lift to GIR |
+| `crates/llvm` | GIR to LLVM IR |
+| `crates/image` | Executable images (ELF64 so far) |
+| `crates/cli` | `theseus`, the builder |
+| `runtime/` | Core runtime (C): guest image mapping, function lookup, traps, the runtime ABI (`include/theseus/rt.h`) |
+| `packs/source/a64-linux-test/` | Test source platform: static AArch64 Linux programs, a few syscalls; its runtime half and the differential test programs |
+| `tools/difftest.py` | Runs every test program under qemu-aarch64 and as a Theseus build, and compares |
+
+## Build and test
+
+Needs Rust, clang/lld with the AArch64 target, and qemu-aarch64 (user mode).
+
+    cargo build --release
+    tools/difftest.py                      # all tests at -O0..-O3, -Os
+    target/release/theseus build prog.elf -o prog
+    target/release/theseus lift prog.elf --gir
+
+## License
+
+GPL-3.0-or-later ([LICENSE](LICENSE)).

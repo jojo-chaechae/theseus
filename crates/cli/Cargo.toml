@@ -1,0 +1,16 @@
+[package]
+name = "theseus-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "theseus"
+path = "src/main.rs"
+
+[dependencies]
+theseus-gir.workspace = true
+theseus-a64.workspace = true
+theseus-llvm.workspace = true
+theseus-image.workspace = true

@@ -1,0 +1,658 @@
+//! AArch64 to GIR, one function at a time.
+
+use crate::decode::*;
+use gir::{BinOp, BlockId, Builder, Function, Loc, Pred, Term, Ty, UnOp, Val};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Where the lifter reads instruction words from.
+pub trait Code {
+    fn read_u32(&self, addr: u64) -> Option<u32>;
+}
+
+impl Code for image::Image {
+    fn read_u32(&self, addr: u64) -> Option<u32> {
+        image::Image::read_u32(self, addr)
+    }
+}
+
+/// The code reachable from a function entry, without leaving the function: a branch to another
+/// known function start is a tail call, not part of this function.
+#[derive(Debug, Default)]
+pub struct Traversal {
+    pub entry: u64,
+    pub insns: BTreeMap<u64, Kind>,
+    pub leaders: BTreeSet<u64>,
+    /// Leaders that are other functions' entries (reached by a branch or by falling through).
+    pub external: BTreeSet<u64>,
+    /// Direct call targets (BL).
+    pub calls: BTreeSet<u64>,
+}
+
+pub fn traverse(code: &dyn Code, entry: u64, starts: &BTreeSet<u64>) -> Traversal {
+    let mut t = Traversal { entry, ..Default::default() };
+    t.leaders.insert(entry);
+    let mut work = vec![entry];
+    let mut seen = BTreeSet::new();
+
+    fn add(t: &mut Traversal, work: &mut Vec<u64>, starts: &BTreeSet<u64>, target: u64) {
+        t.leaders.insert(target);
+        if target != t.entry && starts.contains(&target) {
+            t.external.insert(target);
+        } else {
+            work.push(target);
+        }
+    }
+
+    while let Some(start) = work.pop() {
+        if !seen.insert(start) {
+            continue;
+        }
+        let mut pc = start;
+        loop {
+            if t.insns.contains_key(&pc) {
+                if pc != start {
+                    t.leaders.insert(pc);
+                }
+                break;
+            }
+            if pc != entry && starts.contains(&pc) {
+                t.leaders.insert(pc);
+                t.external.insert(pc);
+                break;
+            }
+            let Some(raw) = code.read_u32(pc) else { break };
+            let k = decode(pc, raw);
+            t.insns.insert(pc, k);
+            match k {
+                Kind::B { target, link: false } => add(&mut t, &mut work, starts, target),
+                Kind::B { target, link: true } => {
+                    t.calls.insert(target);
+                }
+                Kind::BCond { target, .. } | Kind::Cbz { target, .. } | Kind::Tbz { target, .. } => {
+                    add(&mut t, &mut work, starts, target);
+                    add(&mut t, &mut work, starts, pc + 4);
+                }
+                _ => {}
+            }
+            if k.ends_run() {
+                break;
+            }
+            pc += 4;
+        }
+    }
+    t
+}
+
+pub fn lift_function(code: &dyn Code, entry: u64, name: &str, starts: &BTreeSet<u64>) -> Function {
+    let t = traverse(code, entry, starts);
+    let mut f = Function::new(entry, name);
+    let mut ids = BTreeMap::new();
+    ids.insert(entry, f.add_block(entry));
+    for &l in &t.leaders {
+        if l != entry {
+            ids.insert(l, f.add_block(l));
+        }
+    }
+    let mut lf = Lifter { b: Builder::new(f), ids: &ids };
+    for &l in &t.leaders {
+        lf.b.switch_to(ids[&l]);
+        if t.external.contains(&l) {
+            lf.b.terminate(Term::TailCall(l));
+            continue;
+        }
+        let mut pc = l;
+        loop {
+            let Some(k) = t.insns.get(&pc) else {
+                lf.b.terminate(Term::Trap { pc, why: "no readable code here".into() });
+                break;
+            };
+            lf.insn(pc, k);
+            if !lf.b.is_open() {
+                break;
+            }
+            let next = pc + 4;
+            if let Some(&nb) = ids.get(&next) {
+                lf.b.terminate(Term::Br(nb));
+                break;
+            }
+            pc = next;
+        }
+    }
+    lf.b.finish()
+}
+
+struct Lifter<'a> {
+    b: Builder,
+    ids: &'a BTreeMap<u64, BlockId>,
+}
+
+fn width(sf: bool) -> Ty {
+    if sf { Ty::I64 } else { Ty::I32 }
+}
+
+fn ones(n: u32) -> u128 {
+    if n >= 128 { u128::MAX } else { (1u128 << n) - 1 }
+}
+
+impl Lifter<'_> {
+    fn block(&self, addr: u64) -> BlockId {
+        self.ids[&addr]
+    }
+
+    fn k(&mut self, ty: Ty, v: u128) -> Val {
+        self.b.konst(ty, v)
+    }
+
+    fn read(&mut self, r: Reg, sf: bool) -> Val {
+        let ty = width(sf);
+        let v = match r {
+            Reg::Zr => return self.k(ty, 0),
+            Reg::X(n) => self.b.get(Loc::X(n)),
+            Reg::Sp => self.b.get(Loc::Sp),
+        };
+        self.b.trunc(v, ty)
+    }
+
+    /// Write a register; 32-bit values are zero-extended, as every W write is.
+    fn write(&mut self, r: Reg, v: Val) {
+        let v = self.b.zext(v, Ty::I64);
+        match r {
+            Reg::Zr => {}
+            Reg::X(n) => self.b.set(Loc::X(n), v),
+            Reg::Sp => self.b.set(Loc::Sp, v),
+        }
+    }
+
+    fn shifted(&mut self, v: Val, shift: Shift, amount: u32) -> Val {
+        if amount == 0 {
+            return v;
+        }
+        let ty = self.b.ty(v);
+        let a = self.k(ty, amount as u128);
+        match shift {
+            Shift::Lsl => self.b.shl(v, a),
+            Shift::Lsr => self.b.lshr(v, a),
+            Shift::Asr => self.b.ashr(v, a),
+            Shift::Ror => self.b.fshr(v, v, a),
+        }
+    }
+
+    fn extended(&mut self, rm: Reg, ext: Extend, amount: u32, ty: Ty) -> Val {
+        let (src_bits, signed) = ext.source();
+        let v = self.read(rm, true);
+        let narrow = Ty::from_bits(src_bits.min(ty.bits()));
+        let v = self.b.trunc(v, narrow);
+        let v = if signed { self.b.sext(v, ty) } else { self.b.zext(v, ty) };
+        self.shifted(v, Shift::Lsl, amount)
+    }
+
+    /// Arm's AddWithCarry: the result and N, Z, C, V.
+    fn add_with_carry(&mut self, a: Val, b: Val, cin: Val) -> (Val, [Val; 4]) {
+        let ty = self.b.ty(a);
+        let wide = if ty == Ty::I64 { Ty::I128 } else { Ty::I64 };
+        let c = self.b.zext(cin, ty);
+        let ab = self.b.add(a, b);
+        let res = self.b.add(ab, c);
+        let n = self.b.cmp_k(Pred::Slt, res, 0);
+        let z = self.b.cmp_k(Pred::Eq, res, 0);
+        let (ua, ub, uc) = (self.b.zext(a, wide), self.b.zext(b, wide), self.b.zext(cin, wide));
+        let us = self.b.add(ua, ub);
+        let us = self.b.add(us, uc);
+        let hi = self.b.bin_k(BinOp::Lshr, us, ty.bits() as u128);
+        let carry = self.b.cmp_k(Pred::Ne, hi, 0);
+        let (sa, sb) = (self.b.sext(a, wide), self.b.sext(b, wide));
+        let ss = self.b.add(sa, sb);
+        let ss = self.b.add(ss, uc);
+        let sres = self.b.sext(res, wide);
+        let ovf = self.b.cmp(Pred::Ne, ss, sres);
+        (res, [n, z, carry, ovf])
+    }
+
+    fn set_flags(&mut self, f: [Val; 4]) {
+        self.b.set(Loc::N, f[0]);
+        self.b.set(Loc::Z, f[1]);
+        self.b.set(Loc::C, f[2]);
+        self.b.set(Loc::V, f[3]);
+    }
+
+    fn add_sub(&mut self, a: Val, b: Val, sub: bool, setflags: bool) -> Val {
+        if !setflags {
+            return if sub { self.b.sub(a, b) } else { self.b.add(a, b) };
+        }
+        let (b, cin) = if sub { (self.b.not(b), self.k(Ty::I1, 1)) } else { (b, self.k(Ty::I1, 0)) };
+        let (res, f) = self.add_with_carry(a, b, cin);
+        self.set_flags(f);
+        res
+    }
+
+    fn logic_flags(&mut self, res: Val) {
+        let n = self.b.cmp_k(Pred::Slt, res, 0);
+        let z = self.b.cmp_k(Pred::Eq, res, 0);
+        let zero = self.k(Ty::I1, 0);
+        self.set_flags([n, z, zero, zero]);
+    }
+
+    fn logic(&mut self, op: LogicOp, a: Val, b: Val) -> Val {
+        match op {
+            LogicOp::And => self.b.and(a, b),
+            LogicOp::Orr => self.b.or(a, b),
+            LogicOp::Eor => self.b.xor(a, b),
+        }
+    }
+
+    fn cond(&mut self, c: u32) -> Val {
+        let base = match c >> 1 {
+            0 => self.b.get(Loc::Z),
+            1 => self.b.get(Loc::C),
+            2 => self.b.get(Loc::N),
+            3 => self.b.get(Loc::V),
+            4 => {
+                let cf = self.b.get(Loc::C);
+                let zf = self.b.get(Loc::Z);
+                let nz = self.b.not(zf);
+                self.b.and(cf, nz)
+            }
+            5 => {
+                let n = self.b.get(Loc::N);
+                let v = self.b.get(Loc::V);
+                self.b.cmp(Pred::Eq, n, v)
+            }
+            6 => {
+                let n = self.b.get(Loc::N);
+                let v = self.b.get(Loc::V);
+                let ge = self.b.cmp(Pred::Eq, n, v);
+                let zf = self.b.get(Loc::Z);
+                let nz = self.b.not(zf);
+                self.b.and(ge, nz)
+            }
+            _ => return self.k(Ty::I1, 1),
+        };
+        if c & 1 == 1 { self.b.not(base) } else { base }
+    }
+
+    /// The access address and the base write-back, if any.
+    fn address(&mut self, a: &Addr) -> (Val, Option<(Reg, Val)>) {
+        match *a {
+            Addr::Imm { base, off, mode } => {
+                let b = self.read(base, true);
+                let o = self.k(Ty::I64, off as u64 as u128);
+                let sum = self.b.add(b, o);
+                match mode {
+                    IdxMode::Offset => (sum, None),
+                    IdxMode::Pre => (sum, Some((base, sum))),
+                    IdxMode::Post => (b, Some((base, sum))),
+                }
+            }
+            Addr::Reg { base, rm, ext, shift } => {
+                let b = self.read(base, true);
+                let idx = self.extended(rm, ext, shift as u32, Ty::I64);
+                (self.b.add(b, idx), None)
+            }
+            Addr::Lit(t) => (self.k(Ty::I64, t as u128), None),
+        }
+    }
+
+    fn load_ext(&mut self, size: u32, ext: LoadExt, addr: Val) -> Val {
+        let v = self.b.load(Ty::from_bytes(size), addr);
+        match ext {
+            LoadExt::Zero => self.b.zext(v, Ty::I64),
+            LoadExt::Sign32 => self.b.sext(v, Ty::I32),
+            LoadExt::Sign64 => self.b.sext(v, Ty::I64),
+        }
+    }
+
+    fn store_reg(&mut self, rt: Reg, size: u32, addr: Val) {
+        let v = self.read(rt, true);
+        let v = self.b.trunc(v, Ty::from_bytes(size));
+        self.b.store(addr, v);
+    }
+
+    fn insn(&mut self, pc: u64, k: &Kind) {
+        match *k {
+            Kind::Adr { rd, target } => {
+                let v = self.k(Ty::I64, target as u128);
+                self.write(rd, v);
+            }
+            Kind::AddSubImm { sf, sub, setflags, rd, rn, imm } => {
+                let a = self.read(rn, sf);
+                let b = self.k(width(sf), imm as u128);
+                let r = self.add_sub(a, b, sub, setflags);
+                self.write(rd, r);
+            }
+            Kind::LogicImm { sf, op, setflags, rd, rn, imm } => {
+                let a = self.read(rn, sf);
+                let b = self.k(width(sf), imm as u128);
+                let r = self.logic(op, a, b);
+                if setflags {
+                    self.logic_flags(r);
+                }
+                self.write(rd, r);
+            }
+            Kind::MovWide { sf, op, rd, imm16, shift } => {
+                let ty = width(sf);
+                let v = (imm16 as u128) << shift;
+                let r = match op {
+                    MovOp::Z => self.k(ty, v),
+                    MovOp::N => self.k(ty, !v),
+                    MovOp::K => {
+                        let old = self.read(rd, sf);
+                        let kept = self.b.bin_k(BinOp::And, old, !(0xffffu128 << shift));
+                        self.b.bin_k(BinOp::Or, kept, v)
+                    }
+                };
+                self.write(rd, r);
+            }
+            Kind::Bitfield { sf, op, rd, rn, immr, imms } => {
+                let ds = if sf { 64 } else { 32 };
+                let src = self.read(rn, sf);
+                let r = match op {
+                    BfOp::Ubfm if imms >= immr => {
+                        let v = self.b.bin_k(BinOp::Lshr, src, immr as u128);
+                        self.b.bin_k(BinOp::And, v, ones(imms - immr + 1))
+                    }
+                    BfOp::Ubfm => {
+                        let v = self.b.bin_k(BinOp::And, src, ones(imms + 1));
+                        self.b.bin_k(BinOp::Shl, v, (ds - immr) as u128)
+                    }
+                    BfOp::Sbfm if imms >= immr => {
+                        let t = self.b.bin_k(BinOp::Shl, src, (ds - 1 - imms) as u128);
+                        self.b.bin_k(BinOp::Ashr, t, (ds - 1 - imms + immr) as u128)
+                    }
+                    BfOp::Sbfm => {
+                        let w = imms + 1;
+                        let t = self.b.bin_k(BinOp::Shl, src, (ds - w) as u128);
+                        let t = self.b.bin_k(BinOp::Ashr, t, (ds - w) as u128);
+                        self.b.bin_k(BinOp::Shl, t, (ds - immr) as u128)
+                    }
+                    BfOp::Bfm => {
+                        let dst = self.read(rd, sf);
+                        let (field, mask) = if imms >= immr {
+                            let w = imms - immr + 1;
+                            let v = self.b.bin_k(BinOp::Lshr, src, immr as u128);
+                            (self.b.bin_k(BinOp::And, v, ones(w)), ones(w))
+                        } else {
+                            let w = imms + 1;
+                            let lsb = ds - immr;
+                            let v = self.b.bin_k(BinOp::And, src, ones(w));
+                            (self.b.bin_k(BinOp::Shl, v, lsb as u128), ones(w) << lsb)
+                        };
+                        let kept = self.b.bin_k(BinOp::And, dst, !mask);
+                        self.b.or(kept, field)
+                    }
+                };
+                self.write(rd, r);
+            }
+            Kind::Extr { sf, rd, rn, rm, lsb } => {
+                let a = self.read(rn, sf);
+                let b = self.read(rm, sf);
+                let s = self.k(width(sf), lsb as u128);
+                let r = self.b.fshr(a, b, s);
+                self.write(rd, r);
+            }
+
+            Kind::B { target, link: false } => {
+                let t = self.ids.get(&target).copied();
+                match t {
+                    Some(bb) => self.b.terminate(Term::Br(bb)),
+                    None => self.b.terminate(Term::TailCall(target)),
+                }
+            }
+            Kind::B { target, link: true } => {
+                let ret = self.k(Ty::I64, (pc + 4) as u128);
+                self.b.set(Loc::X(30), ret);
+                self.b.call(target);
+            }
+            Kind::BCond { cond, target } => {
+                let c = self.cond(cond);
+                self.cond_branch(c, target, pc);
+            }
+            Kind::Cbz { sf, nz, rt, target } => {
+                let v = self.read(rt, sf);
+                let c = self.b.cmp_k(if nz { Pred::Ne } else { Pred::Eq }, v, 0);
+                self.cond_branch(c, target, pc);
+            }
+            Kind::Tbz { nz, rt, bit, target } => {
+                let v = self.read(rt, true);
+                let m = self.b.bin_k(BinOp::And, v, 1u128 << bit);
+                let c = self.b.cmp_k(if nz { Pred::Ne } else { Pred::Eq }, m, 0);
+                self.cond_branch(c, target, pc);
+            }
+            Kind::Br { rn, link: false } => {
+                let t = self.read(rn, true);
+                self.b.terminate(Term::TailIndirect(t));
+            }
+            Kind::Br { rn, link: true } => {
+                let t = self.read(rn, true);
+                let ret = self.k(Ty::I64, (pc + 4) as u128);
+                self.b.set(Loc::X(30), ret);
+                self.b.call_indirect(t);
+            }
+            Kind::Ret { .. } => self.b.terminate(Term::Ret),
+            Kind::Svc { imm } => self.b.svc(imm, pc),
+            Kind::Brk { imm } => self.b.terminate(Term::Trap { pc, why: format!("brk #{imm:#x}") }),
+            Kind::Hint | Kind::Prfm => {}
+            Kind::Barrier => self.b.fence(),
+            Kind::Mrs { rt, sysreg } => {
+                let v = if sysreg == sysreg::NZCV {
+                    let mut acc = self.k(Ty::I64, 0);
+                    for (i, l) in [Loc::N, Loc::Z, Loc::C, Loc::V].into_iter().enumerate() {
+                        let f = self.b.get(l);
+                        let f = self.b.zext(f, Ty::I64);
+                        let f = self.b.bin_k(BinOp::Shl, f, 31 - i as u128);
+                        acc = self.b.or(acc, f);
+                    }
+                    acc
+                } else {
+                    self.b.sys_read(sysreg)
+                };
+                self.write(rt, v);
+            }
+            Kind::Msr { sysreg, rt } => {
+                let v = self.read(rt, true);
+                if sysreg == sysreg::NZCV {
+                    for (i, l) in [Loc::N, Loc::Z, Loc::C, Loc::V].into_iter().enumerate() {
+                        let s = self.b.bin_k(BinOp::Lshr, v, 31 - i as u128);
+                        let s = self.b.trunc(s, Ty::I1);
+                        self.b.set(l, s);
+                    }
+                } else {
+                    self.b.sys_write(sysreg, v);
+                }
+            }
+
+            Kind::Load { rt, size, ext, addr } => {
+                let (a, wb) = self.address(&addr);
+                let v = self.load_ext(size, ext, a);
+                self.write(rt, v);
+                if let Some((base, nv)) = wb {
+                    self.write(base, nv);
+                }
+            }
+            Kind::Store { rt, size, addr } => {
+                let (a, wb) = self.address(&addr);
+                self.store_reg(rt, size, a);
+                if let Some((base, nv)) = wb {
+                    self.write(base, nv);
+                }
+            }
+            Kind::Pair { load, size, ext, rt, rt2, base, off, mode } => {
+                let (a, wb) = self.address(&Addr::Imm { base, off, mode });
+                let a2 = self.b.bin_k(BinOp::Add, a, size as u128);
+                if load {
+                    let v1 = self.load_ext(size, ext, a);
+                    let v2 = self.load_ext(size, ext, a2);
+                    self.write(rt, v1);
+                    self.write(rt2, v2);
+                } else {
+                    self.store_reg(rt, size, a);
+                    self.store_reg(rt2, size, a2);
+                }
+                if let Some((base, nv)) = wb {
+                    self.write(base, nv);
+                }
+            }
+
+            Kind::LogicReg { sf, op, invert, setflags, rd, rn, rm, shift, amount } => {
+                let a = self.read(rn, sf);
+                let b = self.read(rm, sf);
+                let b = self.shifted(b, shift, amount);
+                let b = if invert { self.b.not(b) } else { b };
+                let r = self.logic(op, a, b);
+                if setflags {
+                    self.logic_flags(r);
+                }
+                self.write(rd, r);
+            }
+            Kind::AddSubReg { sf, sub, setflags, rd, rn, rm, shift, amount } => {
+                let a = self.read(rn, sf);
+                let b = self.read(rm, sf);
+                let b = self.shifted(b, shift, amount);
+                let r = self.add_sub(a, b, sub, setflags);
+                self.write(rd, r);
+            }
+            Kind::AddSubExt { sf, sub, setflags, rd, rn, rm, ext, amount } => {
+                let a = self.read(rn, sf);
+                let b = self.extended(rm, ext, amount, width(sf));
+                let r = self.add_sub(a, b, sub, setflags);
+                self.write(rd, r);
+            }
+            Kind::AddSubCarry { sf, sub, setflags, rd, rn, rm } => {
+                let a = self.read(rn, sf);
+                let b = self.read(rm, sf);
+                let b = if sub { self.b.not(b) } else { b };
+                let cin = self.b.get(Loc::C);
+                let (r, f) = self.add_with_carry(a, b, cin);
+                if setflags {
+                    self.set_flags(f);
+                }
+                self.write(rd, r);
+            }
+            Kind::CondCmp { sf, sub, rn, op2, nzcv, cond } => {
+                let c = self.cond(cond);
+                let a = self.read(rn, sf);
+                let b = match op2 {
+                    Operand::Reg(r) => self.read(r, sf),
+                    Operand::Imm(i) => self.k(width(sf), i as u128),
+                };
+                let (b, cin) = if sub { (self.b.not(b), self.k(Ty::I1, 1)) } else { (b, self.k(Ty::I1, 0)) };
+                let (_, f) = self.add_with_carry(a, b, cin);
+                for (i, l) in [Loc::N, Loc::Z, Loc::C, Loc::V].into_iter().enumerate() {
+                    let fallback = self.k(Ty::I1, ((nzcv >> (3 - i)) & 1) as u128);
+                    let v = self.b.select(c, f[i], fallback);
+                    self.b.set(l, v);
+                }
+            }
+            Kind::CondSel { sf, op, rd, rn, rm, cond } => {
+                let c = self.cond(cond);
+                let a = self.read(rn, sf);
+                let b = self.read(rm, sf);
+                let b = match op {
+                    CsOp::Sel => b,
+                    CsOp::Inc => self.b.bin_k(BinOp::Add, b, 1),
+                    CsOp::Inv => self.b.not(b),
+                    CsOp::Neg => {
+                        let z = self.k(width(sf), 0);
+                        self.b.sub(z, b)
+                    }
+                };
+                let r = self.b.select(c, a, b);
+                self.write(rd, r);
+            }
+            Kind::Dp1 { sf, op, rd, rn } => {
+                let ty = width(sf);
+                let a = self.read(rn, sf);
+                let r = match op {
+                    Dp1Op::Rbit => self.b.un(UnOp::Rbit, a),
+                    Dp1Op::Rev => self.b.un(UnOp::Bswap, a),
+                    Dp1Op::Rev32 => {
+                        let s = self.b.un(UnOp::Bswap, a);
+                        let k = self.k(ty, 32);
+                        self.b.fshr(s, s, k)
+                    }
+                    Dp1Op::Rev16 => {
+                        let m = 0x00ff_00ff_00ff_00ffu128 & ty.mask();
+                        let lo = self.b.bin_k(BinOp::Lshr, a, 8);
+                        let lo = self.b.bin_k(BinOp::And, lo, m);
+                        let hi = self.b.bin_k(BinOp::Shl, a, 8);
+                        let hi = self.b.bin_k(BinOp::And, hi, m << 8);
+                        self.b.or(lo, hi)
+                    }
+                    Dp1Op::Clz => self.b.un(UnOp::Clz, a),
+                    Dp1Op::Cls => {
+                        let s = self.b.bin_k(BinOp::Ashr, a, 1);
+                        let x = self.b.xor(a, s);
+                        let c = self.b.un(UnOp::Clz, x);
+                        self.b.bin_k(BinOp::Sub, c, 1)
+                    }
+                };
+                self.write(rd, r);
+            }
+            Kind::Dp2 { sf, op, rd, rn, rm } => {
+                let ty = width(sf);
+                let a = self.read(rn, sf);
+                let b = self.read(rm, sf);
+                let r = match op {
+                    Dp2Op::UDiv => self.b.bin(BinOp::UDiv, a, b),
+                    Dp2Op::SDiv => self.b.bin(BinOp::SDiv, a, b),
+                    _ => {
+                        let amt = self.b.bin_k(BinOp::And, b, (ty.bits() - 1) as u128);
+                        match op {
+                            Dp2Op::Lslv => self.b.shl(a, amt),
+                            Dp2Op::Lsrv => self.b.lshr(a, amt),
+                            Dp2Op::Asrv => self.b.ashr(a, amt),
+                            _ => self.b.fshr(a, a, amt),
+                        }
+                    }
+                };
+                self.write(rd, r);
+            }
+            Kind::Dp3 { sf, op, rd, rn, rm, ra } => {
+                let r = match op {
+                    Dp3Op::Madd | Dp3Op::Msub => {
+                        let a = self.read(rn, sf);
+                        let b = self.read(rm, sf);
+                        let acc = self.read(ra, sf);
+                        let p = self.b.mul(a, b);
+                        if op == Dp3Op::Madd { self.b.add(acc, p) } else { self.b.sub(acc, p) }
+                    }
+                    Dp3Op::Smaddl | Dp3Op::Smsubl | Dp3Op::Umaddl | Dp3Op::Umsubl => {
+                        let signed = matches!(op, Dp3Op::Smaddl | Dp3Op::Smsubl);
+                        let a = self.read(rn, false);
+                        let b = self.read(rm, false);
+                        let (a, b) = if signed {
+                            (self.b.sext(a, Ty::I64), self.b.sext(b, Ty::I64))
+                        } else {
+                            (self.b.zext(a, Ty::I64), self.b.zext(b, Ty::I64))
+                        };
+                        let acc = self.read(ra, true);
+                        let p = self.b.mul(a, b);
+                        if matches!(op, Dp3Op::Smaddl | Dp3Op::Umaddl) { self.b.add(acc, p) } else { self.b.sub(acc, p) }
+                    }
+                    Dp3Op::Smulh | Dp3Op::Umulh => {
+                        let a = self.read(rn, true);
+                        let b = self.read(rm, true);
+                        let (a, b) = if op == Dp3Op::Smulh {
+                            (self.b.sext(a, Ty::I128), self.b.sext(b, Ty::I128))
+                        } else {
+                            (self.b.zext(a, Ty::I128), self.b.zext(b, Ty::I128))
+                        };
+                        let p = self.b.mul(a, b);
+                        let hi = self.b.bin_k(BinOp::Lshr, p, 64);
+                        self.b.trunc(hi, Ty::I64)
+                    }
+                };
+                self.write(rd, r);
+            }
+
+            Kind::Unknown => {
+                self.b.terminate(Term::Trap { pc, why: "instruction not supported by the lifter".into() });
+            }
+        }
+    }
+
+    fn cond_branch(&mut self, c: Val, target: u64, pc: u64) {
+        let t = self.block(target);
+        let f = self.block(pc + 4);
+        self.b.terminate(Term::CondBr(c, t, f));
+    }
+}

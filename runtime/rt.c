@@ -1,0 +1,189 @@
+// Core runtime: guest image mapping, function lookup, traps, and the process entry.
+#define _GNU_SOURCE
+#include "theseus/rt.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef struct {
+    uint64_t addr;
+    ThGuestFn fn;
+} ThFnEntry;
+
+// Emitted by the builder into the lifted module.
+extern const ThFnEntry theseus_fn_table[];
+extern const uint64_t theseus_fn_count;
+extern const uint64_t theseus_entry;
+extern const char theseus_image_path[];
+
+_Noreturn void rt_fatal(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fputs("theseus: ", stderr);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+    _exit(70);
+}
+
+ThGuestFn rt_lookup(ThCtx *c, uint64_t addr) {
+    size_t lo = 0, hi = theseus_fn_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        uint64_t a = theseus_fn_table[mid].addr;
+        if (a == addr) return theseus_fn_table[mid].fn;
+        if (a < addr) lo = mid + 1;
+        else hi = mid;
+    }
+    rt_fatal("no lifted code at %#llx (called with lr %#llx)", (unsigned long long)addr,
+             (unsigned long long)c->x[30]);
+}
+
+void rt_svc(ThCtx *c, uint32_t imm, uint64_t pc) {
+    c->pc = pc;
+    plat_svc(c, imm);
+}
+
+uint64_t rt_sysread(ThCtx *c, uint32_t reg) {
+    uint64_t v;
+    if (plat_sysread(c, reg, &v)) return v;
+    switch (reg) {
+    case TH_SYS_FPCR:
+    case TH_SYS_FPSR:
+        return 0;
+    case TH_SYS_CNTFRQ_EL0:
+        return 19200000;
+    case TH_SYS_CNTPCT_EL0:
+    case TH_SYS_CNTVCT_EL0: {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (uint64_t)ts.tv_sec * 19200000ull + (uint64_t)ts.tv_nsec * 192ull / 10000ull;
+    }
+    case TH_SYS_CTR_EL0:
+        return 0x8444c004; // 64-byte lines, as common Cortex cores report
+    case TH_SYS_DCZID_EL0:
+        return 0x10; // DC ZVA prohibited
+    }
+    rt_fatal("read of unsupported system register %#x", reg);
+}
+
+void rt_syswrite(ThCtx *c, uint32_t reg, uint64_t v) {
+    if (plat_syswrite(c, reg, v)) return;
+    switch (reg) {
+    case TH_SYS_FPCR:
+    case TH_SYS_FPSR:
+        return;
+    }
+    rt_fatal("write of unsupported system register %#x", reg);
+}
+
+_Noreturn void rt_trap(ThCtx *c, uint64_t pc, const char *why) {
+    c->pc = pc;
+    rt_fatal("guest trap at %#llx: %s", (unsigned long long)pc, why);
+}
+
+// ---- guest image -------------------------------------------------------------------------
+// Guest addresses are host addresses: every PT_LOAD segment is mapped at its own vaddr.
+
+static void rd(const uint8_t *b, size_t len, size_t off, void *out, size_t n) {
+    if (off + n > len || off + n < off) rt_fatal("image: truncated ELF");
+    memcpy(out, b + off, n);
+}
+
+static void map_range(uint64_t start, uint64_t end) {
+    void *p = mmap((void *)start, end - start, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p == MAP_FAILED || (uint64_t)p != start)
+        rt_fatal("image: cannot map guest range %#llx-%#llx: %s", (unsigned long long)start,
+                 (unsigned long long)end, strerror(errno));
+}
+
+static void load_image(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) rt_fatal("image %s: %s", path, strerror(errno));
+    struct stat st;
+    fstat(fd, &st);
+    size_t len = (size_t)st.st_size;
+    uint8_t *b = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (b == MAP_FAILED) rt_fatal("image %s: %s", path, strerror(errno));
+    if (len < 64 || memcmp(b, "\x7f" "ELF", 4) != 0) rt_fatal("image %s: not an ELF file", path);
+
+    uint64_t phoff;
+    uint16_t phentsize, phnum;
+    rd(b, len, 0x20, &phoff, 8);
+    rd(b, len, 0x36, &phentsize, 2);
+    rd(b, len, 0x38, &phnum, 2);
+    uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+
+    // Page ranges of all segments, merged, then mapped once each.
+    uint64_t rs[64][2];
+    int nr = 0;
+    for (int i = 0; i < phnum; i++) {
+        size_t p = phoff + (size_t)i * phentsize;
+        uint32_t type;
+        uint64_t vaddr, memsz;
+        rd(b, len, p, &type, 4);
+        if (type != 1) continue;
+        rd(b, len, p + 16, &vaddr, 8);
+        rd(b, len, p + 40, &memsz, 8);
+        if (nr == 64) rt_fatal("image: too many segments");
+        rs[nr][0] = vaddr & ~(page - 1);
+        rs[nr][1] = (vaddr + memsz + page - 1) & ~(page - 1);
+        nr++;
+    }
+    for (int i = 0; i < nr; i++)
+        for (int j = i + 1; j < nr; j++)
+            if (rs[j][0] < rs[i][0]) {
+                uint64_t t0 = rs[i][0], t1 = rs[i][1];
+                rs[i][0] = rs[j][0], rs[i][1] = rs[j][1];
+                rs[j][0] = t0, rs[j][1] = t1;
+            }
+    for (int i = 0; i < nr;) {
+        uint64_t s = rs[i][0], e = rs[i][1];
+        int j = i + 1;
+        while (j < nr && rs[j][0] <= e) {
+            if (rs[j][1] > e) e = rs[j][1];
+            j++;
+        }
+        map_range(s, e);
+        i = j;
+    }
+    for (int i = 0; i < phnum; i++) {
+        size_t p = phoff + (size_t)i * phentsize;
+        uint32_t type;
+        uint64_t off, vaddr, filesz;
+        rd(b, len, p, &type, 4);
+        if (type != 1) continue;
+        rd(b, len, p + 8, &off, 8);
+        rd(b, len, p + 16, &vaddr, 8);
+        rd(b, len, p + 32, &filesz, 8);
+        if (off + filesz > len) rt_fatal("image: segment past the end of the file");
+        memcpy((void *)vaddr, b + off, filesz);
+    }
+    munmap(b, len);
+}
+
+int main(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    const char *path = getenv("THESEUS_IMAGE");
+    if (!path) path = theseus_image_path;
+    load_image(path);
+
+    static ThCtx ctx;
+    size_t stack_size = 8u << 20;
+    void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stack == MAP_FAILED) rt_fatal("cannot allocate the guest stack");
+    plat_start(&ctx, (uint64_t)stack + stack_size);
+    rt_lookup(&ctx, theseus_entry)(&ctx);
+    return (int)ctx.x[0];
+}

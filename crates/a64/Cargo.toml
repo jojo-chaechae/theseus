@@ -1,0 +1,13 @@
+[package]
+name = "theseus-a64"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "a64"
+
+[dependencies]
+theseus-gir.workspace = true
+theseus-image.workspace = true
