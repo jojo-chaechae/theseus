@@ -204,6 +204,9 @@ pub enum Term {
     Ret,
     TailCall(u64),
     TailIndirect(Val),
+    /// An indirect branch with known in-function targets (a resolved jump table): go to the case
+    /// whose guest address equals the value, otherwise leave the function as `TailIndirect`.
+    Switch(Val, Vec<(u64, BlockId)>),
     Trap {
         pc: u64,
         why: String,
@@ -518,6 +521,13 @@ impl fmt::Display for Function {
                 Term::Ret => writeln!(f, "    ret")?,
                 Term::TailCall(t) => writeln!(f, "    tailcall {t:#x}")?,
                 Term::TailIndirect(v) => writeln!(f, "    tailcall_indirect {v}")?,
+                Term::Switch(v, cases) => {
+                    write!(f, "    switch {v} [")?;
+                    for (i, (a, b)) in cases.iter().enumerate() {
+                        write!(f, "{}{a:#x}: {b}", if i == 0 { "" } else { ", " })?;
+                    }
+                    writeln!(f, "] else tailcall_indirect")?
+                }
                 Term::Trap { pc, why } => writeln!(f, "    trap @{pc:#x}: {why}")?,
             }
         }

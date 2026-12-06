@@ -21,8 +21,13 @@ AnyPS5's `TechnicalDebt.md`.
 - SIMD/FP, exclusives (LDXR/STXR), acquire/release loads and stores, LSE atomics, DC/IC cache
   maintenance and SYS instructions decode as unknown and trap when reached
   ([decode.rs](../../crates/a64/src/decode.rs)). [correctness]
-- `BR` to anything but a function start fails in `rt_lookup`: jump tables are not resolved, so
-  difftests build with `-fno-jump-tables` ([lift.rs](../../crates/a64/src/lift.rs)). [correctness] [test-gap]
+- Jump tables are resolved only when the `br` target is computable from the function's own code
+  with a constant compare-and-branch bound on the index (`b.hi`/`b.ls`/`b.hs`/`b.lo`). Other
+  computed branches (bounds from `and` masks, tables built at run time, `br` through a register
+  loaded from memory the function did not compute) stay unresolved and fail in `rt_lookup` unless
+  they target a function start ([jumptab.rs](../../crates/a64/src/jumptab.rs)). [correctness]
+- Jump table tests come from clang only; GCC's table shapes (`ldrb` + `adr` + `add .., sxtb #2`)
+  are handled by the same evaluator but untested. [test-gap]
 - `RET` returns through the host's return, assuming the guest returns to its caller. Code that
   changes LR to return elsewhere (longjmp-style unwinding, coroutines, hand-written trampolines)
   is not supported ([llvm/lib.rs](../../crates/llvm/src/lib.rs)). [correctness]

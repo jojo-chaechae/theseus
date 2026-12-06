@@ -6,12 +6,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Where the lifter reads instruction words from.
 pub trait Code {
-    fn read_u32(&self, addr: u64) -> Option<u32>;
+    /// Little-endian read of `size` (1, 2, 4 or 8) bytes.
+    fn read_le(&self, addr: u64, size: u32) -> Option<u64>;
+
+    fn read_u32(&self, addr: u64) -> Option<u32> {
+        self.read_le(addr, 4).map(|v| v as u32)
+    }
 }
 
 impl Code for image::Image {
-    fn read_u32(&self, addr: u64) -> Option<u32> {
-        image::Image::read_u32(self, addr)
+    fn read_le(&self, addr: u64, size: u32) -> Option<u64> {
+        let mut b = [0u8; 8];
+        self.read(addr, &mut b[..size as usize]).then(|| u64::from_le_bytes(b))
     }
 }
 
@@ -26,6 +32,8 @@ pub struct Traversal {
     pub external: BTreeSet<u64>,
     /// Direct call targets (BL).
     pub calls: BTreeSet<u64>,
+    /// Resolved jump tables: the `br` address and its targets.
+    pub tables: BTreeMap<u64, Vec<u64>>,
 }
 
 pub fn traverse(code: &dyn Code, entry: u64, starts: &BTreeSet<u64>) -> Traversal {
@@ -43,41 +51,54 @@ pub fn traverse(code: &dyn Code, entry: u64, starts: &BTreeSet<u64>) -> Traversa
         }
     }
 
-    while let Some(start) = work.pop() {
-        if !seen.insert(start) {
-            continue;
-        }
-        let mut pc = start;
-        loop {
-            if t.insns.contains_key(&pc) {
-                if pc != start {
+    // Discovery and jump table resolution alternate until no new targets appear.
+    loop {
+        while let Some(start) = work.pop() {
+            if !seen.insert(start) {
+                continue;
+            }
+            let mut pc = start;
+            loop {
+                if t.insns.contains_key(&pc) {
+                    if pc != start {
+                        t.leaders.insert(pc);
+                    }
+                    break;
+                }
+                if pc != entry && starts.contains(&pc) {
                     t.leaders.insert(pc);
+                    t.external.insert(pc);
+                    break;
                 }
-                break;
-            }
-            if pc != entry && starts.contains(&pc) {
-                t.leaders.insert(pc);
-                t.external.insert(pc);
-                break;
-            }
-            let Some(raw) = code.read_u32(pc) else { break };
-            let k = decode(pc, raw);
-            t.insns.insert(pc, k);
-            match k {
-                Kind::B { target, link: false } => add(&mut t, &mut work, starts, target),
-                Kind::B { target, link: true } => {
-                    t.calls.insert(target);
+                let Some(raw) = code.read_u32(pc) else { break };
+                let k = decode(pc, raw);
+                t.insns.insert(pc, k);
+                match k {
+                    Kind::B { target, link: false } => add(&mut t, &mut work, starts, target),
+                    Kind::B { target, link: true } => {
+                        t.calls.insert(target);
+                    }
+                    Kind::BCond { target, .. } | Kind::Cbz { target, .. } | Kind::Tbz { target, .. } => {
+                        add(&mut t, &mut work, starts, target);
+                        add(&mut t, &mut work, starts, pc + 4);
+                    }
+                    _ => {}
                 }
-                Kind::BCond { target, .. } | Kind::Cbz { target, .. } | Kind::Tbz { target, .. } => {
-                    add(&mut t, &mut work, starts, target);
-                    add(&mut t, &mut work, starts, pc + 4);
+                if k.ends_run() {
+                    break;
                 }
-                _ => {}
+                pc += 4;
             }
-            if k.ends_run() {
-                break;
+        }
+        let found = crate::jumptab::resolve_all(code, entry, &t.insns, &t.leaders, &t.tables);
+        if found.is_empty() {
+            break;
+        }
+        for (pc, targets) in found {
+            for &x in &targets {
+                add(&mut t, &mut work, starts, x);
             }
-            pc += 4;
+            t.tables.insert(pc, targets);
         }
     }
     t
@@ -93,7 +114,7 @@ pub fn lift_function(code: &dyn Code, entry: u64, name: &str, starts: &BTreeSet<
             ids.insert(l, f.add_block(l));
         }
     }
-    let mut lf = Lifter { b: Builder::new(f), ids: &ids };
+    let mut lf = Lifter { b: Builder::new(f), ids: &ids, tables: &t.tables };
     for &l in &t.leaders {
         lf.b.switch_to(ids[&l]);
         if t.external.contains(&l) {
@@ -124,6 +145,7 @@ pub fn lift_function(code: &dyn Code, entry: u64, name: &str, starts: &BTreeSet<
 struct Lifter<'a> {
     b: Builder,
     ids: &'a BTreeMap<u64, BlockId>,
+    tables: &'a BTreeMap<u64, Vec<u64>>,
 }
 
 fn width(sf: bool) -> Ty {
@@ -419,7 +441,13 @@ impl Lifter<'_> {
             }
             Kind::Br { rn, link: false } => {
                 let t = self.read(rn, true);
-                self.b.terminate(Term::TailIndirect(t));
+                match self.tables.get(&pc) {
+                    Some(targets) => {
+                        let cases = targets.iter().map(|&a| (a, self.block(a))).collect();
+                        self.b.terminate(Term::Switch(t, cases));
+                    }
+                    None => self.b.terminate(Term::TailIndirect(t)),
+                }
             }
             Kind::Br { rn, link: true } => {
                 let t = self.read(rn, true);

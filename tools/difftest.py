@@ -18,7 +18,7 @@ TESTS = ROOT / "packs/source/a64-linux-test/tests"
 OUT = ROOT / "build/difftest"
 CFLAGS = [
     "--target=aarch64-linux-gnu", "-ffreestanding", "-nostdlib", "-static", "-fno-pic", "-no-pie",
-    "-mgeneral-regs-only", "-fno-jump-tables", "-fno-stack-protector", "-fuse-ld=lld",
+    "-mgeneral-regs-only", "-fno-stack-protector", "-fuse-ld=lld",
     "-Wl,--image-base=0x7100000000", "-Wl,-e,_start", "-Wl,--build-id=none", "-w",
 ]
 LEVELS = ["-O0", "-O1", "-O2", "-O3", "-Os"]

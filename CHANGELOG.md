@@ -4,6 +4,8 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- Jump tables: `br` targets resolved by dataflow over the function's code; GIR `switch`
+  terminator; difftests build with jump tables (new `t_switch` test).
 - Target tiers: linux-x64 and windows-x64 (Tier 1), android-arm64 (Tier 2); macOS, iOS, linux-arm64,
   windows-arm64 and android-x64 community-tested (Tier 3). Reference games per source.
 - CI and checks: content guard, `tools/check.sh`, pre-commit hook.

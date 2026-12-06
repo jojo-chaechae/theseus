@@ -398,6 +398,15 @@ impl<'a> FnEmit<'a> {
         }
     }
 
+    fn tail_indirect(&mut self, v: Val) {
+        self.spill();
+        let fp = self.t();
+        let s = format!("{fp} = call ptr @rt_lookup(ptr %c, i64 {})", self.v(v));
+        self.line(s);
+        self.line(format!("musttail call void {fp}(ptr %c)"));
+        self.line("ret void");
+    }
+
     fn term(&mut self, t: &Term) {
         match t {
             Term::Open => panic!("unterminated block in {}", self.f.name),
@@ -415,13 +424,18 @@ impl<'a> FnEmit<'a> {
                 self.call_target(*a, true);
                 self.line("ret void");
             }
-            Term::TailIndirect(v) => {
-                self.spill();
-                let fp = self.t();
-                let s = format!("{fp} = call ptr @rt_lookup(ptr %c, i64 {})", self.v(*v));
+            Term::TailIndirect(v) => self.tail_indirect(*v),
+            Term::Switch(v, cases) => {
+                self.tmp += 1;
+                let dflt = format!("sw{}", self.tmp);
+                let mut s = format!("switch i64 {}, label %{dflt} [", self.v(*v));
+                for (a, b) in cases {
+                    s.push_str(&format!(" i64 {}, label %b{}", *a as i64, b.0));
+                }
+                s.push_str(" ]");
                 self.line(s);
-                self.line(format!("musttail call void {fp}(ptr %c)"));
-                self.line("ret void");
+                self.m.out.push_str(&format!("{dflt}:\n"));
+                self.tail_indirect(*v);
             }
             Term::Trap { pc, why } => {
                 self.spill();

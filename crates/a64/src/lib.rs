@@ -1,6 +1,7 @@
 //! The AArch64 CPU front end: decoder, function discovery and the lift to GIR.
 
 pub mod decode;
+pub mod jumptab;
 pub mod lift;
 
 use std::collections::BTreeSet;
