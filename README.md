@@ -10,8 +10,11 @@ is built on the user's machine from their own copy.
 
 ## Status
 
-Version 0.1.0. v1.0.0 targets Windows, Linux, macOS, Android and iOS (x86-64 and arm64 each) from
-Switch, Switch 2 and PS5 sources: [docs/roadmap.md](docs/roadmap.md). Current state: [docs/status.md](docs/status.md).
+Version 0.1.0. v1.0.0 targets Linux and Windows (x86-64) and Android (arm64) from Switch, Switch 2
+and PS5 sources; macOS, iOS and the other arm64/x86-64 variants are community-tested ([docs/roadmap.md](docs/roadmap.md)).
+Current state: [docs/status.md](docs/status.md); known gaps: [docs/dev/debt.md](docs/dev/debt.md).
+
+Contributing: [CONTRIBUTING.md](CONTRIBUTING.md); rules: [docs/dev/conventions.md](docs/dev/conventions.md); AI agents: [AGENTS.md](AGENTS.md).
 
 ## Layout
 

@@ -2,6 +2,13 @@
 
 Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
+## Unreleased
+
+- Target tiers: linux-x64 and windows-x64 (Tier 1), android-arm64 (Tier 2); macOS, iOS, linux-arm64,
+  windows-arm64 and android-x64 community-tested (Tier 3). Reference games per source.
+- CI and checks: content guard, `tools/check.sh`, pre-commit hook.
+- Project docs: conventions, technical debt list, CONTRIBUTING, AGENTS.md, THIRD_PARTY.md.
+
 ## 0.1.0 (2026-12-07): CPU core vertical slice
 
 - GIR: SSA over guest state and memory, type-checked builder, text form.

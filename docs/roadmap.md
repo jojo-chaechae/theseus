@@ -4,20 +4,21 @@
 
 **Sources:** `switch1` (Nintendo Switch), `switch2` (Nintendo Switch 2), `ps5` (PlayStation 5).
 
-**Targets** (x86-64 and arm64 on every OS):
+**Targets** (x86-64 and arm64 on every OS). The core team develops and tests three; the rest are
+built from the same code and brought up by community testers who have the hardware:
 
-| Target | OS / arch | Graphics | Notes |
-|---|---|---|---|
-| `linux-x64` | Linux x86-64 | Vulkan | First target; CI reference |
-| `linux-arm64` | Linux arm64 | Vulkan | Asahi, ARM laptops/SBCs; Asahi's TSO mode helps x86 sources |
-| `windows-x64` | Windows x86-64 | Vulkan | |
-| `windows-arm64` | Windows arm64 | Vulkan | x18 is the TEB pointer: Switch code's x18 must be redirected in rewrite mode |
-| `macos-x64` | macOS x86-64 | Metal (via MoltenVK or native, see open decisions) | Intel Macs |
-| `macos-arm64` | macOS arm64 | Metal | 16 KiB pages |
-| `android-arm64` | Android arm64 | Vulkan | APK; on-device build possible |
-| `android-x64` | Android x86-64 | Vulkan | Emulators, ChromeOS |
-| `ios-arm64` | iOS / iPadOS arm64 | Metal | IPA; no JIT, so the runtime fallback is the interpreter; built and signed on a Mac |
-| `ios-x64-sim` | iOS Simulator on Intel Macs | Metal | The only x86-64 iOS that exists; development and CI use only |
+| Target | OS / arch | Graphics | Tier | Notes |
+|---|---|---|---|---|
+| `linux-x64` | Linux x86-64 | Vulkan | 1 | First target; CI reference |
+| `windows-x64` | Windows x86-64 | Vulkan | 1 | |
+| `android-arm64` | Android arm64 | Vulkan | 2 | APK; on-device build possible |
+| `linux-arm64` | Linux arm64 | Vulkan | 3 | Asahi, ARM laptops/SBCs; Asahi's TSO mode helps x86 sources |
+| `windows-arm64` | Windows arm64 | Vulkan | 3 | x18 is the TEB pointer: Switch code's x18 must be redirected in rewrite mode |
+| `android-x64` | Android x86-64 | Vulkan | 3 | Emulators, ChromeOS |
+| `macos-x64` | macOS x86-64 | Metal (via MoltenVK or native, see open decisions) | 3 | Intel Macs |
+| `macos-arm64` | macOS arm64 | Metal | 3 | 16 KiB pages |
+| `ios-arm64` | iOS / iPadOS arm64 | Metal | 3 | IPA; no JIT, so the runtime fallback is the interpreter; built and signed on a Mac |
+| `ios-x64-sim` | iOS Simulator on Intel Macs | Metal | 3 | The only x86-64 iOS that exists; development use only |
 
 **What "supported" means at v1.0.0**, per source × target pair:
 - the conformance suite for that source passes on that target (CPU difftests, the source's homebrew/test
@@ -27,8 +28,15 @@
 - stable and versioned: the game pack format, the runtime ABI, GIR serialization, the CLI.
 
 Target tiers (a release blocker is a Tier 1 regression):
-- **Tier 1:** built and tested in CI on every merge. At v1.0.0: `linux-x64`, `linux-arm64`, `windows-x64`.
-- **Tier 2:** built in CI, tested on real hardware before each release. At v1.0.0: all other targets.
+- **Tier 1:** built and tested in CI on every merge: `linux-x64`, `windows-x64`.
+- **Tier 2:** built in CI, tested by the core team on real hardware before each release: `android-arm64`.
+- **Tier 3:** community-tested. Kept compiling where CI can cross-build, otherwise best effort; the
+  core team avoids design choices that close them off (page size, x18, no-JIT, Metal) and reviews
+  fixes, but does not develop or test on them. Platform-layer code for them lands from contributors.
+
+v1.0.0 requires the full matrix only for Tier 1 and Tier 2. A Tier 3 target is listed as supported
+in a release once a community tester reports the conformance suite and a reference game passing on
+it for that release.
 
 ## Execution modes per pair
 
@@ -54,14 +62,17 @@ criteria hold, not by date.
 |---|---|---|
 | **0.1.0** | CPU core vertical slice | AArch64 base integer ISA → GIR → LLVM → native on `linux-x64`; difftest against qemu passes. *(done)* |
 | 0.2.0 | AArch64 front end complete for user code | Jump tables; SIMD and FP with explicit FP mode; exclusives, acquire/release, LSE atomics; threads in the test pack; GIR interpreter as the runtime fallback, misses logged; ABI-aware state sync. Difftests cover all of it at -O0..-O3. |
-| 0.3.0 | Desktop target matrix for the CPU core | Runtime platform layer (PAL) split out; the test programs build and pass on `linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`, `macos-x64`, `macos-arm64`; `--target` in the builder; CI for Tier 1. |
-| 0.4.0 | `switch1` OS layer | NSO/NRO/NPDM/RomFS readers; Horizon kernel (memory, threads, sync, scheduler model with virtual cores, TLS); `nn::` replacement by symbol plus services where needed; own homebrew test programs (devkitPro/libnx) pass on all desktop targets. |
+| 0.3.0 | Desktop targets for the CPU core | Runtime platform layer (PAL) split out; the test programs build and pass on `linux-x64` and `windows-x64`; `--target` in the builder; CI for Tier 1 on both. The PAL keeps 16 KiB pages and arm64 hosts possible (Tier 3). |
+| 0.4.0 | `switch1` OS layer | NSO/NRO/NPDM/RomFS readers; Horizon kernel (memory, threads, sync, scheduler model with virtual cores, TLS); `nn::` replacement by symbol plus services where needed; own homebrew test programs (devkitPro/libnx) pass on Tier 1 targets. |
 | 0.5.0 | `switch1` graphics | Command IR (CIR) with capture/replay; NVN front end; Maxwell shader front end → SPIR-V; Vulkan back end; prepared shaders and pipeline lists. Capture/replay image tests pass. |
-| 0.6.0 | Game packs and the first game | Game pack format v0 (build-ID keyed GIR edits, hooks, settings, capability requirements); capability check; first `switch1` reference game reaches gameplay on `linux-x64`, then all desktop targets. |
-| 0.7.0 | Mobile targets | Android (APK packager, on-device and PC build), iOS (IPA, signing, interpreter-only fallback, Metal); the first game on `android-arm64` and `ios-arm64`; `android-x64`, `ios-x64-sim` build and pass the conformance suite. |
-| 0.8.0 | `switch2` | ARMv8.1–8.3 additions (LSE, LDAPR, PAC as identity); NVN2 front end; Ampere (SM86) shader front end incl. mesh/task (as compute where missing); first `switch2` game on desktop, then mobile. |
-| 0.9.0 | `ps5` | ELF/SELF (decrypted) and prx readers, NID binding; PS5 OS layer (libkernel and the libraries games import); AGC/PM4 front end → CIR; RDNA2 shader front end; rewrite mode on x86-64 hosts; x86-64 front end (incl. SSE/AVX2/BMI) for arm64 hosts; first `ps5` game on desktop, then mobile. |
-| 1.0.0 | Full matrix | Every source × target pair meets the v1.0.0 definition above; formats and ABI frozen at version 1. |
+| 0.6.0 | Game packs and the first game | Game pack format v0 (build-ID keyed GIR edits, hooks, settings, capability requirements); capability check; first `switch1` reference game reaches gameplay on `linux-x64`, then `windows-x64`. |
+| 0.7.0 | Android | APK packager, on-device and PC build; the first game on `android-arm64`. |
+| 0.8.0 | `switch2` | ARMv8.1–8.3 additions (LSE, LDAPR, PAC as identity); NVN2 front end; Ampere (SM86) shader front end incl. mesh/task (as compute where missing); first `switch2` game on Tier 1, then `android-arm64`. |
+| 0.9.0 | `ps5` | ELF/SELF (decrypted) and prx readers, NID binding; PS5 OS layer (libkernel and the libraries games import); AGC/PM4 front end → CIR; RDNA2 shader front end; rewrite mode on x86-64 hosts; x86-64 front end (incl. SSE/AVX2/BMI) for arm64 hosts; first `ps5` game on Tier 1, then `android-arm64`. |
+| 1.0.0 | Full matrix | Every source × Tier 1/2 target pair meets the v1.0.0 definition above; formats and ABI frozen at version 1; Tier 3 targets listed with their community status. |
+
+Tier 3 work (Apple graphics and packaging, Windows arm64 x18 handling, Linux arm64, Android x86-64)
+runs alongside, as community testers take it up; it is not scheduled against a milestone.
 
 After 1.0.0: replacement levels tooling (typed views, bridge, verification, platform elimination),
 more sources (by demand: Xbox 360, Wii U, PS4), more targets (PS4/PS5 homebrew, Switch homebrew,
@@ -84,9 +95,18 @@ Each has its own number, bumped independently, and checked where two parts meet:
 - Apple graphics: MoltenVK/KosmicKrisp first (one Vulkan back end, faster to v1.0) or a native Metal
   back end (what nxnative does; better control). Recommendation: Vulkan everywhere for v1.0, Metal
   back end after, unless MoltenVK blocks a feature a reference game needs.
-- Test hardware for Tier 2: a Mac (macOS arm64/x64, iOS signing), a Windows arm64 machine, an arm64
-  Android device.
-- Reference games per source (each must be one the maintainer owns and has dumped).
+- Apple and arm64 desktop work waits for community testers (Tier 3); revisit if the core team gets
+  the hardware.
+
+## Reference games
+
+Each is one the maintainer owns and has dumped; the dumps' locations are in `local.toml`.
+
+| Source | First | Then | Why |
+|---|---|---|---|
+| `switch1` | The Legend of Zelda: Link's Awakening | Doki Doki Literature Club Plus | LA has a game-specific recomp to compare against; DDLC Plus is Unity (IL2CPP), a large engine family |
+| `switch2` | Pokopia | Nintendo Switch 2 Welcome Tour | Pokopia is light and already has native ports to compare against; Welcome Tour is a first-party small title |
+| `ps5` | to be chosen | | No dumps yet |
 
 ## Reference implementations by source
 
