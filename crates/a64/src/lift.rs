@@ -626,7 +626,11 @@ impl Lifter<'_> {
                         };
                         let acc = self.read(ra, true);
                         let p = self.b.mul(a, b);
-                        if matches!(op, Dp3Op::Smaddl | Dp3Op::Umaddl) { self.b.add(acc, p) } else { self.b.sub(acc, p) }
+                        if matches!(op, Dp3Op::Smaddl | Dp3Op::Umaddl) {
+                            self.b.add(acc, p)
+                        } else {
+                            self.b.sub(acc, p)
+                        }
                     }
                     Dp3Op::Smulh | Dp3Op::Umulh => {
                         let a = self.read(rn, true);

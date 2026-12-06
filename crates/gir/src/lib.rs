@@ -180,7 +180,10 @@ pub enum Op {
     Call(u64),
     CallIndirect(Val),
     /// A supervisor call, handled by the source platform pack. All guest state is visible.
-    Svc { imm: u32, pc: u64 },
+    Svc {
+        imm: u32,
+        pc: u64,
+    },
     /// Read / write a system register (front-end specific encoding).
     SysRead(u32),
     SysWrite(u32, Val),
@@ -201,7 +204,10 @@ pub enum Term {
     Ret,
     TailCall(u64),
     TailIndirect(Val),
-    Trap { pc: u64, why: String },
+    Trap {
+        pc: u64,
+        why: String,
+    },
 }
 
 #[derive(Clone, Debug)]

@@ -111,7 +111,7 @@ pub fn emit_module(funcs: &[Function], meta: &ModuleMeta) -> String {
         write!(o, "@theseus_fn_table = hidden constant [{} x {{ i64, ptr }}] [", addrs.len()).unwrap();
         for (i, a) in addrs.iter().enumerate() {
             if i > 0 {
-                o.push_str(",");
+                o.push(',');
             }
             write!(o, "\n  {{ i64, ptr }} {{ i64 {}, ptr @{} }}", *a as i64, fn_symbol(*a)).unwrap();
         }

@@ -152,40 +152,192 @@ pub enum Dp3Op {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    Adr { rd: Reg, target: u64 },
-    AddSubImm { sf: bool, sub: bool, setflags: bool, rd: Reg, rn: Reg, imm: u64 },
-    LogicImm { sf: bool, op: LogicOp, setflags: bool, rd: Reg, rn: Reg, imm: u64 },
-    MovWide { sf: bool, op: MovOp, rd: Reg, imm16: u64, shift: u32 },
-    Bitfield { sf: bool, op: BfOp, rd: Reg, rn: Reg, immr: u32, imms: u32 },
-    Extr { sf: bool, rd: Reg, rn: Reg, rm: Reg, lsb: u32 },
+    Adr {
+        rd: Reg,
+        target: u64,
+    },
+    AddSubImm {
+        sf: bool,
+        sub: bool,
+        setflags: bool,
+        rd: Reg,
+        rn: Reg,
+        imm: u64,
+    },
+    LogicImm {
+        sf: bool,
+        op: LogicOp,
+        setflags: bool,
+        rd: Reg,
+        rn: Reg,
+        imm: u64,
+    },
+    MovWide {
+        sf: bool,
+        op: MovOp,
+        rd: Reg,
+        imm16: u64,
+        shift: u32,
+    },
+    Bitfield {
+        sf: bool,
+        op: BfOp,
+        rd: Reg,
+        rn: Reg,
+        immr: u32,
+        imms: u32,
+    },
+    Extr {
+        sf: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        lsb: u32,
+    },
 
-    B { target: u64, link: bool },
-    BCond { cond: u32, target: u64 },
-    Cbz { sf: bool, nz: bool, rt: Reg, target: u64 },
-    Tbz { nz: bool, rt: Reg, bit: u32, target: u64 },
-    Br { rn: Reg, link: bool },
-    Ret { rn: Reg },
-    Svc { imm: u32 },
-    Brk { imm: u32 },
+    B {
+        target: u64,
+        link: bool,
+    },
+    BCond {
+        cond: u32,
+        target: u64,
+    },
+    Cbz {
+        sf: bool,
+        nz: bool,
+        rt: Reg,
+        target: u64,
+    },
+    Tbz {
+        nz: bool,
+        rt: Reg,
+        bit: u32,
+        target: u64,
+    },
+    Br {
+        rn: Reg,
+        link: bool,
+    },
+    Ret {
+        rn: Reg,
+    },
+    Svc {
+        imm: u32,
+    },
+    Brk {
+        imm: u32,
+    },
     Hint,
     Barrier,
-    Mrs { rt: Reg, sysreg: u32 },
-    Msr { sysreg: u32, rt: Reg },
+    Mrs {
+        rt: Reg,
+        sysreg: u32,
+    },
+    Msr {
+        sysreg: u32,
+        rt: Reg,
+    },
 
-    Load { rt: Reg, size: u32, ext: LoadExt, addr: Addr },
-    Store { rt: Reg, size: u32, addr: Addr },
-    Pair { load: bool, size: u32, ext: LoadExt, rt: Reg, rt2: Reg, base: Reg, off: i64, mode: IdxMode },
+    Load {
+        rt: Reg,
+        size: u32,
+        ext: LoadExt,
+        addr: Addr,
+    },
+    Store {
+        rt: Reg,
+        size: u32,
+        addr: Addr,
+    },
+    Pair {
+        load: bool,
+        size: u32,
+        ext: LoadExt,
+        rt: Reg,
+        rt2: Reg,
+        base: Reg,
+        off: i64,
+        mode: IdxMode,
+    },
     Prfm,
 
-    LogicReg { sf: bool, op: LogicOp, invert: bool, setflags: bool, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u32 },
-    AddSubReg { sf: bool, sub: bool, setflags: bool, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u32 },
-    AddSubExt { sf: bool, sub: bool, setflags: bool, rd: Reg, rn: Reg, rm: Reg, ext: Extend, amount: u32 },
-    AddSubCarry { sf: bool, sub: bool, setflags: bool, rd: Reg, rn: Reg, rm: Reg },
-    CondCmp { sf: bool, sub: bool, rn: Reg, op2: Operand, nzcv: u32, cond: u32 },
-    CondSel { sf: bool, op: CsOp, rd: Reg, rn: Reg, rm: Reg, cond: u32 },
-    Dp1 { sf: bool, op: Dp1Op, rd: Reg, rn: Reg },
-    Dp2 { sf: bool, op: Dp2Op, rd: Reg, rn: Reg, rm: Reg },
-    Dp3 { sf: bool, op: Dp3Op, rd: Reg, rn: Reg, rm: Reg, ra: Reg },
+    LogicReg {
+        sf: bool,
+        op: LogicOp,
+        invert: bool,
+        setflags: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        shift: Shift,
+        amount: u32,
+    },
+    AddSubReg {
+        sf: bool,
+        sub: bool,
+        setflags: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        shift: Shift,
+        amount: u32,
+    },
+    AddSubExt {
+        sf: bool,
+        sub: bool,
+        setflags: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        ext: Extend,
+        amount: u32,
+    },
+    AddSubCarry {
+        sf: bool,
+        sub: bool,
+        setflags: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    CondCmp {
+        sf: bool,
+        sub: bool,
+        rn: Reg,
+        op2: Operand,
+        nzcv: u32,
+        cond: u32,
+    },
+    CondSel {
+        sf: bool,
+        op: CsOp,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        cond: u32,
+    },
+    Dp1 {
+        sf: bool,
+        op: Dp1Op,
+        rd: Reg,
+        rn: Reg,
+    },
+    Dp2 {
+        sf: bool,
+        op: Dp2Op,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    Dp3 {
+        sf: bool,
+        op: Dp3Op,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        ra: Reg,
+    },
 
     Unknown,
 }
@@ -363,7 +515,12 @@ fn branch_sys(pc: u64, w: u32) -> Kind {
         return Kind::B { target: rel(pc, bits(w, 25, 0), 26), link: bit(w, 31) };
     }
     if w & 0x7e00_0000 == 0x3400_0000 {
-        return Kind::Cbz { sf: bit(w, 31), nz: bit(w, 24), rt: rz(bits(w, 4, 0)), target: rel(pc, bits(w, 23, 5), 19) };
+        return Kind::Cbz {
+            sf: bit(w, 31),
+            nz: bit(w, 24),
+            rt: rz(bits(w, 4, 0)),
+            target: rel(pc, bits(w, 23, 5), 19),
+        };
     }
     if w & 0x7e00_0000 == 0x3600_0000 {
         return Kind::Tbz {
@@ -616,7 +773,12 @@ fn ldst(pc: u64, w: u32) -> Kind {
             return Kind::Unknown;
         }
         let shift = if bit(w, 12) { size.trailing_zeros() as u8 } else { 0 };
-        return ldst_int(size, opc, rz(rt), Addr::Reg { base: rs(rn), rm: rz(bits(w, 20, 16)), ext: Extend::from(option), shift });
+        return ldst_int(
+            size,
+            opc,
+            rz(rt),
+            Addr::Reg { base: rs(rn), rm: rz(bits(w, 20, 16)), ext: Extend::from(option), shift },
+        );
     }
     Kind::Unknown
 }
