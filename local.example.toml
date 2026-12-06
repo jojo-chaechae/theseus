@@ -1,0 +1,12 @@
+# Machine-local settings. Copy to local.toml (git-ignored) and fill in.
+# Tools and tests that need a real game read its dump location from here; nothing here is committed.
+
+[dumps]
+# Folders or files of your own dumps, by source platform.
+switch1 = ""
+switch2 = ""
+ps5 = ""
+
+[keys]
+# Your own console's key file, for sources whose dumps are encrypted (switch1 NSP/XCI).
+switch1 = ""

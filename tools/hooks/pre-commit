@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Install with: git config core.hooksPath tools/hooks
+set -e
+cd "$(git rev-parse --show-toplevel)"
+staged=$(git diff --cached --name-only --diff-filter=ACM)
+[ -z "$staged" ] && exit 0
+python3 tools/check_content.py $staged
+if echo "$staged" | grep -q '\.rs$'; then cargo fmt --all --check; fi
