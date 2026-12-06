@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Bumped on any change to ThCtx, the rt_* entry points or the symbols the builder emits;
+// must equal llvm::ABI_VERSION.
+#define THESEUS_ABI_VERSION 1
+
 typedef struct ThCtx {
     uint64_t x[31];   // 0
     uint64_t sp;      // 248

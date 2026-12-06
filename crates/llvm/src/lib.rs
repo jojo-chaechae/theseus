@@ -11,6 +11,9 @@ use gir::{BinOp, Cast, Function, Loc, Op, Pred, Term, Ty, UnOp, Val};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
+/// The runtime ABI this emitter targets; must equal THESEUS_ABI_VERSION in rt.h.
+pub const ABI_VERSION: u32 = 1;
+
 pub struct ModuleMeta {
     pub entry: u64,
     pub image_path: String,
@@ -115,6 +118,7 @@ pub fn emit_module(funcs: &[Function], meta: &ModuleMeta) -> String {
         o.push_str("\n]\n");
     }
     writeln!(o, "@theseus_entry = hidden constant i64 {}", meta.entry as i64).unwrap();
+    writeln!(o, "@theseus_abi_version = hidden constant i32 {ABI_VERSION}").unwrap();
     let (n, text) = cstr(&meta.image_path);
     writeln!(o, "@theseus_image_path = hidden constant [{n} x i8] c\"{text}\"").unwrap();
     m.out

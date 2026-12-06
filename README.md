@@ -10,7 +10,8 @@ is built on the user's machine from their own copy.
 
 ## Status
 
-Phase 1 has started; see [docs/status.md](docs/status.md).
+Version 0.1.0. v1.0.0 targets Windows, Linux, macOS, Android and iOS (x86-64 and arm64 each) from
+Switch, Switch 2 and PS5 sources: [docs/roadmap.md](docs/roadmap.md). Current state: [docs/status.md](docs/status.md).
 
 ## Layout
 

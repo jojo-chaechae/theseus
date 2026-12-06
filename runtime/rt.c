@@ -23,6 +23,7 @@ extern const ThFnEntry theseus_fn_table[];
 extern const uint64_t theseus_fn_count;
 extern const uint64_t theseus_entry;
 extern const char theseus_image_path[];
+extern const uint32_t theseus_abi_version;
 
 _Noreturn void rt_fatal(const char *fmt, ...) {
     va_list ap;
@@ -175,6 +176,9 @@ static void load_image(const char *path) {
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
+    if (theseus_abi_version != THESEUS_ABI_VERSION)
+        rt_fatal("lifted code is for runtime ABI %u, this runtime is ABI %u", theseus_abi_version,
+                 THESEUS_ABI_VERSION);
     const char *path = getenv("THESEUS_IMAGE");
     if (!path) path = theseus_image_path;
     load_image(path);

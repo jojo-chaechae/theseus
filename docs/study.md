@@ -198,3 +198,22 @@ Rough order of what decides the design:
 4. Start from the closest existing repo, not from scratch: totk-pc-recomp / mkw-recomp for Switch → PC,
    nxnative/BananaNative for Switch → ARM devices, larp/VIctory for Xbox Series → PC.
 5. Budget most time for shaders, CPU↔GPU memory sync and frame pacing; the CPU lift is the smaller part.
+
+## Addendum: AnyPS5 (studied 2026-12-07)
+
+`boykopovar/AnyPS5`, GPL-2.0-only, C++ (about 6.4k .cpp files), very high commit rate. PS5 → Linux,
+Windows, macOS (relinker only on macOS; Rosetta via `--to-rosetta`).
+
+- **CPU:** no translation. The relinker converts the PS5 ELF into a native ELF or PE: reads imports by
+  NID, checks syscalls, builds a SysV dynamic section, converts bundled `sce_module` modules, writes
+  entry stubs per host. Optional lowering of AMD-only instructions for Intel hosts (`--to-intel`) and
+  of BMI/AVX2-era instructions for Rosetta or AVX-only CPUs (`--to-rosetta`, `--to-avx`). Hosts need
+  Zen 2's extensions (AVX2, FMA, F16C, BMI1/2, LZCNT, MOVBE).
+- **OS:** 414 system libraries in `core/libs/prx`, each a host shared library whose exports are renamed
+  to their NIDs after the build, so the OS loader binds the game's imports directly. Guest heap
+  separate from the host allocator; FreeBSD libthr as the reference for pthread semantics.
+- **Graphics:** AGC/PM4 command buffers (DCB/ACB) executed into Vulkan; RDNA2 shader recompiler
+  (decoder, control-flow structurization, IR, SSA, SPIR-V back end); compiled variants cached.
+- **Patches:** a strict TOML subset with expected bytes per range, applied before every later stage.
+- Relevance to Theseus: the `ps5` source pack's reference for library behaviour, NIDs, PM4 and RDNA2.
+  The license is incompatible with GPL-3.0-or-later, so no code is copied.

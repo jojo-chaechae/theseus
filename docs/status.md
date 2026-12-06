@@ -1,5 +1,7 @@
 # Status
 
+Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md).
+
 ## Done
 
 - Workspace: GIR, AArch64 front end, LLVM back end, ELF images, the `theseus` builder, C runtime.
@@ -18,12 +20,10 @@
 - Source pack `a64-linux-test` and `tools/difftest.py`: 3 test programs x 5 optimization levels,
   15/15 matching qemu-aarch64 (stdout and exit code).
 
-## Next (phase 1, in order)
+## Next: 0.2.0 (AArch64 front end complete for user code)
 
 1. Jump tables: resolve `br` through bounded tables (tests currently build with `-fno-jump-tables`).
 2. Runtime fallback for code discovery missed: a GIR interpreter, misses logged for the next build.
 3. Exclusives, acquire/release, LSE atomics; threads in the test pack (`clone`, futex).
 4. SIMD and floating point (GIR vector and FP types with explicit FP mode).
 5. ABI-aware state sync: flags dead at calls and returns, AAPCS64 callee-saved registers trusted.
-6. Switch homebrew as the second test platform: NRO/NSO images, a minimal Horizon (SVCs for
-   memory, threads, debug output, exit), built from our own homebrew test programs with devkitPro.

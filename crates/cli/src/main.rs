@@ -11,6 +11,7 @@ usage:
   theseus lift   <image> [--gir] [-o <file>]   GIR (--gir) or LLVM IR
   theseus build  <image> -o <exe> [--work <dir>] [--cc <clang>] [--opt <level>]
   theseus stats  <image>                       functions, instructions, unsupported words
+  theseus --version
 
 environment:
   THESEUS_RUNTIME   runtime source folder (default: the repository's runtime/)
@@ -23,6 +24,10 @@ fn main() -> ExitCode {
         Some("lift") => lift(&args[1..]),
         Some("build") => build(&args[1..]),
         Some("stats") => stats(&args[1..]),
+        Some("--version" | "version") => {
+            println!("theseus {} (runtime ABI {})", env!("CARGO_PKG_VERSION"), llvm::ABI_VERSION);
+            return ExitCode::SUCCESS;
+        }
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(2);
