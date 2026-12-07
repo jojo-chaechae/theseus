@@ -10,3 +10,8 @@ ps5 = ""
 [keys]
 # Your own console's key file, for sources whose dumps are encrypted (switch1 NSP/XCI).
 switch1 = ""
+
+[consoles.ps4]
+# A jailbroken PS4 on the local network (GoldHEN), for running ps4 builds and their tests.
+host = ""            # IP address or host name
+payload_port = 9090  # GoldHEN's payload loader

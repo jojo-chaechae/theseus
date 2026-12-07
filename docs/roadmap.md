@@ -35,7 +35,8 @@ brought up by community testers who have the hardware:
 Target tiers (a release blocker is a Tier 1 regression):
 - **Tier 1:** built and tested in CI on every merge: `linux-x64`, `windows-x64`.
 - **Tier 2:** built in CI, tested by the core team on real hardware before each release: `ps4`,
-  `android-arm64`.
+  `android-arm64`. The `ps4` reference console runs GoldHEN on firmware 14.02; other GoldHEN
+  firmwares are community-tested.
 - **Tier 3:** community-tested. Kept compiling where CI can cross-build, otherwise best effort; the
   core team avoids design choices that close them off (page size, x18, no-JIT, Metal) and reviews
   fixes, but does not develop or test on them. Platform-layer code for them lands from contributors.
