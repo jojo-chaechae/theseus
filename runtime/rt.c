@@ -66,8 +66,9 @@ uint64_t rt_sysread(ThCtx *c, uint32_t reg) {
     case TH_SYS_TPIDRRO_EL0:
         return c->tpidrro;
     case TH_SYS_FPCR:
+        return c->fpcr;
     case TH_SYS_FPSR:
-        return 0;
+        return c->fpsr;
     case TH_SYS_CNTFRQ_EL0:
         return 19200000;
     case TH_SYS_CNTPCT_EL0:
@@ -91,7 +92,17 @@ void rt_syswrite(ThCtx *c, uint32_t reg, uint64_t v) {
         c->tpidr = v;
         return;
     case TH_SYS_FPCR:
+        // Lifted code computes in the GIR FP mode: round to nearest even, subnormals kept, no
+        // traps. DN only changes NaN payloads, which GIR leaves unspecified; FZ16 only matters
+        // to binary16 arithmetic, which the front end does not lift.
+        if (v & ~(uint64_t)((1u << 25) | (1u << 19)))
+            rt_fatal("FPCR %#llx asks for a floating-point mode Theseus does not support "
+                     "(rounding mode, flush to zero, alternative half precision or traps)",
+                     (unsigned long long)v);
+        c->fpcr = (uint32_t)v;
+        return;
     case TH_SYS_FPSR:
+        c->fpsr = (uint32_t)v;
         return;
     }
     rt_fatal("write of unsupported system register %#x", reg);

@@ -12,6 +12,8 @@ pub mod abi;
 use std::collections::BTreeSet;
 use std::fmt;
 
+/// Value types. Integers have no signedness; floating point is IEEE 754 binary16/32/64. A vector
+/// is up to 128 bits of lanes; operations on vectors act lane by lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Ty {
     I1,
@@ -20,6 +22,42 @@ pub enum Ty {
     I32,
     I64,
     I128,
+    F16,
+    F32,
+    F64,
+    Vec(Elem, u8),
+}
+
+/// A vector lane type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Elem {
+    I1,
+    I8,
+    I16,
+    I32,
+    I64,
+    F16,
+    F32,
+    F64,
+}
+
+impl Elem {
+    pub fn ty(self) -> Ty {
+        match self {
+            Elem::I1 => Ty::I1,
+            Elem::I8 => Ty::I8,
+            Elem::I16 => Ty::I16,
+            Elem::I32 => Ty::I32,
+            Elem::I64 => Ty::I64,
+            Elem::F16 => Ty::F16,
+            Elem::F32 => Ty::F32,
+            Elem::F64 => Ty::F64,
+        }
+    }
+
+    pub fn bits(self) -> u32 {
+        self.ty().bits()
+    }
 }
 
 impl Ty {
@@ -27,13 +65,15 @@ impl Ty {
         match self {
             Ty::I1 => 1,
             Ty::I8 => 8,
-            Ty::I16 => 16,
-            Ty::I32 => 32,
-            Ty::I64 => 64,
+            Ty::I16 | Ty::F16 => 16,
+            Ty::I32 | Ty::F32 => 32,
+            Ty::I64 | Ty::F64 => 64,
             Ty::I128 => 128,
+            Ty::Vec(e, n) => e.bits() * n as u32,
         }
     }
 
+    /// The integer type of this many bits.
     pub fn from_bits(bits: u32) -> Ty {
         match bits {
             1 => Ty::I1,
@@ -50,14 +90,90 @@ impl Ty {
         Ty::from_bits(bytes * 8)
     }
 
+    /// The floating-point type of this many bits.
+    pub fn float(bits: u32) -> Ty {
+        match bits {
+            16 => Ty::F16,
+            32 => Ty::F32,
+            64 => Ty::F64,
+            _ => panic!("GIR has no {bits}-bit floating-point type"),
+        }
+    }
+
+    /// `lanes` lanes of `e`, or `e` itself for one lane.
+    pub fn vec(e: Elem, lanes: u32) -> Ty {
+        if lanes == 1 { e.ty() } else { Ty::Vec(e, lanes as u8) }
+    }
+
     pub fn mask(self) -> u128 {
-        if self == Ty::I128 { u128::MAX } else { (1u128 << self.bits()) - 1 }
+        let b = self.bits();
+        if b == 128 { u128::MAX } else { (1u128 << b) - 1 }
+    }
+
+    pub fn is_int(self) -> bool {
+        matches!(self, Ty::I1 | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::I128)
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Ty::F16 | Ty::F32 | Ty::F64)
+    }
+
+    /// The lane type (the type itself for scalars).
+    pub fn scalar(self) -> Ty {
+        match self {
+            Ty::Vec(e, _) => e.ty(),
+            t => t,
+        }
+    }
+
+    pub fn lanes(self) -> u32 {
+        match self {
+            Ty::Vec(_, n) => n as u32,
+            _ => 1,
+        }
+    }
+
+    pub fn elem(self) -> Elem {
+        match self.scalar() {
+            Ty::I1 => Elem::I1,
+            Ty::I8 => Elem::I8,
+            Ty::I16 => Elem::I16,
+            Ty::I32 => Elem::I32,
+            Ty::I64 => Elem::I64,
+            Ty::F16 => Elem::F16,
+            Ty::F32 => Elem::F32,
+            Ty::F64 => Elem::F64,
+            t => panic!("{t} is not a lane type"),
+        }
+    }
+
+    /// The same shape with lanes of `e`.
+    pub fn with_elem(self, e: Elem) -> Ty {
+        Ty::vec(e, self.lanes())
+    }
+
+    /// The name LLVM uses in intrinsic suffixes (`i32`, `f64`, `v4f32`).
+    pub fn mangle(self) -> String {
+        match self {
+            Ty::Vec(e, n) => format!("v{n}{}", e.ty().mangle()),
+            Ty::F16 => "f16".into(),
+            Ty::F32 => "f32".into(),
+            Ty::F64 => "f64".into(),
+            t => format!("i{}", t.bits()),
+        }
     }
 }
 
+/// The LLVM spelling (`i32`, `float`, `<4 x float>`), which the GIR text form uses too.
 impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "i{}", self.bits())
+        match self {
+            Ty::F16 => write!(f, "half"),
+            Ty::F32 => write!(f, "float"),
+            Ty::F64 => write!(f, "double"),
+            Ty::Vec(e, n) => write!(f, "<{n} x {}>", e.ty()),
+            t => write!(f, "i{}", t.bits()),
+        }
     }
 }
 
@@ -93,7 +209,12 @@ pub enum Loc {
     ExclAddr,
     /// ... and the value it loaded, zero-extended (128 bits for 64-bit pairs).
     ExclVal,
+    /// SIMD and floating-point register V0..V31, as 16 bytes.
+    Q(u8),
 }
+
+/// The type of a SIMD and floating-point register location.
+pub const VREG: Ty = Ty::Vec(Elem::I8, 16);
 
 impl Loc {
     pub fn ty(self) -> Ty {
@@ -101,6 +222,7 @@ impl Loc {
             Loc::X(_) | Loc::Sp | Loc::ExclAddr => Ty::I64,
             Loc::N | Loc::Z | Loc::C | Loc::V => Ty::I1,
             Loc::ExclVal => Ty::I128,
+            Loc::Q(_) => VREG,
         }
     }
 }
@@ -116,6 +238,7 @@ impl fmt::Display for Loc {
             Loc::V => write!(f, "vf"),
             Loc::ExclAddr => write!(f, "excl_addr"),
             Loc::ExclVal => write!(f, "excl_val"),
+            Loc::Q(n) => write!(f, "q{n}"),
         }
     }
 }
@@ -136,6 +259,15 @@ pub enum BinOp {
     UDiv,
     /// Signed division with Arm semantics: x / 0 = 0, MIN / -1 = MIN.
     SDiv,
+    Smin,
+    Smax,
+    Umin,
+    Umax,
+    /// Saturating add and subtract.
+    SaddSat,
+    UaddSat,
+    SsubSat,
+    UsubSat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,11 +319,72 @@ pub enum RmwOp {
     Umin,
 }
 
+/// Conversions; the result type is the instruction's type. Vectors convert lane by lane and keep
+/// their lane count, except `Bitcast`, which only keeps the total width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cast {
     Zext,
     Sext,
     Trunc,
+    Bitcast,
+    FpExt,
+    FpTrunc,
+    SiToFp,
+    UiToFp,
+    /// Float to integer, rounding toward zero; out-of-range values saturate, NaN gives 0.
+    FpToSiSat,
+    FpToUiSat,
+}
+
+/// Floating-point arithmetic. All of it rounds to nearest, ties to even, with subnormals kept
+/// (the GIR FP mode); NaN results are some quiet NaN, payload unspecified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    /// IEEE 754-2019 minimum / maximum: NaN if either is NaN, -0 < +0.
+    Min,
+    Max,
+    /// minNum / maxNum: a quiet NaN operand loses to a number.
+    MinNum,
+    MaxNum,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FUnOp {
+    Neg,
+    Abs,
+    Sqrt,
+    /// Round to an integral value.
+    Round(RoundMode),
+    /// Arm's reciprocal and reciprocal square root estimates (FRECPE / FRSQRTE), bit exact.
+    RecipEst,
+    RsqrtEst,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundMode {
+    NearestEven,
+    NearestAway,
+    Up,
+    Down,
+    Zero,
+}
+
+/// Floating-point comparisons: ordered (false if either is NaN) except `Une` and `Uno`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FPred {
+    Eq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    /// Unordered or not equal.
+    Une,
+    /// Either is NaN.
+    Uno,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -204,6 +397,19 @@ pub enum Op {
     Cmp(Pred, Val, Val),
     Select(Val, Val, Val),
     Cast(Cast, Val),
+    FBin(FBinOp, Val, Val),
+    FUn(FUnOp, Val),
+    /// a * b + c with one rounding.
+    Fma(Val, Val, Val),
+    /// Compare; vectors give a vector of i1.
+    FCmp(FPred, Val, Val),
+    /// A vector with every lane set to the scalar.
+    Splat(Val),
+    Extract(Val, u8),
+    Insert(Val, Val, u8),
+    /// Lanes picked from the concatenation of two vectors of the same type (a's lanes first);
+    /// the result has one lane per index.
+    Shuffle(Val, Val, Vec<u8>),
     /// Funnel shift right: the low half of (a:b) >> (c mod width).
     Fshr(Val, Val, Val),
     Load(Val),
@@ -384,6 +590,7 @@ impl Builder {
     pub fn bin(&mut self, op: BinOp, a: Val, b: Val) -> Val {
         let ty = self.ty(a);
         assert_eq!(ty, self.ty(b), "{op:?}: operand types differ");
+        assert!(ty.scalar().is_int(), "{op:?} of {ty}");
         self.emit(ty, Op::Bin(op, a, b))
     }
 
@@ -424,6 +631,7 @@ impl Builder {
 
     pub fn un(&mut self, op: UnOp, a: Val) -> Val {
         let ty = self.ty(a);
+        assert!(ty.scalar().is_int(), "{op:?} of {ty}");
         self.emit(ty, Op::Un(op, a))
     }
 
@@ -431,9 +639,12 @@ impl Builder {
         self.un(UnOp::Not, a)
     }
 
+    /// Integer compare: i1, or a vector of i1 for vectors.
     pub fn cmp(&mut self, p: Pred, a: Val, b: Val) -> Val {
-        assert_eq!(self.ty(a), self.ty(b), "cmp {p:?}: operand types differ");
-        self.emit(Ty::I1, Op::Cmp(p, a, b))
+        let ty = self.ty(a);
+        assert_eq!(ty, self.ty(b), "cmp {p:?}: operand types differ");
+        assert!(ty.scalar().is_int(), "cmp {p:?} of {ty}");
+        self.emit(ty.with_elem(Elem::I1), Op::Cmp(p, a, b))
     }
 
     pub fn cmp_k(&mut self, p: Pred, a: Val, k: u128) -> Val {
@@ -442,38 +653,105 @@ impl Builder {
         self.cmp(p, a, kv)
     }
 
+    /// `c` is i1, or for vectors a vector of i1 choosing lane by lane.
     pub fn select(&mut self, c: Val, a: Val, b: Val) -> Val {
-        assert_eq!(self.ty(c), Ty::I1, "select condition must be i1");
         let ty = self.ty(a);
         assert_eq!(ty, self.ty(b), "select: arm types differ");
+        let ct = self.ty(c);
+        assert!(ct == Ty::I1 || ct == ty.with_elem(Elem::I1), "select of {ty} on {ct}");
         self.emit(ty, Op::Select(c, a, b))
     }
 
-    pub fn zext(&mut self, v: Val, to: Ty) -> Val {
+    /// Any conversion; same-type conversions are dropped.
+    pub fn cast(&mut self, k: Cast, v: Val, to: Ty) -> Val {
         let from = self.ty(v);
-        if from == to {
+        if from == to && matches!(k, Cast::Zext | Cast::Sext | Cast::Trunc | Cast::Bitcast) {
             return v;
         }
-        assert!(from.bits() < to.bits(), "zext {from} to {to}");
-        self.emit(to, Op::Cast(Cast::Zext, v))
+        let (fs, ts) = (from.scalar(), to.scalar());
+        let ok = match k {
+            Cast::Bitcast => from.bits() == to.bits(),
+            _ if from.lanes() != to.lanes() => false,
+            Cast::Zext | Cast::Sext => fs.is_int() && ts.is_int() && fs.bits() < ts.bits(),
+            Cast::Trunc => fs.is_int() && ts.is_int() && fs.bits() > ts.bits(),
+            Cast::FpExt => fs.is_float() && ts.is_float() && fs.bits() < ts.bits(),
+            Cast::FpTrunc => fs.is_float() && ts.is_float() && fs.bits() > ts.bits(),
+            Cast::SiToFp | Cast::UiToFp => fs.is_int() && ts.is_float(),
+            Cast::FpToSiSat | Cast::FpToUiSat => fs.is_float() && ts.is_int(),
+        };
+        assert!(ok, "{k:?} {from} to {to}");
+        self.emit(to, Op::Cast(k, v))
+    }
+
+    pub fn zext(&mut self, v: Val, to: Ty) -> Val {
+        self.cast(Cast::Zext, v, to)
     }
 
     pub fn sext(&mut self, v: Val, to: Ty) -> Val {
-        let from = self.ty(v);
-        if from == to {
-            return v;
-        }
-        assert!(from.bits() < to.bits(), "sext {from} to {to}");
-        self.emit(to, Op::Cast(Cast::Sext, v))
+        self.cast(Cast::Sext, v, to)
     }
 
     pub fn trunc(&mut self, v: Val, to: Ty) -> Val {
-        let from = self.ty(v);
-        if from == to {
-            return v;
-        }
-        assert!(from.bits() > to.bits(), "trunc {from} to {to}");
-        self.emit(to, Op::Cast(Cast::Trunc, v))
+        self.cast(Cast::Trunc, v, to)
+    }
+
+    pub fn bitcast(&mut self, v: Val, to: Ty) -> Val {
+        self.cast(Cast::Bitcast, v, to)
+    }
+
+    pub fn fbin(&mut self, op: FBinOp, a: Val, b: Val) -> Val {
+        let ty = self.ty(a);
+        assert_eq!(ty, self.ty(b), "{op:?}: operand types differ");
+        assert!(ty.scalar().is_float(), "{op:?} of {ty}");
+        self.emit(ty, Op::FBin(op, a, b))
+    }
+
+    pub fn fun(&mut self, op: FUnOp, a: Val) -> Val {
+        let ty = self.ty(a);
+        assert!(ty.scalar().is_float(), "{op:?} of {ty}");
+        self.emit(ty, Op::FUn(op, a))
+    }
+
+    pub fn fma(&mut self, a: Val, b: Val, c: Val) -> Val {
+        let ty = self.ty(a);
+        assert!(ty == self.ty(b) && ty == self.ty(c) && ty.scalar().is_float(), "fma of {ty}");
+        self.emit(ty, Op::Fma(a, b, c))
+    }
+
+    pub fn fcmp(&mut self, p: FPred, a: Val, b: Val) -> Val {
+        let ty = self.ty(a);
+        assert_eq!(ty, self.ty(b), "fcmp {p:?}: operand types differ");
+        assert!(ty.scalar().is_float(), "fcmp {p:?} of {ty}");
+        self.emit(ty.with_elem(Elem::I1), Op::FCmp(p, a, b))
+    }
+
+    pub fn splat(&mut self, v: Val, lanes: u32) -> Val {
+        let ty = self.ty(v);
+        assert!(lanes > 1, "splat to {lanes} lanes");
+        self.emit(Ty::vec(ty.elem(), lanes), Op::Splat(v))
+    }
+
+    pub fn extract(&mut self, v: Val, lane: u32) -> Val {
+        let ty = self.ty(v);
+        assert!(lane < ty.lanes() && ty.lanes() > 1, "extract lane {lane} of {ty}");
+        self.emit(ty.scalar(), Op::Extract(v, lane as u8))
+    }
+
+    pub fn insert(&mut self, vec: Val, v: Val, lane: u32) -> Val {
+        let ty = self.ty(vec);
+        assert!(lane < ty.lanes() && ty.lanes() > 1, "insert lane {lane} of {ty}");
+        assert_eq!(ty.scalar(), self.ty(v), "insert: lane type differs");
+        self.emit(ty, Op::Insert(vec, v, lane as u8))
+    }
+
+    pub fn shuffle(&mut self, a: Val, b: Val, idx: Vec<u8>) -> Val {
+        let ty = self.ty(a);
+        assert_eq!(ty, self.ty(b), "shuffle: operand types differ");
+        assert!(ty.lanes() > 1 && idx.len() > 1, "shuffle of {ty}");
+        assert!(idx.iter().all(|&i| (i as u32) < 2 * ty.lanes()), "shuffle index out of range");
+        let rt = Ty::vec(ty.elem(), idx.len() as u32);
+        assert!(rt.bits() <= 128, "shuffle result wider than 128 bits");
+        self.emit(rt, Op::Shuffle(a, b, idx))
     }
 
     /// Zero-extend or truncate to `to`.
@@ -569,6 +847,14 @@ impl fmt::Display for Function {
                     Op::Select(c, a, b) => write!(f, "select {c}, {a}, {b}")?,
                     Op::Cast(k, v) => write!(f, "{k:?} {v}")?,
                     Op::Fshr(a, b, c) => write!(f, "fshr {a}, {b}, {c}")?,
+                    Op::FBin(op, a, b) => write!(f, "f{op:?} {a}, {b}")?,
+                    Op::FUn(op, a) => write!(f, "f{op:?} {a}")?,
+                    Op::Fma(a, b, c) => write!(f, "fma {a}, {b}, {c}")?,
+                    Op::FCmp(p, a, b) => write!(f, "fcmp.{p:?} {a}, {b}")?,
+                    Op::Splat(v) => write!(f, "splat {v}")?,
+                    Op::Extract(v, i) => write!(f, "extract {v}, {i}")?,
+                    Op::Insert(v, x, i) => write!(f, "insert {v}, {x}, {i}")?,
+                    Op::Shuffle(a, b, idx) => write!(f, "shuffle {a}, {b}, {idx:?}")?,
                     Op::Load(a) => write!(f, "load {a}")?,
                     Op::Store(a, v) => write!(f, "store {a}, {v}")?,
                     Op::AtomicLoad(a, o) => write!(f, "load.atomic.{o:?} {a}")?,

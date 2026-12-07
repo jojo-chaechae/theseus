@@ -7,8 +7,12 @@
 //!
 //! The context layout must match `runtime/include/theseus/rt.h`.
 
-use gir::abi::{OFF_TPIDR, OFF_TPIDRRO, SYS_TPIDR_EL0, SYS_TPIDRRO_EL0, loc_off};
-use gir::{BinOp, Cast, Function, Loc, Op, Ord, Pred, RmwOp, Term, Ty, UnOp, Val};
+use gir::abi::{
+    OFF_FPCR, OFF_FPSR, OFF_TPIDR, OFF_TPIDRRO, SYS_FPCR, SYS_FPSR, SYS_TPIDR_EL0, SYS_TPIDRRO_EL0, loc_off,
+};
+use gir::{
+    BinOp, Cast, Elem, FBinOp, FPred, FUnOp, Function, Loc, Op, Ord, Pred, RmwOp, RoundMode, Term, Ty, UnOp, Val,
+};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
@@ -50,6 +54,7 @@ fn ctx_align(ty: Ty) -> u32 {
     if ty == Ty::I1 { 1 } else { 8 }
 }
 
+/// An integer constant (other types are materialized by a bitcast where they are defined).
 fn lit(ty: Ty, v: u128) -> String {
     match ty {
         Ty::I1 => (if v & 1 == 1 { "true" } else { "false" }).to_string(),
@@ -58,6 +63,16 @@ fn lit(ty: Ty, v: u128) -> String {
             let b = ty.bits();
             format!("{}", ((v << (128 - b)) as i128) >> (128 - b))
         }
+    }
+}
+
+/// All ones in every lane.
+fn all_ones(ty: Ty) -> String {
+    match ty {
+        Ty::I1 => "true".into(),
+        Ty::Vec(Elem::I1, _) => "splat (i1 true)".into(),
+        Ty::Vec(e, _) => format!("splat ({} -1)", e.ty()),
+        _ => "-1".into(),
     }
 }
 
@@ -161,9 +176,14 @@ impl<'a> FnEmit<'a> {
 
     fn v(&self, v: Val) -> String {
         match self.f.konst(v) {
-            Some(k) => lit(self.f.ty(v), k),
-            None => format!("%v{}", v.0),
+            Some(k) if self.f.ty(v).is_int() => lit(self.f.ty(v), k),
+            _ => format!("%v{}", v.0),
         }
+    }
+
+    /// `ty v` for an operand.
+    fn tv(&self, v: Val) -> String {
+        format!("{} {}", self.ty(v), self.v(v))
     }
 
     fn ty(&self, v: Val) -> Ty {
@@ -171,9 +191,102 @@ impl<'a> FnEmit<'a> {
     }
 
     fn intrinsic(&mut self, name: &str, ty: Ty, params: &str) -> String {
-        let full = format!("llvm.{name}.{ty}");
+        let full = format!("llvm.{name}.{}", ty.mangle());
         self.m.decls.insert(format!("declare {ty} @{full}({params})"));
         full
+    }
+
+    /// `d = call @llvm.<name>.<ty>(args)` for a lane-wise intrinsic whose operands all have type `ty`.
+    fn call_same(&mut self, d: &str, name: &str, ty: Ty, args: &[Val]) {
+        let params = vec![ty.to_string(); args.len()].join(", ");
+        let f = self.intrinsic(name, ty, &params);
+        let a: Vec<String> = args.iter().map(|&a| self.tv(a)).collect();
+        self.line(format!("{d} = call {ty} @{f}({})", a.join(", ")));
+    }
+
+    /// llvm.minimum / llvm.maximum with a quiet result: GIR's FP operations return quiet NaNs, and
+    /// LLVM may pass a signaling NaN operand through (x86 lowers these to selects). FMINNM after
+    /// FMIN, as in the pairwise reductions, depends on it.
+    fn min_max(&mut self, d: &str, op: &str, ty: Ty, a: &str, b: &str) {
+        let t = self.t();
+        let f = self.intrinsic(op, ty, &format!("{ty}, {ty}"));
+        self.line(format!("{t} = call {ty} @{f}({ty} {a}, {ty} {b})"));
+        let c = self.intrinsic("canonicalize", ty, &ty.to_string());
+        self.line(format!("{d} = call {ty} @{c}({ty} {t})"));
+    }
+
+    /// Arm's FMINNM / FMAXNM: a quiet NaN is replaced by the identity (+inf for min, -inf for max)
+    /// when the other operand is not a quiet NaN, then minimum / maximum (NaN if either is NaN,
+    /// -0 < +0). LLVM's minnum would leave the sign of a zero result open.
+    fn min_max_num(&mut self, d: &str, ty: Ty, a: Val, b: Val, op: &str, identity: &str) {
+        let s = ty.scalar();
+        let ie = match s.bits() {
+            16 => Elem::I16,
+            32 => Elem::I32,
+            _ => Elem::I64,
+        };
+        let it = ty.with_elem(ie);
+        // The top fraction bit: set in a quiet NaN.
+        let qbit = 1u128
+            << match s.bits() {
+                16 => 9,
+                32 => 22,
+                _ => 51,
+            };
+        let splat = |x: String, t: Ty| if t.lanes() > 1 { format!("splat ({} {x})", t.scalar()) } else { x };
+        let cty = ty.with_elem(Elem::I1);
+        let quiet = |e: &mut Self, v: Val| -> String {
+            let (nan, ib, q, qn, r) = (e.t(), e.t(), e.t(), e.t(), e.t());
+            let sv = e.v(v);
+            e.line(format!("{nan} = fcmp uno {ty} {sv}, {sv}"));
+            e.line(format!("{ib} = bitcast {ty} {sv} to {it}"));
+            e.line(format!("{q} = and {it} {ib}, {}", splat(lit(it.scalar(), qbit), it)));
+            e.line(format!("{qn} = icmp ne {it} {q}, zeroinitializer"));
+            e.line(format!("{r} = and {cty} {nan}, {qn}"));
+            r
+        };
+        let (qa, qb) = (quiet(self, a), quiet(self, b));
+        let (nqa, nqb, ra, rb, a2, b2) = (self.t(), self.t(), self.t(), self.t(), self.t(), self.t());
+        let ones = all_ones(cty);
+        self.line(format!("{nqa} = xor {cty} {qa}, {ones}"));
+        self.line(format!("{nqb} = xor {cty} {qb}, {ones}"));
+        self.line(format!("{ra} = and {cty} {qa}, {nqb}"));
+        self.line(format!("{rb} = and {cty} {qb}, {nqa}"));
+        let idv = splat(identity.to_string(), ty);
+        let (sa, sb) = (self.v(a), self.v(b));
+        self.line(format!("{a2} = select {cty} {ra}, {ty} {idv}, {ty} {sa}"));
+        self.line(format!("{b2} = select {cty} {rb}, {ty} {idv}, {ty} {sb}"));
+        self.min_max(d, op, ty, &a2, &b2);
+    }
+
+    /// Arm's estimate instructions, through the runtime, a lane at a time.
+    fn estimate(&mut self, d: &str, rt_fn: &str, a: Val) {
+        let ty = self.ty(a);
+        let (s, it) = (ty.scalar(), Ty::from_bits(ty.scalar().bits()));
+        let name = format!("{rt_fn}{}", s.bits());
+        self.m.decls.insert(format!("declare {it} @{name}({it})"));
+        let one = |e: &mut Self, x: &str| -> String {
+            let (i, r, f) = (e.t(), e.t(), e.t());
+            e.line(format!("{i} = bitcast {s} {x} to {it}"));
+            e.line(format!("{r} = call {it} @{name}({it} {i})"));
+            e.line(format!("{f} = bitcast {it} {r} to {s}"));
+            f
+        };
+        if ty.lanes() == 1 {
+            let r = one(self, &self.v(a));
+            self.line(format!("{d} = bitcast {s} {r} to {s}"));
+            return;
+        }
+        let mut acc = "poison".to_string();
+        for l in 0..ty.lanes() {
+            let x = self.t();
+            let s_ = format!("{x} = extractelement {} {}, i64 {l}", ty, self.v(a));
+            self.line(s_);
+            let r = one(self, &x);
+            let n = if l + 1 == ty.lanes() { d.to_string() } else { self.t() };
+            self.line(format!("{n} = insertelement {ty} {acc}, {s} {r}, i64 {l}"));
+            acc = n;
+        }
     }
 
     fn spill(&mut self) {
@@ -252,7 +365,13 @@ impl<'a> FnEmit<'a> {
     fn inst(&mut self, dst: Option<Val>, op: &Op) {
         let d = dst.map(|v| format!("%v{}", v.0)).unwrap_or_default();
         match op {
-            Op::Const(_) => {}
+            Op::Const(k) => {
+                let ty = self.f.ty(dst.unwrap());
+                if !ty.is_int() {
+                    let it = Ty::from_bits(ty.bits());
+                    self.line(format!("{d} = bitcast {it} {} to {ty}", lit(it, *k)));
+                }
+            }
             Op::Get(l) => self.line(format!("{d} = load {}, ptr %l.{}", l.ty(), loc_name(*l))),
             Op::Set(l, v) => {
                 let s = format!("store {} {}, ptr %l.{}", l.ty(), self.v(*v), loc_name(*l));
@@ -295,9 +414,33 @@ impl<'a> FnEmit<'a> {
                             BinOp::Shl => "shl",
                             BinOp::Lshr => "lshr",
                             BinOp::Ashr => "ashr",
+                            BinOp::Smin => "smin",
+                            BinOp::Smax => "smax",
+                            BinOp::Umin => "umin",
+                            BinOp::Umax => "umax",
+                            BinOp::SaddSat => "sadd.sat",
+                            BinOp::UaddSat => "uadd.sat",
+                            BinOp::SsubSat => "ssub.sat",
+                            BinOp::UsubSat => "usub.sat",
                             BinOp::UDiv | BinOp::SDiv => unreachable!(),
                         };
-                        self.line(format!("{d} = {name} {ty} {a}, {b}"));
+                        let intrinsic = matches!(
+                            op,
+                            BinOp::Smin
+                                | BinOp::Smax
+                                | BinOp::Umin
+                                | BinOp::Umax
+                                | BinOp::SaddSat
+                                | BinOp::UaddSat
+                                | BinOp::SsubSat
+                                | BinOp::UsubSat
+                        );
+                        if intrinsic {
+                            let f = self.intrinsic(name, ty, &format!("{ty}, {ty}"));
+                            self.line(format!("{d} = call {ty} @{f}({ty} {a}, {ty} {b})"));
+                        } else {
+                            self.line(format!("{d} = {name} {ty} {a}, {b}"));
+                        }
                     }
                 }
             }
@@ -305,10 +448,7 @@ impl<'a> FnEmit<'a> {
                 let ty = self.ty(*a);
                 let a = self.v(*a);
                 match op {
-                    UnOp::Not => {
-                        let ones = if ty == Ty::I1 { "true".to_string() } else { "-1".to_string() };
-                        self.line(format!("{d} = xor {ty} {a}, {ones}"));
-                    }
+                    UnOp::Not => self.line(format!("{d} = xor {ty} {a}, {}", all_ones(ty))),
                     UnOp::Clz => {
                         let f = self.intrinsic("ctlz", ty, &format!("{ty}, i1"));
                         self.line(format!("{d} = call {ty} @{f}({ty} {a}, i1 false)"));
@@ -342,8 +482,7 @@ impl<'a> FnEmit<'a> {
                 self.line(s);
             }
             Op::Select(c, a, b) => {
-                let ty = self.ty(*a);
-                let s = format!("{d} = select i1 {}, {ty} {}, {ty} {}", self.v(*c), self.v(*a), self.v(*b));
+                let s = format!("{d} = select {}, {}, {}", self.tv(*c), self.tv(*a), self.tv(*b));
                 self.line(s);
             }
             Op::Cast(k, v) => {
@@ -353,6 +492,19 @@ impl<'a> FnEmit<'a> {
                     Cast::Zext => "zext",
                     Cast::Sext => "sext",
                     Cast::Trunc => "trunc",
+                    Cast::Bitcast => "bitcast",
+                    Cast::FpExt => "fpext",
+                    Cast::FpTrunc => "fptrunc",
+                    Cast::SiToFp => "sitofp",
+                    Cast::UiToFp => "uitofp",
+                    Cast::FpToSiSat | Cast::FpToUiSat => {
+                        let n = if *k == Cast::FpToSiSat { "fptosi" } else { "fptoui" };
+                        let full = format!("llvm.{n}.sat.{}.{}", to.mangle(), from.mangle());
+                        self.m.decls.insert(format!("declare {to} @{full}({from})"));
+                        let s = format!("{d} = call {to} @{full}({})", self.tv(*v));
+                        self.line(s);
+                        return;
+                    }
                 };
                 let s = format!("{d} = {name} {from} {} to {to}", self.v(*v));
                 self.line(s);
@@ -361,6 +513,87 @@ impl<'a> FnEmit<'a> {
                 let ty = self.ty(*a);
                 let f = self.intrinsic("fshr", ty, &format!("{ty}, {ty}, {ty}"));
                 let s = format!("{d} = call {ty} @{f}({ty} {}, {ty} {}, {ty} {})", self.v(*a), self.v(*b), self.v(*c));
+                self.line(s);
+            }
+            Op::FBin(op, a, b) => {
+                let ty = self.ty(*a);
+                let name = match op {
+                    FBinOp::Add => "fadd",
+                    FBinOp::Sub => "fsub",
+                    FBinOp::Mul => "fmul",
+                    FBinOp::Div => "fdiv",
+                    FBinOp::Min | FBinOp::Max => {
+                        let (sa, sb) = (self.v(*a), self.v(*b));
+                        let op = if *op == FBinOp::Min { "minimum" } else { "maximum" };
+                        return self.min_max(&d, op, ty, &sa, &sb);
+                    }
+                    FBinOp::MinNum => return self.min_max_num(&d, ty, *a, *b, "minimum", "0x7FF0000000000000"),
+                    FBinOp::MaxNum => return self.min_max_num(&d, ty, *a, *b, "maximum", "0xFFF0000000000000"),
+                };
+                let s = format!("{d} = {name} {ty} {}, {}", self.v(*a), self.v(*b));
+                self.line(s);
+            }
+            Op::FUn(op, a) => {
+                let ty = self.ty(*a);
+                let name = match op {
+                    FUnOp::Neg => {
+                        let s = format!("{d} = fneg {}", self.tv(*a));
+                        return self.line(s);
+                    }
+                    FUnOp::RecipEst => return self.estimate(&d, "rt_frecpe", *a),
+                    FUnOp::RsqrtEst => return self.estimate(&d, "rt_frsqrte", *a),
+                    FUnOp::Abs => "fabs",
+                    FUnOp::Sqrt => "sqrt",
+                    FUnOp::Round(RoundMode::NearestEven) => "roundeven",
+                    FUnOp::Round(RoundMode::NearestAway) => "round",
+                    FUnOp::Round(RoundMode::Up) => "ceil",
+                    FUnOp::Round(RoundMode::Down) => "floor",
+                    FUnOp::Round(RoundMode::Zero) => "trunc",
+                };
+                self.call_same(&d, name, ty, &[*a]);
+            }
+            Op::Fma(a, b, c) => {
+                let ty = self.ty(*a);
+                self.call_same(&d, "fma", ty, &[*a, *b, *c]);
+            }
+            Op::FCmp(p, a, b) => {
+                let pred = match p {
+                    FPred::Eq => "oeq",
+                    FPred::Lt => "olt",
+                    FPred::Le => "ole",
+                    FPred::Gt => "ogt",
+                    FPred::Ge => "oge",
+                    FPred::Une => "une",
+                    FPred::Uno => "uno",
+                };
+                let s = format!("{d} = fcmp {pred} {}, {}", self.tv(*a), self.v(*b));
+                self.line(s);
+            }
+            Op::Splat(v) => {
+                let ty = self.f.ty(dst.unwrap());
+                let t = self.t();
+                let s = format!("{t} = insertelement {ty} poison, {}, i64 0", self.tv(*v));
+                self.line(s);
+                let n = ty.lanes();
+                self.line(format!("{d} = shufflevector {ty} {t}, {ty} poison, <{n} x i32> zeroinitializer"));
+            }
+            Op::Extract(v, i) => {
+                let s = format!("{d} = extractelement {}, i64 {i}", self.tv(*v));
+                self.line(s);
+            }
+            Op::Insert(vec, v, i) => {
+                let s = format!("{d} = insertelement {}, {}, i64 {i}", self.tv(*vec), self.tv(*v));
+                self.line(s);
+            }
+            Op::Shuffle(a, b, idx) => {
+                let m: Vec<String> = idx.iter().map(|i| format!("i32 {i}")).collect();
+                let s = format!(
+                    "{d} = shufflevector {}, {}, <{} x i32> <{}>",
+                    self.tv(*a),
+                    self.tv(*b),
+                    idx.len(),
+                    m.join(", ")
+                );
                 self.line(s);
             }
             Op::Load(a) => {
@@ -444,6 +677,13 @@ impl<'a> FnEmit<'a> {
                 self.reload();
             }
             Op::SysRead(r) => match *r {
+                SYS_FPCR | SYS_FPSR => {
+                    let off = if *r == SYS_FPCR { OFF_FPCR } else { OFF_FPSR };
+                    let (p, x) = (self.t(), self.t());
+                    self.line(format!("{p} = getelementptr inbounds i8, ptr %c, i64 {off}"));
+                    self.line(format!("{x} = load i32, ptr {p}"));
+                    self.line(format!("{d} = zext i32 {x} to i64"));
+                }
                 SYS_TPIDR_EL0 | SYS_TPIDRRO_EL0 => {
                     let off = if *r == SYS_TPIDR_EL0 { OFF_TPIDR } else { OFF_TPIDRRO };
                     let p = self.t();
@@ -454,7 +694,12 @@ impl<'a> FnEmit<'a> {
             },
             Op::SysWrite(r, v) => {
                 let val = self.v(*v);
-                if *r == SYS_TPIDR_EL0 {
+                if *r == SYS_FPSR {
+                    let (p, x) = (self.t(), self.t());
+                    self.line(format!("{p} = getelementptr inbounds i8, ptr %c, i64 {OFF_FPSR}"));
+                    self.line(format!("{x} = trunc i64 {val} to i32"));
+                    self.line(format!("store i32 {x}, ptr {p}"));
+                } else if *r == SYS_TPIDR_EL0 {
                     let p = self.t();
                     self.line(format!("{p} = getelementptr inbounds i8, ptr %c, i64 {OFF_TPIDR}"));
                     self.line(format!("store i64 {val}, ptr {p}"));

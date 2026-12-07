@@ -4,6 +4,9 @@ use crate::decode::*;
 use gir::{BinOp, BlockId, Builder, Function, Loc, Ord, Pred, RmwOp, Term, Ty, UnOp, Val};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "lift_simd.rs"]
+mod lift_simd;
+
 /// Where the lifter reads instruction words from.
 pub trait Code {
     /// Little-endian read of `size` (1, 2, 4 or 8) bytes.
@@ -841,6 +844,7 @@ impl Lifter<'_> {
                 self.write(rd, r);
             }
 
+            Kind::Simd(ref s) => self.simd(s),
             Kind::Unknown => {
                 self.b.terminate(Term::Trap { pc, why: "instruction not supported by the lifter".into() });
             }

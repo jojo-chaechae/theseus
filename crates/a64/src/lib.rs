@@ -3,6 +3,7 @@
 pub mod decode;
 pub mod jumptab;
 pub mod lift;
+pub mod simd;
 
 use std::collections::BTreeSet;
 

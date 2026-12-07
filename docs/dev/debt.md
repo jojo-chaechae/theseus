@@ -18,8 +18,16 @@ AnyPS5's `TechnicalDebt.md`.
 
 ## CPU front end (AArch64)
 
-- SIMD/FP, DC/IC cache maintenance, SYS instructions and the RCpc unscaled forms (LDAPUR, STLUR)
-  decode as unknown and trap when reached ([decode.rs](../../crates/a64/src/decode.rs)). [correctness]
+- DC/IC cache maintenance, SYS instructions and the RCpc unscaled forms (LDAPUR, STLUR) decode as
+  unknown and trap when reached ([decode.rs](../../crates/a64/src/decode.rs)). [correctness]
+- Not decoded (trap when reached): FP16 arithmetic, crypto (AES, SHA, PMULL), PMUL, FRECPX,
+  FCVTXN, URECPE/URSQRTE, SUQADD/USQADD, and the ARMv8.1+ SIMD extensions (SQRDMLAH, dot product,
+  complex, BF16, FRINT32/64, FJCVTZS) ([simd.rs](../../crates/a64/src/simd.rs)). [correctness]
+- FPSR is stored and read back, but no instruction sets its exception flags or QC: saturation and
+  FP exceptions are never recorded ([lift_simd.rs](../../crates/a64/src/lift_simd.rs)). [silent-stub]
+- NaN payloads are unspecified in GIR (results are some quiet NaN); guest code that inspects the
+  payload of a propagated NaN may see different bits than on Arm. [correctness]
+- TBL/TBX are lowered as a compare and select per table byte, not a host shuffle. [perf]
 - Store-exclusive is a compare-and-exchange against the value the load-exclusive saw (as in QEMU):
   a store of the same value by another thread in between goes unnoticed, and the monitor is not
   cleared by SVCs ([lift.rs](../../crates/a64/src/lift.rs) `store_exclusive`). [correctness]
@@ -74,8 +82,13 @@ AnyPS5's `TechnicalDebt.md`.
   ([interp/lib.rs](../../crates/interp/src/lib.rs)). [perf]
 - Guest segments are mapped read-write regardless of their ELF flags; guest code is never
   executed, but guest writes to read-only data are not caught ([rt.c](../../runtime/rt.c)). [correctness]
-- `FPCR`/`FPSR` reads return 0 and writes are ignored; `CTR_EL0` and `DCZID_EL0` return fixed
-  values ([rt.c](../../runtime/rt.c) `rt_sysread`). [silent-stub]
+- FPCR writes that set anything but DN and FZ16 are fatal: guest code that changes the rounding
+  mode, flushes subnormals or enables traps is refused, not emulated; DN and FZ16 are stored but
+  have no effect ([rt.c](../../runtime/rt.c) `rt_syswrite`). [correctness]
+- LLVM optimizes FP code assuming the default floating-point environment (the GIR FP mode), so
+  host FP state changed by foreign code would not be honored. [correctness]
+- `CTR_EL0` and `DCZID_EL0` return fixed values ([rt.c](../../runtime/rt.c) `rt_sysread`).
+  [silent-stub]
 - The guest stack is a fixed 8 MiB mapping. [correctness]
 
 ## Source pack: a64-linux-test

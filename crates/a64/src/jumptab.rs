@@ -393,13 +393,20 @@ fn writes_flags(k_: &Kind) -> bool {
         | Kind::AddSubReg { setflags, .. }
         | Kind::AddSubExt { setflags, .. } => setflags,
         Kind::CondCmp { .. } | Kind::Msr { .. } | Kind::Unknown => true,
+        Kind::Simd(s) => s.writes_flags(),
         _ => false,
     }
 }
 
 /// Memory writes the evaluator does not model (atomics, and anything unknown).
 fn writes_memory(k_: &Kind) -> bool {
-    matches!(k_, Kind::StoreEx { .. } | Kind::StoreRel { .. } | Kind::Cas { .. } | Kind::Atomic { .. } | Kind::Unknown)
+    match k_ {
+        Kind::Simd(s) => s.writes_memory(),
+        _ => matches!(
+            k_,
+            Kind::StoreEx { .. } | Kind::StoreRel { .. } | Kind::Cas { .. } | Kind::Atomic { .. } | Kind::Unknown
+        ),
+    }
 }
 
 fn dests(k_: &Kind) -> Vec<Reg> {
@@ -426,6 +433,7 @@ fn dests(k_: &Kind) -> Vec<Reg> {
             _ => vec![rs],
         },
         Kind::CondCmp { .. } | Kind::Msr { .. } | Kind::StoreRel { .. } | Kind::Clrex => vec![],
+        Kind::Simd(s) => s.gp_dests(),
         // Unknown: could write any register.
         _ => (0..31).map(Reg::X).chain([Reg::Sp]).collect(),
     }

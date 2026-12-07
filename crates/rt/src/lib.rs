@@ -293,3 +293,25 @@ pub unsafe extern "C" fn rt_interp_enter(c: *mut Ctx) {
         }
     }
 }
+
+// Arm's FRECPE / FRSQRTE for lifted code (the LLVM back end calls these a lane at a time).
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_frecpe32(x: u32) -> u32 {
+    interp::fp::recpe(x as u64, 32) as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_frecpe64(x: u64) -> u64 {
+    interp::fp::recpe(x, 64)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_frsqrte32(x: u32) -> u32 {
+    interp::fp::rsqrte(x as u64, 32) as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_frsqrte64(x: u64) -> u64 {
+    interp::fp::rsqrte(x, 64)
+}

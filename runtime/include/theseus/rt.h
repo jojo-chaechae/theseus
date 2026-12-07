@@ -6,7 +6,7 @@
 
 // Bumped on any change to ThCtx, the rt_* entry points or the symbols the builder emits;
 // must equal gir::abi::ABI_VERSION.
-#define THESEUS_ABI_VERSION 3
+#define THESEUS_ABI_VERSION 4
 
 typedef struct ThCtx {
     uint64_t x[31];   // 0
@@ -18,6 +18,9 @@ typedef struct ThCtx {
     uint64_t tpidrro; // 280: TPIDRRO_EL0
     uint64_t excl_addr;   // 288: exclusive monitor address, all ones when clear
     uint64_t excl_val[2]; // 296: the value the load-exclusive saw (low, high)
+    uint32_t fpcr;    // 312
+    uint32_t fpsr;    // 316
+    uint64_t vreg[32][2]; // 320: V0..V31 (low, high)
 } ThCtx;
 
 _Static_assert(offsetof(ThCtx, sp) == 248, "ThCtx layout");
@@ -25,7 +28,9 @@ _Static_assert(offsetof(ThCtx, n) == 264, "ThCtx layout");
 _Static_assert(offsetof(ThCtx, tpidr) == 272, "ThCtx layout");
 _Static_assert(offsetof(ThCtx, tpidrro) == 280, "ThCtx layout");
 _Static_assert(offsetof(ThCtx, excl_addr) == 288, "ThCtx layout");
-_Static_assert(sizeof(ThCtx) == 312, "ThCtx layout");
+_Static_assert(offsetof(ThCtx, fpcr) == 312, "ThCtx layout");
+_Static_assert(offsetof(ThCtx, vreg) == 320, "ThCtx layout");
+_Static_assert(sizeof(ThCtx) == 832, "ThCtx layout");
 
 typedef void (*ThGuestFn)(ThCtx *);
 

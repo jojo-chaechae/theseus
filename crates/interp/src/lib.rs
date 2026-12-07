@@ -5,6 +5,8 @@
 //! Everything outside the function (guest state, memory, calls, supervisor calls, system
 //! registers, traps) goes through a [`Host`].
 
+pub mod fp;
+
 use gir::{BinOp, Cast, Function, Loc, Op, Ord, Pred, RmwOp, Term, Ty, UnOp};
 
 pub trait Host {
@@ -106,8 +108,36 @@ fn bin(op: BinOp, a: u128, b: u128, ty: Ty) -> u128 {
                 (sa / sb) as u128
             }
         }
+        BinOp::Smin => sext(a, ty).min(sext(b, ty)) as u128,
+        BinOp::Smax => sext(a, ty).max(sext(b, ty)) as u128,
+        BinOp::Umin => a.min(b),
+        BinOp::Umax => a.max(b),
+        BinOp::SaddSat | BinOp::SsubSat => {
+            assert!(w < 128, "saturating i128 arithmetic");
+            let (lo, hi) = (-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1);
+            let r = if op == BinOp::SaddSat { sext(a, ty) + sext(b, ty) } else { sext(a, ty) - sext(b, ty) };
+            r.clamp(lo, hi) as u128
+        }
+        BinOp::UaddSat => (a + b).min(ty.mask()),
+        BinOp::UsubSat => a.saturating_sub(b),
     };
     r & ty.mask()
+}
+
+/// Lane `i` of a vector with `eb`-bit lanes.
+fn lane(v: u128, i: u32, eb: u32) -> u128 {
+    let m = if eb == 128 { u128::MAX } else { (1u128 << eb) - 1 };
+    (v >> (i * eb)) & m
+}
+
+/// Apply `f` to each lane (scalars are one lane); `f` gets the lane type and returns `rb` bits.
+fn lanewise(ty: Ty, rb: u32, f: impl Fn(u32, Ty) -> u128) -> u128 {
+    let mut r = 0u128;
+    for i in 0..ty.lanes() {
+        let x = f(i, ty.scalar());
+        r |= (x & if rb == 128 { u128::MAX } else { (1u128 << rb) - 1 }) << (i * rb);
+    }
+    r
 }
 
 fn un(op: UnOp, a: u128, ty: Ty) -> u128 {
@@ -154,26 +184,92 @@ pub fn run(f: &Function, h: &mut dyn Host) -> Exit {
                     h.set(*l, v[x.0 as usize]);
                     continue;
                 }
-                Op::Bin(op, a, b) => bin(*op, v[a.0 as usize], v[b.0 as usize], f.ty(*a)),
-                Op::Un(op, a) => un(*op, v[a.0 as usize], f.ty(*a)),
-                Op::Cmp(p, a, b) => cmp(*p, v[a.0 as usize], v[b.0 as usize], f.ty(*a)) as u128,
+                Op::Bin(op, a, b) => {
+                    let (ty, x, y) = (f.ty(*a), v[a.0 as usize], v[b.0 as usize]);
+                    let eb = ty.scalar().bits();
+                    lanewise(ty, eb, |i, t| bin(*op, lane(x, i, eb), lane(y, i, eb), t))
+                }
+                Op::Un(op, a) => {
+                    let (ty, x) = (f.ty(*a), v[a.0 as usize]);
+                    let eb = ty.scalar().bits();
+                    lanewise(ty, eb, |i, t| un(*op, lane(x, i, eb), t))
+                }
+                Op::Cmp(p, a, b) => {
+                    let (ty, x, y) = (f.ty(*a), v[a.0 as usize], v[b.0 as usize]);
+                    let eb = ty.scalar().bits();
+                    lanewise(ty, 1, |i, t| cmp(*p, lane(x, i, eb), lane(y, i, eb), t) as u128)
+                }
                 Op::Select(c, a, b) => {
-                    if v[c.0 as usize] & 1 == 1 {
-                        v[a.0 as usize]
+                    let (x, y, cv) = (v[a.0 as usize], v[b.0 as usize], v[c.0 as usize]);
+                    let ty = f.ty(*a);
+                    if f.ty(*c) == Ty::I1 {
+                        if cv & 1 == 1 { x } else { y }
                     } else {
-                        v[b.0 as usize]
+                        let eb = ty.scalar().bits();
+                        lanewise(ty, eb, |i, _| if lane(cv, i, 1) == 1 { lane(x, i, eb) } else { lane(y, i, eb) })
                     }
                 }
                 Op::Cast(k, x) => {
                     let to = f.ty(inst.dst.expect("cast without a result"));
-                    let x_ = v[x.0 as usize];
+                    let (from, x_) = (f.ty(*x), v[x.0 as usize]);
+                    let (fb, tb) = (from.scalar().bits(), to.scalar().bits());
+                    let (fs, ts) = (from.scalar(), to.scalar());
                     match k {
-                        Cast::Zext => x_,
-                        Cast::Sext => sext(x_, f.ty(*x)) as u128 & to.mask(),
-                        Cast::Trunc => x_ & to.mask(),
+                        Cast::Bitcast => x_,
+                        Cast::Zext => lanewise(to, tb, |i, _| lane(x_, i, fb)),
+                        Cast::Sext => lanewise(to, tb, |i, _| sext(lane(x_, i, fb), fs) as u128),
+                        Cast::Trunc => lanewise(to, tb, |i, _| lane(x_, i, fb)),
+                        _ => lanewise(to, tb, |i, _| fp::cast(*k, lane(x_, i, fb), fs, ts)),
                     }
                 }
-                Op::Fshr(a, b, c) => fshr(v[a.0 as usize], v[b.0 as usize], v[c.0 as usize], f.ty(*a)),
+                Op::FBin(op, a, b) => {
+                    let (ty, x, y) = (f.ty(*a), v[a.0 as usize], v[b.0 as usize]);
+                    let eb = ty.scalar().bits();
+                    lanewise(ty, eb, |i, t| fp::fbin(*op, lane(x, i, eb), lane(y, i, eb), t))
+                }
+                Op::FUn(op, a) => {
+                    let (ty, x) = (f.ty(*a), v[a.0 as usize]);
+                    let eb = ty.scalar().bits();
+                    lanewise(ty, eb, |i, t| fp::fun(*op, lane(x, i, eb), t))
+                }
+                Op::Fma(a, b, c) => {
+                    let (ty, x, y, z) = (f.ty(*a), v[a.0 as usize], v[b.0 as usize], v[c.0 as usize]);
+                    let eb = ty.scalar().bits();
+                    lanewise(ty, eb, |i, t| fp::fma(lane(x, i, eb), lane(y, i, eb), lane(z, i, eb), t))
+                }
+                Op::FCmp(p, a, b) => {
+                    let (ty, x, y) = (f.ty(*a), v[a.0 as usize], v[b.0 as usize]);
+                    let eb = ty.scalar().bits();
+                    lanewise(ty, 1, |i, t| fp::fcmp(*p, lane(x, i, eb), lane(y, i, eb), t) as u128)
+                }
+                Op::Splat(x) => {
+                    let to = f.ty(inst.dst.expect("splat without a result"));
+                    let eb = to.scalar().bits();
+                    lanewise(to, eb, |_, _| v[x.0 as usize])
+                }
+                Op::Extract(x, l) => {
+                    let eb = f.ty(*x).scalar().bits();
+                    lane(v[x.0 as usize], *l as u32, eb)
+                }
+                Op::Insert(vec, x, l) => {
+                    let eb = f.ty(*vec).scalar().bits();
+                    let m = f.ty(*x).mask() << (*l as u32 * eb);
+                    (v[vec.0 as usize] & !m) | (v[x.0 as usize] << (*l as u32 * eb))
+                }
+                Op::Shuffle(a, b, idx) => {
+                    let ty = f.ty(*a);
+                    let (eb, n) = (ty.scalar().bits(), ty.lanes());
+                    let (x, y) = (v[a.0 as usize], v[b.0 as usize]);
+                    let to = f.ty(inst.dst.expect("shuffle without a result"));
+                    lanewise(to, eb, |i, _| {
+                        let k = idx[i as usize] as u32;
+                        if k < n { lane(x, k, eb) } else { lane(y, k - n, eb) }
+                    })
+                }
+                Op::Fshr(a, b, c) => {
+                    assert!(f.ty(*a).lanes() == 1, "fshr of a vector");
+                    fshr(v[a.0 as usize], v[b.0 as usize], v[c.0 as usize], f.ty(*a))
+                }
                 Op::Load(a) => {
                     let ty = f.ty(inst.dst.expect("load without a result"));
                     h.load(v[a.0 as usize] as u64, ty.bits().div_ceil(8))

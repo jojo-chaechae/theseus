@@ -2,7 +2,7 @@
 //! (register 31 as XZR or SP depending on the encoding) and PC-relative targets made absolute.
 //!
 //! Coverage: the A64 base integer instruction set user code uses, with exclusives,
-//! acquire/release and LSE atomics. SIMD/FP decodes as `Unknown` for now.
+//! acquire/release and LSE atomics; scalar FP and Advanced SIMD in [`crate::simd`].
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reg {
@@ -326,6 +326,8 @@ pub enum Kind {
         rn: Reg,
     },
     Clrex,
+    /// Scalar floating point, Advanced SIMD, and SIMD&FP loads and stores.
+    Simd(crate::simd::Simd),
 
     LogicReg {
         sf: bool,
@@ -497,6 +499,7 @@ pub fn decode(pc: u64, w: u32) -> Kind {
         0b1000 | 0b1001 => dp_imm(pc, w),
         0b1010 | 0b1011 => branch_sys(pc, w),
         0b0101 | 0b1101 => dp_reg(w),
+        0b0111 | 0b1111 => crate::simd::decode_dp(w),
         _ if op0 & 0b0101 == 0b0100 => ldst(pc, w),
         _ => Kind::Unknown,
     }
@@ -831,17 +834,16 @@ fn ldst_atomic(w: u32) -> Kind {
 fn ldst(pc: u64, w: u32) -> Kind {
     let rt = bits(w, 4, 0);
     let rn = bits(w, 9, 5);
-    let simd = bit(w, 26);
     if w & 0x3f00_0000 == 0x0800_0000 {
         return ldst_excl(w);
     }
     if w & 0x3f20_0c00 == 0x3820_0000 {
         return ldst_atomic(w);
     }
+    if bit(w, 26) {
+        return crate::simd::decode_ldst(pc, w);
+    }
     if w & 0x3b00_0000 == 0x1800_0000 {
-        if simd {
-            return Kind::Unknown;
-        }
         let addr = Addr::Lit(rel(pc, bits(w, 23, 5), 19));
         return match bits(w, 31, 30) {
             0 => Kind::Load { rt: rz(rt), size: 4, ext: LoadExt::Zero, addr },
@@ -851,9 +853,6 @@ fn ldst(pc: u64, w: u32) -> Kind {
         };
     }
     if w & 0x3a00_0000 == 0x2800_0000 {
-        if simd {
-            return Kind::Unknown;
-        }
         let load = bit(w, 22);
         let (size, ext) = match (bits(w, 31, 30), load) {
             (0, _) => (4, LoadExt::Zero),
@@ -872,16 +871,10 @@ fn ldst(pc: u64, w: u32) -> Kind {
     let size = 1u32 << bits(w, 31, 30);
     let opc = bits(w, 23, 22);
     if w & 0x3b00_0000 == 0x3900_0000 {
-        if simd {
-            return Kind::Unknown;
-        }
         let off = (bits(w, 21, 10) * size) as i64;
         return ldst_int(size, opc, rz(rt), Addr::Imm { base: rs(rn), off, mode: IdxMode::Offset });
     }
     if w & 0x3b20_0000 == 0x3800_0000 {
-        if simd {
-            return Kind::Unknown;
-        }
         let mode = match bits(w, 11, 10) {
             1 => IdxMode::Post,
             3 => IdxMode::Pre,
@@ -892,7 +885,7 @@ fn ldst(pc: u64, w: u32) -> Kind {
     }
     if w & 0x3b20_0c00 == 0x3820_0800 {
         let option = bits(w, 15, 13);
-        if simd || option & 2 == 0 {
+        if option & 2 == 0 {
             return Kind::Unknown;
         }
         let shift = if bit(w, 12) { size.trailing_zeros() as u8 } else { 0 };

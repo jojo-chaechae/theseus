@@ -19,6 +19,17 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   (`rt_thread_spawn`, `rt_thread_exit`); the test pack implements `clone` (threads),
   `set_tid_address`, `futex`, `gettid`, `sched_yield`. A cloned thread's first instruction starts
   in the interpreter and is logged like any other miss.
+- Scalar floating point and Advanced SIMD (ARMv8.0 without FP16 arithmetic and crypto): FP
+  arithmetic, fused multiply-add, min/max (FMIN/FMAX and the NM forms with Arm NaN rules), compares
+  into NZCV, conditional compare and select, every rounding and conversion form (fixed point,
+  binary16), the reciprocal and reciprocal square root estimates (bit-exact) and steps; integer
+  vector arithmetic, saturating, halving, rounding, long/wide/narrow, pairwise and across-lanes
+  forms, shifts by immediate and register, by-element forms, permutes, TBL/TBX, lane moves,
+  immediates, and every SIMD&FP load and store (LD1-LD4/ST1-ST4, lane and replicate forms).
+  GIR has F16/F32/F64 and vector types (lane-wise casts, FP ops, shuffles, inserts, extracts) with
+  one FP mode: round to nearest even, subnormals kept, quiet NaN results with unspecified payload.
+  The runtime refuses FPCR writes that would change the mode (only DN and FZ16 pass). Runtime
+  ABI 4: FPCR, FPSR and the 32 V registers in the context.
 - Function discovery: entry, symbols, call targets to a fixed point; branches to other function
   starts are tail calls, fall-through into another function is a tail call.
 - Jump tables: a forward dataflow over each function's discovered code evaluates `br` targets for
@@ -34,17 +45,17 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   for indirect calls (`rt_lookup`).
 - Runtime: maps the original image's segments at their own addresses, guest stack, traps with the
   guest pc.
-- Source pack `a64-linux-test` and `tools/difftest.py`: 7 test programs (2 of them also built with
+- Source pack `a64-linux-test` and `tools/difftest.py`: 9 test programs (2 of them also built with
   LSE, armv8.1-a) x 5 optimization levels x 3 build modes (lifted with no misses allowed; interpreter
-  only; symbols stripped, then rebuilt from the miss log with no misses left), 135/135 matching
-  qemu-aarch64 (stdout and exit code). Jump tables enabled.
+  only; symbols stripped, then rebuilt from the miss log with no misses left), 165/165 matching
+  qemu-aarch64 (stdout and exit code). Jump tables and SIMD enabled (`t_float`, `t_simd`).
 
 ## Next: 0.2.0 (AArch64 front end complete for user code)
 
 1. ~~Jump tables~~ (done).
 2. ~~Runtime fallback for code discovery missed~~ (done).
 3. ~~Exclusives, acquire/release, LSE atomics; threads in the test pack~~ (done).
-4. SIMD and floating point (GIR vector and FP types with explicit FP mode).
+4. ~~SIMD and floating point (GIR vector and FP types with explicit FP mode)~~ (done).
 5. ABI-aware state sync: flags dead at calls and returns, AAPCS64 callee-saved registers trusted.
 
 ## Then

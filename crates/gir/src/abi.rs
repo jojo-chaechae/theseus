@@ -6,7 +6,7 @@ use crate::Loc;
 use std::mem::offset_of;
 
 /// The runtime ABI version; must equal `THESEUS_ABI_VERSION` in rt.h.
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Debug, Default)]
@@ -25,15 +25,23 @@ pub struct Ctx {
     pub excl_addr: u64,
     /// Low and high halves of the exclusive monitor's value.
     pub excl_val: [u64; 2],
+    pub fpcr: u32,
+    pub fpsr: u32,
+    /// V0..V31, low and high halves.
+    pub vreg: [[u64; 2]; 32],
 }
 
 pub const OFF_PC: u64 = offset_of!(Ctx, pc) as u64;
 pub const OFF_TPIDR: u64 = offset_of!(Ctx, tpidr) as u64;
 pub const OFF_TPIDRRO: u64 = offset_of!(Ctx, tpidrro) as u64;
+pub const OFF_FPCR: u64 = offset_of!(Ctx, fpcr) as u64;
+pub const OFF_FPSR: u64 = offset_of!(Ctx, fpsr) as u64;
 
 /// System registers the context holds (front-end encoding, AArch64 for now).
 pub const SYS_TPIDR_EL0: u32 = 0x5e82;
 pub const SYS_TPIDRRO_EL0: u32 = 0x5e83;
+pub const SYS_FPCR: u32 = 0x5a20;
+pub const SYS_FPSR: u32 = 0x5a21;
 
 /// Byte offset of a guest location in the context.
 pub const fn loc_off(l: Loc) -> u64 {
@@ -46,6 +54,7 @@ pub const fn loc_off(l: Loc) -> u64 {
         Loc::V => offset_of!(Ctx, v),
         Loc::ExclAddr => offset_of!(Ctx, excl_addr),
         Loc::ExclVal => offset_of!(Ctx, excl_val),
+        Loc::Q(n) => offset_of!(Ctx, vreg) + 16 * n as usize,
     }) as u64
 }
 
@@ -60,6 +69,10 @@ impl Ctx {
             Loc::V => self.v as u128,
             Loc::ExclAddr => self.excl_addr as u128,
             Loc::ExclVal => (self.excl_val[1] as u128) << 64 | self.excl_val[0] as u128,
+            Loc::Q(n) => {
+                let [lo, hi] = self.vreg[n as usize];
+                (hi as u128) << 64 | lo as u128
+            }
         }
     }
 
@@ -74,6 +87,7 @@ impl Ctx {
             Loc::V => self.v = (v & 1) as u8,
             Loc::ExclAddr => self.excl_addr = v as u64,
             Loc::ExclVal => self.excl_val = [v as u64, (v >> 64) as u64],
+            Loc::Q(n) => self.vreg[n as usize] = [v as u64, (v >> 64) as u64],
         }
     }
 }
@@ -94,6 +108,10 @@ mod tests {
         assert_eq!(OFF_TPIDRRO, 280);
         assert_eq!(loc_off(Loc::ExclAddr), 288);
         assert_eq!(loc_off(Loc::ExclVal), 296);
-        assert_eq!(std::mem::size_of::<Ctx>(), 312);
+        assert_eq!(OFF_FPCR, 312);
+        assert_eq!(OFF_FPSR, 316);
+        assert_eq!(loc_off(Loc::Q(0)), 320);
+        assert_eq!(loc_off(Loc::Q(31)), 816);
+        assert_eq!(std::mem::size_of::<Ctx>(), 832);
     }
 }
