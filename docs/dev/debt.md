@@ -125,6 +125,25 @@ AnyPS5's `TechnicalDebt.md`.
   `svc_get_info`). [correctness]
 - ExitThread on the main thread ends the process; a closed thread handle whose thread is still
   running stays allocated until the process ends. [correctness]
+- One kernel lock serializes every SVC that touches kernel objects, and waits scan every thread
+  ([kernel.c](../../packs/source/switch1/runtime/kernel.c)). [perf]
+- WaitSynchronization restarts its timeout after each wake-up that finds nothing signaled, so a
+  timed wait can last longer than asked. [correctness]
+- Thread objects and service objects are never freed; closing a session or a domain object
+  drops the reference only. [correctness]
+- Transfer memory does not restrict the owner's access while lent out; MapMemory only maps into
+  the stack region (not the alias region). [correctness]
+- IPC: no exchange (W) buffers, no TIPC, no SendAsyncRequestWithUserBuffer; replies carry no
+  static descriptors for what they wrote to C buffers; the pointer buffer size is a fixed 0x8000
+  ([ipc.c](../../packs/source/switch1/runtime/ipc.c)). [correctness]
+- `appletOE`: always one application, in focus, in handheld mode at 1280x720; the only message
+  is the first FocusStateChanged; settings for screenshots, sleep, recording and focus handling
+  are accepted and dropped; the only launch parameter is the preselected user, a fixed user ID
+  shared with the account service; the language is en-US; the pseudo device ID is fixed
+  ([srv_am.c](../../packs/source/switch1/runtime/srv_am.c)). [correctness]
+- `apm` reports handheld mode and stores configurations without effect; `aoc:u` reports no
+  add-on content; `pctl` reports no restrictions; `lm` prints only the text of log packets.
+  [correctness]
 - The core runtime allocates an 8 MiB main stack this pack does not use (the title's stack comes
   from the NPDM). [perf]
 - `build` writes the decrypted, unrelocated game code to `<exe>.work/guest.elf` and the

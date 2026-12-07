@@ -4,6 +4,13 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` kernel: mutex arbitration, condition variables, the address arbiter,
+  WaitSynchronization and CancelSynchronization, events, transfer memory, MapMemory and
+  UnmapMemory. IPC: HIPC messages with CMIF requests, domains and control requests, handled in
+  process by services written in the pack; the service manager and `lm`, `apm`, `appletOE`,
+  `aoc:u`, `pctl`. `THESEUS_TRACE_IPC=1` prints every request. The pack runtime is split into
+  `horizon.c`, `kernel.c`, `ipc.c`, `sm.c` and one `srv_*.c` per service.
+
 - `switch1` OS layer, first steps on `linux-x64`: Horizon's process start from the NPDM (39-bit
   address space, main thread stack, priority and core, thread local regions), a handle table, and
   the memory and thread SVCs (SetHeapSize, QueryMemory, ExitProcess, CreateThread, StartThread,

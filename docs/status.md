@@ -41,9 +41,10 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   that never return), and the whole program lifts to LLVM IR in about 30 s.
 - `switch1` OS layer (started, `linux-x64` only): the title runs unrelocated from Horizon's process
   start (NPDM address space, main thread stack, priority and core, TLS), rtld relocates it at run
-  time; a handle table and the memory, thread, tick and info SVCs; everything else is fatal with
-  the SVC's name. Built interpreter-only, the reference game gets through rtld and the SDK's
-  thread setup to its first IPC (ConnectToNamedPort).
+  time; a handle table, memory, threads, synchronization, events and transfer memory; IPC (HIPC
+  and CMIF, domains) to services implemented in the pack: `sm:`, `lm`, `apm`, `appletOE`,
+  `aoc:u`, `pctl`. Anything else is fatal with the SVC's, service's or command's name. Built
+  interpreter-only, the reference game gets through its startup to the GPU driver (`nvdrv`).
 - Function discovery: entry, symbols, call targets to a fixed point; branches to other function
   starts are tail calls, fall-through into another function is a tail call.
 - Jump tables: a forward dataflow over each function's discovered code evaluates `br` targets for
@@ -86,7 +87,8 @@ the front end on real code.
 1. ~~Front end gaps the reference game uses: CRC32/CRC32C, AES/SHA/PMULL, DC/IC~~ (done).
 2. 0.3.0: the `ps4` target for the CPU core.
 3. 0.4.0: the rest of the `switch1` OS layer (in progress on `linux-x64`: process start, memory and
-   threads done; next synchronization, then IPC and services).
+   threads, synchronization and IPC done; services one by one as the reference game asks, next
+   `nvdrv`).
 
 ## Then
 

@@ -47,6 +47,15 @@ regions from `0x2300000000`, up to 2^39. The process starts with x0 = 0, x1 = th
 handle, TPIDRRO_EL0 = its 0x200-byte thread local region.
 
 Handles are `serial << 15 | index`; `0xffff8000` and `0xffff8001` are the current thread and
-process. Guest threads are host threads (`rt_thread_spawn`). Implemented SVCs are listed in
-[docs/dev/debt.md](../../../docs/dev/debt.md) and the CHANGELOG; any other SVC stops the program
-with its name.
+process. Guest threads are host threads (`rt_thread_spawn`); kernel waits follow Horizon's
+mutex, condition variable and address arbiter semantics under one lock.
+
+Services run in the same process: `SendSyncRequest` parses the HIPC message in the thread's
+local region (descriptors, handles, CMIF header, domain header) into a `Req`, the service's
+handler fills in the reply, and the reply is written back in place. Domain objects and
+sessions both point at service objects (`SObj`). `THESEUS_TRACE_IPC=1` prints each request.
+Any SVC, service or command not implemented stops the program with its name.
+
+Files: `horizon.c` (settings, address space, process start, memory and info SVCs, dispatch),
+`kernel.c` (handles, threads, synchronization, events), `ipc.c`, `sm.c` (the service list) and
+`srv_<service>.c`.

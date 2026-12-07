@@ -1,11 +1,9 @@
-// Source platform pack "switch1": the Horizon OS layer the title's code runs on. So far the
-// process start, memory and threads; other supervisor calls are named and refused until each is
-// implemented.
-#include "theseus/rt.h"
+// Source platform pack "switch1": the Horizon OS layer the title's code runs on (see horizon.h
+// for the files). Supervisor calls not implemented yet are named and refused.
+#define _GNU_SOURCE // mremap
+#include "horizon.h"
 
 #include <errno.h>
-#include <pthread.h>
-#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,13 +11,7 @@
 #include <time.h>
 #include <unistd.h>
 
-// Horizon's pseudo-handles.
-enum {
-    H_CURRENT_THREAD = 0xffff8000,
-    H_CURRENT_PROCESS = 0xffff8001,
-};
-
-static const char *const svc_names[0x80] = {
+const char *const svc_names[0x80] = {
     [0x01] = "SetHeapSize", [0x02] = "SetMemoryPermission", [0x03] = "SetMemoryAttribute",
     [0x04] = "MapMemory", [0x05] = "UnmapMemory", [0x06] = "QueryMemory", [0x07] = "ExitProcess",
     [0x08] = "CreateThread", [0x09] = "StartThread", [0x0a] = "ExitThread", [0x0b] = "SleepThread",
@@ -44,21 +36,7 @@ static const char *const svc_names[0x80] = {
     [0x70] = "CreatePort", [0x77] = "MapProcessCodeMemory",
 };
 
-// ---- build-time settings ---------------------------------------------------------------
-// theseus_platform_config, written by the loader (packs/source/switch1/src/title.rs,
-// Title::platform_config).
-typedef struct {
-    char magic[4]; // "TSW1"
-    uint32_t version;
-    uint64_t program_id;
-    uint32_t main_stack_size;
-    uint8_t main_priority, main_core, address_space, is_64bit;
-    uint32_t system_resource_size;
-    uint32_t pad;
-} Config;
-_Static_assert(sizeof(Config) == 32, "Config layout");
-
-static Config cfg;
+Config cfg;
 
 // ---- address space ---------------------------------------------------------------------
 // The 39-bit layout, fixed (no ASLR). Guest addresses are host addresses, so every region is
@@ -97,24 +75,38 @@ static int nregions;
 static pthread_mutex_t mem_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t heap_size;
 
-static void region_add(uint64_t addr, uint64_t size, uint32_t state, uint32_t perm) {
-    if (nregions == (int)(sizeof regions / sizeof regions[0])) rt_fatal("switch1: too many memory regions");
-    int i = nregions++;
-    while (i > 0 && regions[i - 1].addr > addr) {
-        regions[i] = regions[i - 1];
-        i--;
+#define MAX_REGIONS 4096
+#define ATTR_LOCKED 1
+
+// Sets [addr, addr + size) to one region (MS_FREE: none), splitting what it overlaps.
+static void region_set(uint64_t addr, uint64_t size, uint32_t state, uint32_t attr, uint32_t perm) {
+    static Region tmp[MAX_REGIONS];
+    int n = 0;
+    uint64_t end = addr + size;
+    for (int i = 0; i < nregions; i++) {
+        Region r = regions[i];
+        uint64_t rend = r.addr + r.size;
+        if (rend <= addr || r.addr >= end) {
+            tmp[n++] = r;
+            continue;
+        }
+        if (r.addr < addr) tmp[n++] = (Region){r.addr, addr - r.addr, r.state, r.attr, r.perm};
+        if (rend > end) tmp[n++] = (Region){end, rend - end, r.state, r.attr, r.perm};
+        if (n > MAX_REGIONS - 2) rt_fatal("switch1: too many memory regions");
     }
-    regions[i] = (Region){addr, size, state, 0, perm};
+    if (state != MS_FREE) tmp[n++] = (Region){addr, size, state, attr, perm};
+    for (int i = 1; i < n; i++)
+        for (int k = i; k > 0 && tmp[k - 1].addr > tmp[k].addr; k--) {
+            Region t = tmp[k];
+            tmp[k] = tmp[k - 1];
+            tmp[k - 1] = t;
+        }
+    memcpy(regions, tmp, (size_t)n * sizeof(Region));
+    nregions = n;
 }
 
-static void region_remove(uint64_t addr) {
-    for (int i = 0; i < nregions; i++)
-        if (regions[i].addr == addr) {
-            memmove(&regions[i], &regions[i + 1], (size_t)(nregions - i - 1) * sizeof(Region));
-            nregions--;
-            return;
-        }
-    rt_fatal("switch1: no memory region at %#llx", (unsigned long long)addr);
+static void region_add(uint64_t addr, uint64_t size, uint32_t state, uint32_t perm) {
+    region_set(addr, size, state, 0, perm);
 }
 
 // The region containing addr, or the free (or inaccessible) gap around it.
@@ -143,7 +135,7 @@ static void *map_fixed(uint64_t addr, uint64_t size) {
 // the user TLS pointer at 0x1f8. One page holds eight.
 static uint64_t tls_next = TLS_BASE;
 
-static uint64_t new_tls(void) {
+uint64_t new_tls(void) {
     pthread_mutex_lock(&mem_lock);
     if ((tls_next & 0xfff) == 0) {
         map_fixed(tls_next, 0x1000);
@@ -153,72 +145,6 @@ static uint64_t new_tls(void) {
     tls_next += 0x200;
     pthread_mutex_unlock(&mem_lock);
     return t;
-}
-
-// ---- kernel objects and handles ---------------------------------------------------------
-// One kernel lock serializes object state; waiters sleep on one condition variable that every
-// state change broadcasts (simple and correct; see docs/dev/debt.md for the cost).
-
-enum { K_THREAD = 1 };
-
-typedef struct KObj {
-    int type;
-    int refs;
-    // K_THREAD
-    uint64_t tid;
-    int32_t prio, core;
-    uint64_t affinity;
-    uint64_t tls;
-    ThCtx init;
-    int started, exited;
-} KObj;
-
-static pthread_mutex_t klock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t kcond = PTHREAD_COND_INITIALIZER;
-
-#define MAX_HANDLES 1024
-static KObj *handle_obj[MAX_HANDLES];
-static uint32_t handle_serial[MAX_HANDLES];
-
-enum {
-    RC_INVALID_HANDLE = 0xe401,
-    RC_OUT_OF_HANDLES = 0xd201,
-    RC_INVALID_PRIORITY = 0xe001,
-    RC_INVALID_CORE = 0xfa01,
-};
-
-static KObj main_thread;
-static uint64_t next_tid = 0x50;
-
-static KObj *self(void) {
-    KObj *t = rt_thread_data();
-    return t ? t : &main_thread;
-}
-
-// A handle is (serial << 15) | index, as Horizon builds them. Called with klock held.
-static uint32_t handle_new(KObj *o) {
-    for (uint32_t i = 1; i < MAX_HANDLES; i++)
-        if (!handle_obj[i]) {
-            handle_obj[i] = o;
-            o->refs++;
-            handle_serial[i] = (handle_serial[i] + 1) & 0x7fff;
-            if (!handle_serial[i]) handle_serial[i] = 1;
-            return handle_serial[i] << 15 | i;
-        }
-    return 0;
-}
-
-// Called with klock held; NULL for a bad handle.
-static KObj *handle_get(uint32_t h) {
-    if (h == H_CURRENT_THREAD) return self();
-    uint32_t i = h & 0x7fff;
-    if (i == 0 || i >= MAX_HANDLES || !handle_obj[i] || handle_serial[i] != h >> 15) return NULL;
-    return handle_obj[i];
-}
-
-static KObj *thread_get(uint32_t h) {
-    KObj *o = handle_get(h);
-    return o && o->type == K_THREAD ? o : NULL;
 }
 
 // ---- process start -----------------------------------------------------------------------
@@ -239,39 +165,24 @@ void plat_start(ThCtx *c, uint64_t stack_top) {
     map_fixed(STACK_BASE, ssize);
     region_add(STACK_BASE, ssize, MS_STACK, PERM_R | PERM_W);
 
-    main_thread.type = K_THREAD;
-    main_thread.tid = next_tid++;
-    main_thread.prio = cfg.main_priority;
-    main_thread.core = cfg.main_core;
-    main_thread.affinity = 1ull << cfg.main_core;
-    main_thread.tls = new_tls();
-    main_thread.started = 1;
-    pthread_mutex_lock(&klock);
-    uint32_t h = handle_new(&main_thread);
-    pthread_mutex_unlock(&klock);
-
+    uint32_t h;
+    kernel_start(&h);
     // As the loader starts an application: x0 = 0 (no loader argument), x1 = the main thread.
     c->x[0] = 0;
     c->x[1] = h;
     c->sp = STACK_BASE + ssize;
-    c->tpidrro = main_thread.tls;
+    c->tpidrro = self()->tls;
 }
 
 // ---- supervisor calls --------------------------------------------------------------------
 
-enum {
-    RC_SUCCESS = 0,
-    RC_INVALID_SIZE = 0xca01,
-    RC_OUT_OF_MEMORY = 0xd001,
-};
-
-static uint64_t tick(void) {
+uint64_t tick(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 19200000ull + (uint64_t)ts.tv_nsec * 192ull / 10000ull;
 }
 
-static _Noreturn void unimplemented(ThCtx *c, uint32_t imm, const char *what) {
+_Noreturn void unimplemented(ThCtx *c, uint32_t imm, const char *what) {
     const char *name = imm < 0x80 && svc_names[imm] ? svc_names[imm] : "unknown";
     rt_fatal("switch1: svc %#x (%s)%s%s is not implemented (pc %#llx, x0 %#llx, x1 %#llx, x2 %#llx, x3 %#llx)",
              imm, name, what ? ": " : "", what ? what : "", (unsigned long long)c->pc,
@@ -310,12 +221,52 @@ static void svc_set_heap_size(ThCtx *c) {
     } else if (size < heap_size) {
         munmap((void *)(HEAP_BASE + size), heap_size - size);
     }
-    if (heap_size) region_remove(HEAP_BASE);
+    region_set(HEAP_BASE, heap_size > size ? heap_size : size, MS_FREE, 0, 0);
     heap_size = size;
     if (size) region_add(HEAP_BASE, size, MS_NORMAL, PERM_R | PERM_W);
     pthread_mutex_unlock(&mem_lock);
     c->x[0] = RC_SUCCESS;
     c->x[1] = HEAP_BASE;
+}
+
+// MapMemory / UnmapMemory: the source's pages move to the destination in the stack region and
+// back; meanwhile the source is reserved, locked and inaccessible, as on the console.
+static uint32_t check_map(uint64_t dst, uint64_t src, uint64_t size, int unmap) {
+    if ((dst | src) & 0xfff) return RC_INVALID_ADDRESS;
+    if (!size || size & 0xfff) return RC_INVALID_SIZE;
+    if (dst < STACK_BASE || dst + size > STACK_BASE + STACK_SIZE || dst + size < dst) return RC_INVALID_MEMORY_REGION;
+    Region d = query(dst), s = query(src);
+    if (d.addr + d.size < dst + size || s.addr + s.size < src + size) return RC_INVALID_CURRENT_MEMORY;
+    if (unmap ? d.state != MS_STACK || !(s.attr & ATTR_LOCKED) : d.state != MS_FREE || s.attr || !(s.perm & PERM_W))
+        return RC_INVALID_CURRENT_MEMORY;
+    return RC_SUCCESS;
+}
+
+static void move_pages(uint64_t from, uint64_t to, uint64_t size) {
+    void *p = mremap((void *)from, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)to);
+    if (p == MAP_FAILED) rt_fatal("switch1: cannot move %#llx+%#llx to %#llx: %s", (unsigned long long)from,
+                                  (unsigned long long)size, (unsigned long long)to, strerror(errno));
+}
+
+static void svc_map_memory(ThCtx *c, int unmap) {
+    uint64_t dst = c->x[0], src = c->x[1], size = c->x[2];
+    pthread_mutex_lock(&mem_lock);
+    uint32_t rc = check_map(dst, src, size, unmap);
+    if (rc == RC_SUCCESS && !unmap) {
+        Region s = query(src);
+        move_pages(src, dst, size);
+        if (mmap((void *)src, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+            rt_fatal("switch1: cannot reserve %#llx: %s", (unsigned long long)src, strerror(errno));
+        region_set(dst, size, MS_STACK, 0, PERM_R | PERM_W);
+        region_set(src, size, s.state, ATTR_LOCKED, 0);
+    } else if (rc == RC_SUCCESS) {
+        Region s = query(src);
+        move_pages(dst, src, size); // replaces the reservation
+        region_set(dst, size, MS_FREE, 0, 0);
+        region_set(src, size, s.state, 0, PERM_R | PERM_W);
+    }
+    pthread_mutex_unlock(&mem_lock);
+    c->x[0] = rc;
 }
 
 static void svc_get_info(ThCtx *c, uint32_t imm) {
@@ -352,137 +303,11 @@ static void svc_get_info(ThCtx *c, uint32_t imm) {
     c->x[1] = v;
 }
 
-// ---- threads -------------------------------------------------------------------------------
-
-static void svc_create_thread(ThCtx *c) {
-    int32_t prio = (int32_t)c->x[4], core = (int32_t)c->x[5];
-    if (prio < 0 || prio > 63) {
-        c->x[0] = RC_INVALID_PRIORITY;
-        return;
-    }
-    if (core == -2) core = cfg.main_core; // the process's ideal core
-    if (core < 0 || core > 3) {
-        c->x[0] = RC_INVALID_CORE;
-        return;
-    }
-    KObj *t = calloc(1, sizeof *t);
-    if (!t) rt_fatal("switch1: out of memory creating a thread");
-    t->type = K_THREAD;
-    t->prio = prio;
-    t->core = core;
-    t->affinity = 1ull << core;
-    t->tls = new_tls();
-    t->init.pc = c->x[1];
-    t->init.x[0] = c->x[2];
-    t->init.sp = c->x[3];
-    t->init.tpidrro = t->tls;
-    t->init.fpcr = c->fpcr;
-    pthread_mutex_lock(&klock);
-    t->tid = next_tid++;
-    uint32_t h = handle_new(t);
-    pthread_mutex_unlock(&klock);
-    if (!h) {
-        free(t);
-        c->x[0] = RC_OUT_OF_HANDLES;
-        return;
-    }
-    c->x[0] = RC_SUCCESS;
-    c->x[1] = h;
-}
-
-static void svc_start_thread(ThCtx *c) {
-    pthread_mutex_lock(&klock);
-    KObj *t = thread_get((uint32_t)c->x[0]);
-    int ok = t && !t->started;
-    if (ok) t->started = 1, t->refs++; // the running thread holds a reference
-    pthread_mutex_unlock(&klock);
-    if (!ok) {
-        c->x[0] = RC_INVALID_HANDLE;
-        return;
-    }
-    rt_thread_spawn(&t->init, t);
-    c->x[0] = RC_SUCCESS;
-}
-
-static _Noreturn void svc_exit_thread(void) {
-    KObj *t = self();
-    pthread_mutex_lock(&klock);
-    t->exited = 1;
-    pthread_cond_broadcast(&kcond);
-    pthread_mutex_unlock(&klock);
-    if (t == &main_thread) _exit(0); // see docs/dev/debt.md
-    rt_thread_exit();
-}
-
-static void svc_sleep_thread(ThCtx *c) {
-    int64_t ns = (int64_t)c->x[0];
-    if (ns <= 0) {
-        sched_yield(); // 0, -1, -2: yield variants
-    } else {
-        struct timespec ts = {ns / 1000000000, ns % 1000000000};
-        while (nanosleep(&ts, &ts) && errno == EINTR) {}
-    }
-}
-
-// Thread properties: `which` 0 priority, 1 core mask, 2 id. Handle in x1 (x2 for the core mask).
-static void svc_thread_query(ThCtx *c, int which) {
-    pthread_mutex_lock(&klock);
-    KObj *t = thread_get((uint32_t)(which == 1 ? c->x[2] : c->x[1]));
-    if (t) {
-        if (which == 0) c->x[1] = (uint64_t)t->prio;
-        if (which == 1) c->x[1] = (uint64_t)(uint32_t)t->core, c->x[2] = t->affinity;
-        if (which == 2) c->x[1] = t->tid;
-    }
-    pthread_mutex_unlock(&klock);
-    c->x[0] = t ? RC_SUCCESS : RC_INVALID_HANDLE;
-}
-
-static void svc_set_thread_priority(ThCtx *c) {
-    int32_t prio = (int32_t)c->x[1];
-    if (prio < 0 || prio > 63) {
-        c->x[0] = RC_INVALID_PRIORITY;
-        return;
-    }
-    pthread_mutex_lock(&klock);
-    KObj *t = thread_get((uint32_t)c->x[0]);
-    if (t) t->prio = prio;
-    pthread_mutex_unlock(&klock);
-    c->x[0] = t ? RC_SUCCESS : RC_INVALID_HANDLE;
-}
-
-static void svc_set_thread_core_mask(ThCtx *c) {
-    int32_t core = (int32_t)c->x[1];
-    uint64_t mask = c->x[2];
-    pthread_mutex_lock(&klock);
-    KObj *t = thread_get((uint32_t)c->x[0]);
-    if (t) {
-        if (core == -3) { // keep the ideal core
-        } else if (core == -2) {
-            t->core = cfg.main_core;
-        } else {
-            t->core = core;
-        }
-        if (mask) t->affinity = mask;
-    }
-    pthread_mutex_unlock(&klock);
-    c->x[0] = t ? RC_SUCCESS : RC_INVALID_HANDLE;
-}
-
-static void svc_close_handle(ThCtx *c) {
-    uint32_t h = (uint32_t)c->x[0];
-    pthread_mutex_lock(&klock);
-    KObj *o = h == H_CURRENT_THREAD || h == H_CURRENT_PROCESS ? NULL : handle_get(h);
-    if (o) {
-        handle_obj[h & 0x7fff] = NULL;
-        if (--o->refs == 0 && o != &main_thread) free(o);
-    }
-    pthread_mutex_unlock(&klock);
-    c->x[0] = o || h == H_CURRENT_THREAD || h == H_CURRENT_PROCESS ? RC_SUCCESS : RC_INVALID_HANDLE;
-}
-
 void plat_svc(ThCtx *c, uint32_t imm) {
     switch (imm) {
     case 0x01: svc_set_heap_size(c); return;
+    case 0x04: svc_map_memory(c, 0); return;
+    case 0x05: svc_map_memory(c, 1); return;
     case 0x06: svc_query_memory(c); return;
     case 0x07: _exit(0);
     case 0x08: svc_create_thread(c); return;
@@ -494,8 +319,21 @@ void plat_svc(ThCtx *c, uint32_t imm) {
     case 0x0e: svc_thread_query(c, 1); return;
     case 0x0f: svc_set_thread_core_mask(c); return;
     case 0x10: c->x[0] = (uint64_t)self()->core; return;
+    case 0x11: svc_signal_event(c); return;
+    case 0x12: svc_clear_event(c); return;
+    case 0x15: svc_create_transfer_memory(c); return;
     case 0x16: svc_close_handle(c); return;
+    case 0x17: svc_reset_signal(c); return;
+    case 0x18: svc_wait_synchronization(c); return;
+    case 0x19: svc_cancel_synchronization(c); return;
+    case 0x1a: svc_arbitrate_lock(c); return;
+    case 0x1b: svc_arbitrate_unlock(c); return;
+    case 0x1c: svc_wait_process_wide_key(c); return;
+    case 0x1d: svc_signal_process_wide_key(c); return;
     case 0x1e: c->x[0] = tick(); return;
+    case 0x1f: svc_connect_to_named_port(c); return;
+    case 0x21: svc_send_sync_request(c, c->tpidrro, (uint32_t)c->x[0]); return;
+    case 0x22: svc_send_sync_request(c, c->x[0], (uint32_t)c->x[2]); return;
     case 0x24: c->x[0] = RC_SUCCESS, c->x[1] = 0x51; return; // GetProcessId: one process
     case 0x25: svc_thread_query(c, 2); return;
     case 0x26: // Break(reason, info, size)
@@ -507,6 +345,9 @@ void plat_svc(ThCtx *c, uint32_t imm) {
         c->x[0] = RC_SUCCESS;
         return;
     case 0x29: svc_get_info(c, imm); return;
+    case 0x34: svc_wait_for_address(c); return;
+    case 0x35: svc_signal_to_address(c); return;
+    case 0x45: svc_create_event(c); return;
     }
     unimplemented(c, imm, NULL);
 }

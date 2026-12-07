@@ -1,0 +1,299 @@
+// IPC: HIPC messages carrying CMIF requests, from the title to services implemented here.
+// The kernel's part (descriptors, handles) and the service framework's part (CMIF headers,
+// domains, control requests) are both done in place on the message buffer: a request is parsed
+// into a Req, the service fills in the reply, and the reply overwrites the request.
+#include "horizon.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MSG_SIZE 0x100
+#define CMIF_IN 0x49434653u  // "SFCI"
+#define CMIF_OUT 0x4f434653u // "SFCO"
+#define POINTER_BUFFER_SIZE 0x8000
+
+static int trace = -1;
+
+SObj *sobj_new(const char *name, Handler h, void *state) {
+    SObj *o = calloc(1, sizeof *o);
+    if (!o) rt_fatal("switch1: out of memory");
+    o->name = name;
+    o->handle = h;
+    o->state = state;
+    o->refs = 1;
+    return o;
+}
+
+uint32_t session_new(SObj *o) {
+    KObj *s = calloc(1, sizeof *s);
+    if (!s) rt_fatal("switch1: out of memory");
+    s->type = K_SESSION;
+    s->obj = o;
+    pthread_mutex_lock(&klock);
+    uint32_t h = handle_new(s);
+    pthread_mutex_unlock(&klock);
+    if (!h) rt_fatal("switch1: out of handles opening a session to %s", o->name);
+    return h;
+}
+
+// ---- request helpers -------------------------------------------------------------------------
+
+_Noreturn void unknown_cmd(SObj *self, Req *r) {
+    rt_fatal("switch1: %s: command %u is not implemented (payload %u bytes)", self->name, r->cmd, r->in_size);
+}
+
+uint32_t in_u32(Req *r, uint32_t off) {
+    if (off + 4 > r->in_size) rt_fatal("switch1: command %u: input too short", r->cmd);
+    uint32_t v;
+    memcpy(&v, r->in + off, 4);
+    return v;
+}
+
+uint64_t in_u64(Req *r, uint32_t off) {
+    if (off + 8 > r->in_size) rt_fatal("switch1: command %u: input too short", r->cmd);
+    uint64_t v;
+    memcpy(&v, r->in + off, 8);
+    return v;
+}
+
+void *out_reserve(Req *r, uint32_t size) {
+    uint32_t at = (r->out_size + 3) & ~3u;
+    if (at + size > sizeof r->out) rt_fatal("switch1: command %u: reply too long", r->cmd);
+    r->out_size = at + size;
+    memset(r->out + at, 0, size);
+    return r->out + at;
+}
+
+void out_u32(Req *r, uint32_t v) { memcpy(out_reserve(r, 4), &v, 4); }
+
+void out_u64(Req *r, uint64_t v) {
+    r->out_size = (r->out_size + 7) & ~7u;
+    memcpy(out_reserve(r, 8), &v, 8);
+}
+
+void out_object(Req *r, SObj *o) {
+    if (r->nout_obj == 8) rt_fatal("switch1: command %u: too many objects", r->cmd);
+    r->out_obj[r->nout_obj++] = o;
+}
+
+void out_copy_handle(Req *r, uint32_t h) {
+    if (r->nout_copy == 8) rt_fatal("switch1: command %u: too many handles", r->cmd);
+    r->out_copy[r->nout_copy++] = h;
+}
+
+void out_move_handle(Req *r, uint32_t h) {
+    if (r->nout_move == 8) rt_fatal("switch1: command %u: too many handles", r->cmd);
+    r->out_move[r->nout_move++] = h;
+}
+
+Buf buf_in(Req *r, int i) { return r->a[i].size ? r->a[i] : r->x[i]; }
+Buf buf_out(Req *r, int i) { return r->b[i].size ? r->b[i] : r->c[i]; }
+
+// ---- the service framework's control requests ------------------------------------------------
+
+static int dom_add(KObj *s, SObj *o) {
+    for (int i = 0; i < s->ndom; i++)
+        if (!s->dom[i]) {
+            s->dom[i] = o;
+            return i + 1;
+        }
+    SObj **d = realloc(s->dom, (size_t)(s->ndom + 16) * sizeof *d);
+    if (!d) rt_fatal("switch1: out of memory");
+    memset(d + s->ndom, 0, 16 * sizeof *d);
+    s->dom = d;
+    s->ndom += 16;
+    return dom_add(s, o);
+}
+
+static void control(KObj *s, Req *r) {
+    switch (r->cmd) {
+    case 0: // ConvertCurrentObjectToDomain
+        if (s->domain) rt_fatal("switch1: %s: session is already a domain", s->obj->name);
+        s->domain = 1;
+        out_u32(r, (uint32_t)dom_add(s, s->obj));
+        return;
+    case 1: { // CopyFromCurrentDomain
+        uint32_t id = in_u32(r, 0);
+        if (!s->domain || id == 0 || (int)id > s->ndom || !s->dom[id - 1])
+            rt_fatal("switch1: CopyFromCurrentDomain of unknown object %u", id);
+        out_move_handle(r, session_new(s->dom[id - 1]));
+        return;
+    }
+    case 2: // CloneCurrentObject
+    case 4: // CloneCurrentObjectEx
+        if (s->domain) rt_fatal("switch1: cloning a domain session is not implemented");
+        out_move_handle(r, session_new(s->obj));
+        return;
+    case 3: // QueryPointerBufferSize
+        out_u32(r, POINTER_BUFFER_SIZE);
+        return;
+    }
+    rt_fatal("switch1: control request %u is not implemented", r->cmd);
+}
+
+// ---- messages --------------------------------------------------------------------------------
+
+static Buf static_desc(const uint32_t *p, uint32_t *index) {
+    *index = p[0] & 0x3f;
+    uint64_t addr = p[1] | (uint64_t)((p[0] >> 12) & 0xf) << 32 | (uint64_t)((p[0] >> 6) & 0x3f) << 36;
+    return (Buf){addr, p[0] >> 16};
+}
+
+static Buf buffer_desc(const uint32_t *p) {
+    uint64_t size = p[0] | (uint64_t)((p[2] >> 24) & 0xf) << 32;
+    uint64_t addr = p[1] | (uint64_t)((p[2] >> 28) & 0xf) << 32 | (uint64_t)((p[2] >> 2) & 0x3fffff) << 36;
+    return (Buf){addr, size};
+}
+
+void svc_send_sync_request(ThCtx *c, uint64_t msg, uint32_t handle) {
+    pthread_mutex_lock(&klock);
+    KObj *s = handle_get(handle);
+    if (s && s->type != K_SESSION) s = NULL;
+    pthread_mutex_unlock(&klock);
+    if (!s) {
+        c->x[0] = RC_INVALID_HANDLE;
+        return;
+    }
+    if (trace < 0) trace = getenv("THESEUS_TRACE_IPC") != NULL;
+
+    uint32_t *m = (uint32_t *)msg;
+    Req r;
+    memset(&r, 0, sizeof r);
+    uint32_t type = m[0] & 0xffff;
+    int nx = (m[0] >> 16) & 15, na = (m[0] >> 20) & 15, nb = (m[0] >> 24) & 15, nw = (m[0] >> 28) & 15;
+    uint32_t ndata = m[1] & 0x3ff, c_mode = (m[1] >> 10) & 15, c_off = (m[1] >> 20) & 0x7ff;
+    if (nw) rt_fatal("switch1: exchange (W) buffers are not implemented");
+    const uint32_t *p = m + 2;
+    if (m[1] >> 31) {
+        uint32_t sh = *p++;
+        r.ncopy = (sh >> 1) & 15;
+        r.nmove = (sh >> 5) & 15;
+        if (r.ncopy > 8 || r.nmove > 8) rt_fatal("switch1: too many handles in a request");
+        if (sh & 1) {
+            r.pid = 0x51; // the kernel fills in the sender's process id
+            p += 2;
+        }
+        for (int i = 0; i < r.ncopy; i++) r.copy_h[i] = *p++;
+        for (int i = 0; i < r.nmove; i++) r.move_h[i] = *p++;
+    }
+    for (int i = 0; i < nx; i++, p += 2) {
+        uint32_t idx;
+        Buf b = static_desc(p, &idx);
+        r.x[idx & 15] = b;
+        if ((int)(idx & 15) >= r.nx) r.nx = (int)(idx & 15) + 1;
+    }
+    for (int i = 0; i < na; i++, p += 3) r.a[r.na++] = buffer_desc(p);
+    for (int i = 0; i < nb; i++, p += 3) r.b[r.nb++] = buffer_desc(p);
+    const uint32_t *raw = p;
+    if (c_mode >= 2) {
+        const uint32_t *e = c_off ? m + c_off : raw + ndata;
+        int n = c_mode == 2 ? 1 : (int)c_mode - 2;
+        for (int i = 0; i < n && i < 16; i++, e += 2)
+            r.c[r.nc++] = (Buf){e[0] | (uint64_t)(e[1] & 0xffff) << 32, e[1] >> 16};
+    }
+
+    if (type == 2) { // Close: the client closes its handle next
+        c->x[0] = RC_SUCCESS;
+        return;
+    }
+    if (type != 4 && type != 5 && type != 6 && type != 7)
+        rt_fatal("switch1: IPC message type %u is not implemented", type);
+    int is_control = type == 5 || type == 7;
+    int in_domain = s->domain && !is_control;
+
+    const uint8_t *data = (const uint8_t *)(((uint64_t)raw + 15) & ~15ull);
+    const uint8_t *end = (const uint8_t *)(raw + ndata);
+    SObj *target = s->obj;
+    if (in_domain) {
+        uint8_t dtype = data[0];
+        r.nin_obj = data[1];
+        uint16_t dsize;
+        uint32_t id;
+        memcpy(&dsize, data + 2, 2);
+        memcpy(&id, data + 4, 4);
+        if (id == 0 || (int)id > s->ndom || !s->dom[id - 1]) rt_fatal("switch1: request to unknown domain object %u", id);
+        if (dtype == 2) { // close the object
+            pthread_mutex_lock(&klock);
+            s->dom[id - 1] = NULL;
+            pthread_mutex_unlock(&klock);
+            m[0] = 0;
+            m[1] = 0;
+            c->x[0] = RC_SUCCESS;
+            return;
+        }
+        if (dtype != 1) rt_fatal("switch1: domain message type %u is not implemented", dtype);
+        target = s->dom[id - 1];
+        data += 16;
+        if (r.nin_obj > 8) rt_fatal("switch1: too many objects in a request");
+        for (int i = 0; i < r.nin_obj; i++) memcpy(&r.in_obj[i], data + dsize + 4 * i, 4);
+        end = data + dsize;
+    }
+    uint32_t magic;
+    memcpy(&magic, data, 4);
+    if (magic != CMIF_IN) rt_fatal("switch1: request to %s without a CMIF header", target->name);
+    memcpy(&r.cmd, data + 8, 4);
+    r.in = data + 16;
+    r.in_size = end > r.in ? (uint32_t)(end - r.in) : 0;
+
+    if (trace) fprintf(stderr, "[ipc] %s%s %u\n", is_control ? "control " : "", target->name, r.cmd);
+    if (is_control) control(s, &r);
+    else target->handle(target, &r);
+
+    // The reply. Objects go into the domain, or out as sessions (before other moved handles).
+    uint32_t objs[8];
+    int nmove = r.nout_move;
+    for (int i = 0; i < r.nout_obj; i++) {
+        if (in_domain) {
+            pthread_mutex_lock(&klock);
+            objs[i] = (uint32_t)dom_add(s, r.out_obj[i]);
+            pthread_mutex_unlock(&klock);
+        } else {
+            objs[i] = session_new(r.out_obj[i]);
+        }
+    }
+    if (!in_domain) {
+        memmove(r.out_move + r.nout_obj, r.out_move, (size_t)r.nout_move * 4);
+        memcpy(r.out_move, objs, (size_t)r.nout_obj * 4);
+        nmove += r.nout_obj;
+        if (nmove > 8) rt_fatal("switch1: too many handles in a reply");
+    }
+    uint32_t *o = m;
+    uint32_t *q = o + 2;
+    int special = r.nout_copy || nmove;
+    if (special) {
+        *q++ = (uint32_t)r.nout_copy << 1 | (uint32_t)nmove << 5;
+        for (int i = 0; i < r.nout_copy; i++) *q++ = r.out_copy[i];
+        for (int i = 0; i < nmove; i++) *q++ = r.out_move[i];
+    }
+    uint32_t *oraw = q;
+    uint8_t *d = (uint8_t *)(((uint64_t)oraw + 15) & ~15ull);
+    memset(oraw, 0, (size_t)(d - (uint8_t *)oraw));
+    uint32_t out_size = (r.out_size + 3) & ~3u;
+    uint8_t *stop = d + (in_domain ? 16 : 0) + 16 + out_size + (in_domain ? 4 * (uint32_t)r.nout_obj : 0);
+    if (stop > (uint8_t *)m + MSG_SIZE) rt_fatal("switch1: %s command %u: reply too long", target->name, r.cmd);
+    if (in_domain) {
+        uint32_t h[4] = {(uint32_t)r.nout_obj, 0, 0, 0};
+        memcpy(d, h, 16);
+        d += 16;
+    }
+    uint32_t hdr[4] = {CMIF_OUT, 0, r.rc, 0};
+    memcpy(d, hdr, 16);
+    memcpy(d + 16, r.out, out_size);
+    if (in_domain) memcpy(d + 16 + out_size, objs, 4 * (size_t)r.nout_obj);
+    o[0] = 0;
+    o[1] = (uint32_t)((stop - (uint8_t *)oraw + 3) / 4) | (special ? 1u << 31 : 0);
+    c->x[0] = RC_SUCCESS;
+}
+
+void svc_connect_to_named_port(ThCtx *c) {
+    char name[13] = {0};
+    memcpy(name, (const char *)c->x[1], 12);
+    if (strcmp(name, "sm:") != 0) rt_fatal("switch1: named port \"%s\" is not implemented", name);
+    static SObj *sm;
+    pthread_mutex_lock(&klock);
+    if (!sm) sm = sm_open();
+    pthread_mutex_unlock(&klock);
+    c->x[0] = RC_SUCCESS;
+    c->x[1] = session_new(sm);
+}

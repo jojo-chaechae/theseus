@@ -1,0 +1,205 @@
+// Source platform pack "switch1": declarations shared by the OS layer's files.
+//   horizon.c  title settings, address space, process start, memory and info SVCs, SVC dispatch
+//   kernel.c   kernel objects and handles, threads, synchronization, events
+//   ipc.c      HIPC / CMIF messages, sessions and domains
+//   sm.c       the service manager and the list of services
+#pragma once
+#include "theseus/rt.h"
+
+#include <pthread.h>
+#include <stdint.h>
+
+// ---- results -------------------------------------------------------------------------------
+// Horizon results: module | description << 9. Kernel (module 1) results first.
+enum {
+    RC_SUCCESS = 0,
+    RC_INVALID_SIZE = 0xca01,
+    RC_INVALID_ADDRESS = 0xcc01,
+    RC_OUT_OF_MEMORY = 0xd001,
+    RC_OUT_OF_HANDLES = 0xd201,
+    RC_INVALID_CURRENT_MEMORY = 0xd401,
+    RC_INVALID_MEMORY_REGION = 0xdc01,
+    RC_INVALID_PRIORITY = 0xe001,
+    RC_INVALID_CORE = 0xe201,
+    RC_INVALID_HANDLE = 0xe401,
+    RC_TIMED_OUT = 0xea01,
+    RC_CANCELLED = 0xec01,
+    RC_OUT_OF_RANGE = 0xee01,
+    RC_INVALID_ENUM = 0xf001,
+    RC_INVALID_STATE = 0xfa01,
+};
+
+// Horizon's pseudo-handles.
+enum {
+    H_CURRENT_THREAD = 0xffff8000,
+    H_CURRENT_PROCESS = 0xffff8001,
+};
+
+// ---- title settings ----------------------------------------------------------------------
+// theseus_platform_config, written by the loader (packs/source/switch1/src/title.rs,
+// Title::platform_config).
+typedef struct {
+    char magic[4]; // "TSW1"
+    uint32_t version;
+    uint64_t program_id;
+    uint32_t main_stack_size;
+    uint8_t main_priority, main_core, address_space, is_64bit;
+    uint32_t system_resource_size;
+    uint32_t pad;
+} Config;
+_Static_assert(sizeof(Config) == 32, "Config layout");
+
+extern Config cfg;
+extern const char *const svc_names[0x80];
+
+// Stops the program naming the SVC and its arguments (`what` adds detail, may be NULL).
+_Noreturn void unimplemented(ThCtx *c, uint32_t imm, const char *what);
+uint64_t new_tls(void);
+uint64_t tick(void);
+
+// ---- kernel objects ------------------------------------------------------------------------
+// One kernel lock (klock) guards every object, the handle table and every wait. A waiting thread
+// sleeps on its own condition variable; whoever ends its wait signals it.
+
+enum { K_THREAD = 1, K_EVENT_R, K_EVENT_W, K_SESSION, K_TRANSFER_MEMORY };
+
+typedef struct SObj SObj;
+typedef struct KObj KObj;
+
+struct KObj {
+    int type;
+    int refs;
+
+    // K_THREAD
+    uint64_t tid;
+    int32_t prio, core;
+    uint64_t affinity;
+    uint64_t tls;
+    ThCtx init;
+    int started, exited;
+    pthread_cond_t cond;
+    int waiting;        // in a wait; cleared by end_wait or the timeout
+    int wait_kind;      // W_*
+    uint32_t wait_rc;
+    uint64_t wait_seq;  // FIFO order among waiters of equal priority
+    uint64_t key, addr; // condition variable key; mutex or arbiter address
+    uint32_t tag;       // the value this thread writes into a mutex it is given
+    KObj *lock_owner;   // W_LOCK: the thread holding the mutex
+    KObj **sync;        // W_SYNC: the objects waited on
+    int nsync;
+    int sync_cancel;    // CancelSynchronization pending
+
+    // K_EVENT_R: signaled; K_EVENT_W: peer is the readable end
+    int signaled;
+    KObj *peer;
+
+    // K_TRANSFER_MEMORY: addr (above) and size
+    uint64_t size;
+
+    // K_SESSION: the object a plain session talks to, or the domain's objects (id = index + 1)
+    SObj *obj;
+    SObj **dom;
+    int ndom, domain;
+};
+
+extern pthread_mutex_t klock;
+
+void kernel_start(uint32_t *main_handle); // registers the main thread
+KObj *self(void);
+// Called with klock held.
+uint32_t handle_new(KObj *o);
+KObj *handle_get(uint32_t h);
+void obj_release(KObj *o);
+uint32_t handle_open(KObj *o); // handle_new, taking klock
+// Readable end of a new event (one reference, no handle). event_signal and event_clear are
+// called with klock held.
+KObj *event_new(void);
+void event_signal(KObj *readable);
+void event_clear(KObj *readable);
+
+// SVC handlers in kernel.c.
+void svc_create_thread(ThCtx *c);
+void svc_start_thread(ThCtx *c);
+_Noreturn void svc_exit_thread(void);
+void svc_sleep_thread(ThCtx *c);
+void svc_thread_query(ThCtx *c, int which);
+void svc_set_thread_priority(ThCtx *c);
+void svc_set_thread_core_mask(ThCtx *c);
+void svc_close_handle(ThCtx *c);
+void svc_arbitrate_lock(ThCtx *c);
+void svc_arbitrate_unlock(ThCtx *c);
+void svc_wait_process_wide_key(ThCtx *c);
+void svc_signal_process_wide_key(ThCtx *c);
+void svc_wait_for_address(ThCtx *c);
+void svc_signal_to_address(ThCtx *c);
+void svc_wait_synchronization(ThCtx *c);
+void svc_cancel_synchronization(ThCtx *c);
+void svc_create_event(ThCtx *c);
+void svc_signal_event(ThCtx *c);
+void svc_clear_event(ThCtx *c);
+void svc_reset_signal(ThCtx *c);
+void svc_create_transfer_memory(ThCtx *c);
+
+// ---- IPC -----------------------------------------------------------------------------------
+
+typedef struct {
+    uint64_t addr, size;
+} Buf;
+
+// One request as a service sees it, and the reply it builds.
+typedef struct Req {
+    uint32_t cmd;
+    const uint8_t *in; // the payload after the CMIF header
+    uint32_t in_size;
+    uint64_t pid;
+    uint32_t copy_h[8], move_h[8], in_obj[8];
+    int ncopy, nmove, nin_obj;
+    Buf x[16], a[16], b[16], c[16];
+    int nx, na, nb, nc;
+
+    uint32_t rc;
+    uint8_t out[0x100];
+    uint32_t out_size;
+    uint32_t out_copy[8], out_move[8];
+    int nout_copy, nout_move;
+    SObj *out_obj[8];
+    int nout_obj;
+} Req;
+
+typedef void (*Handler)(SObj *self, Req *r);
+
+// A service object: what a session (or a domain entry) talks to.
+struct SObj {
+    const char *name;
+    Handler handle;
+    void *state;
+    int refs;
+};
+
+SObj *sobj_new(const char *name, Handler h, void *state);
+uint32_t session_new(SObj *o); // a handle to a new session to o
+
+// Request helpers for services.
+uint32_t in_u32(Req *r, uint32_t off);
+uint64_t in_u64(Req *r, uint32_t off);
+void *out_reserve(Req *r, uint32_t size); // zeroed, 4-byte aligned in the payload
+void out_u32(Req *r, uint32_t v);
+void out_u64(Req *r, uint64_t v);
+void out_object(Req *r, SObj *o);
+void out_copy_handle(Req *r, uint32_t h);
+void out_move_handle(Req *r, uint32_t h);
+// The buffer a "auto select" parameter uses: the A/B buffer if it has a size, else X/C.
+Buf buf_in(Req *r, int i);
+Buf buf_out(Req *r, int i);
+_Noreturn void unknown_cmd(SObj *self, Req *r);
+
+void svc_connect_to_named_port(ThCtx *c);
+void svc_send_sync_request(ThCtx *c, uint64_t msg, uint32_t handle);
+
+// sm.c and the services it lists (srv_*.c)
+SObj *sm_open(void);
+SObj *srv_lm_open(void);
+SObj *srv_apm_open(void);
+SObj *srv_appletoe_open(void);
+SObj *srv_aoc_open(void);
+SObj *srv_pctl_open(void);
