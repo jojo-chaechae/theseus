@@ -2,7 +2,8 @@
 
 Nintendo Switch 1 titles. The loader (`src/`, crate `theseus-switch1`) reads a title's code from
 its NSP in place and lays the modules out as Horizon's loader does; the OS layer (`runtime/`)
-runs it. The OS layer is being built in 0.4.0: so far process start, memory and threads.
+runs it. The OS layer is being built in 0.4.0: process start, memory, threads, IPC and the
+services a title needs to start.
 
 ## Formats
 
@@ -28,10 +29,20 @@ module's dynamic relocations (RELA, JMPREL, RELR; RELATIVE, ABS64, GLOB_DAT, JUM
 resolved across modules in load order) as rtld would, and treats every relocated pointer into code
 as a function start: vtables and function pointer tables are how most game code is reached.
 
+- **RomFS**: the program NCA's RomFS section, the last level of its IVFC hash tree (fs header
+  0x90, 0x98). An update's section is a BKTR patch: an AES-CTR-extended table (bucket tree of
+  {offset, encrypted, counter generation}) over the patch data, and an indirect table (bucket
+  tree of {virtual offset, physical offset, 0 = base section / 1 = patch data}) that ends where
+  the AES-CTR-extended table's data ends. `build` writes the patched RomFS as `romfs.bin`.
+- **Shared fonts**: the system data archives 0100000000000810-814 hold BFTTF files (TrueType,
+  every 32-bit word XORed with 0x06186249 after an 8-byte header). `build --firmware <dir>`
+  reads them from a folder of system NCAs and writes `fonts.bin`, the `pl:u` shared memory image.
+
 ## Keys
 
 `theseus` reads `~/.switch/prod.keys` unless `--keys` names another file. Keys are never printed
-or written anywhere.
+or written anywhere. `--firmware` takes a folder of the console's installed system NCAs (an
+installed firmware's `registered` contents), read in place.
 
 ## Runtime
 
@@ -54,8 +65,25 @@ Services run in the same process: `SendSyncRequest` parses the HIPC message in t
 local region (descriptors, handles, CMIF header, domain header) into a `Req`, the service's
 handler fills in the reply, and the reply is written back in place. Domain objects and
 sessions both point at service objects (`SObj`). `THESEUS_TRACE_IPC=1` prints each request.
-Any SVC, service or command not implemented stops the program with its name.
+Any SVC, service or command not implemented stops the program with its name. `kill -USR1` on a
+running title prints every guest thread and what it waits on (objects are labelled by what made
+them).
 
 Files: `horizon.c` (settings, address space, process start, memory and info SVCs, dispatch),
 `kernel.c` (handles, threads, synchronization, events), `ipc.c`, `sm.c` (the service list) and
-`srv_<service>.c`.
+`srv_<service>.c`: `lm`, `apm`, `am` (`appletOE`), `aoc`, `pctl`, `nvdrv`, `vi`, `hid`, `audio`
+(`audren:u`), `audout`, `mm` (`mm:u`), `time`, `fs` (`fsp-srv`), `acc`, `set`, `pl`; `gpu.c` runs
+GPU command lists.
+
+GPU work goes through `nvdrv`: nvmap handles, the GPU address space (`nvhost-as-gpu`, with a page
+table from GPU addresses to guest memory), syncpoints and channels. A channel submission runs at
+once in `gpu.c`: its command lists bind engines to subchannels and set their registers, and what
+touches memory the CPU reads is done (semaphore releases and reports, inline uploads,
+pitch-linear copies); drawing is not. The video engines (`nvhost-nvdec`, `nvhost-vic`) are host1x
+channels whose submissions only move their syncpoints. `vi` serves a layer's buffer queue over
+binder parcels; a 60 Hz thread takes queued buffers and signals vsync. `hid` keeps the input
+shared memory with one Pro Controller. `audren:u` answers update requests and consumes voices'
+wave buffers in real time; `audout:u` releases appended PCM buffers in real time. The title's
+RomFS is read from `romfs.bin` and save data lives in `save/<program id>/` next to the build.
+`THESEUS_TRACE_NV=1` prints every GPU driver ioctl, `THESEUS_TRACE_GPU=1` every command list
+(`=2` every method), `THESEUS_TRACE_VI=1` every buffer queue transaction.

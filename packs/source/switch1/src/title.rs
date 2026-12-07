@@ -29,7 +29,8 @@ pub struct Title {
 /// Named files, as read from a PFS0.
 pub type Files = Vec<(String, Vec<u8>)>;
 
-pub fn exefs(nsp: &Path, keys: &Keys) -> Result<(u64, Files)> {
+/// The program NCA in an NSP.
+pub fn program_nca(nsp: &Path, keys: &Keys) -> Result<Nca> {
     let mut f = Slice::open(nsp)?;
     let entries = crate::pfs0::entries(&mut |o, n| f.read(o, n))?;
     let mut tickets = Vec::new();
@@ -41,13 +42,17 @@ pub fn exefs(nsp: &Path, keys: &Keys) -> Result<(u64, Files)> {
         return err(format!("{}: compressed NCAs (NSZ) are not supported; decompress to NSP first", nsp.display()));
     }
     for e in entries.iter().filter(|e| e.name.ends_with(".nca")) {
-        let mut nca = Nca::open(f.sub(e.offset, e.size)?, keys, &tickets)?;
+        let nca = Nca::open(f.sub(e.offset, e.size)?, keys, &tickets)?;
         if nca.content_type == ContentType::Program {
-            let id = nca.program_id;
-            return Ok((id, nca.pfs0_files(0)?));
+            return Ok(nca);
         }
     }
     err(format!("{}: no program NCA", nsp.display()))
+}
+
+pub fn exefs(nsp: &Path, keys: &Keys) -> Result<(u64, Files)> {
+    let mut nca = program_nca(nsp, keys)?;
+    Ok((nca.program_id, nca.pfs0_files(0)?))
 }
 
 pub fn open(base: &Path, update: Option<&Path>, keys: &Keys) -> Result<Title> {

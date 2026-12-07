@@ -1,0 +1,477 @@
+// "vi:u", "vi:s", "vi:m": the display. A title draws into buffers it hands to a layer's buffer
+// queue, an Android BufferQueue spoken to through binder parcels (IHOSBinderDriver). A display
+// thread ticks at 60 Hz: it signals the vsync events and takes the oldest queued buffer of each
+// layer as the one on screen, releasing the one before. Frames are not shown yet (no GPU), and
+// the fence a title queues a buffer with is not waited on.
+#define _GNU_SOURCE // nanosleep
+#include "horizon.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+enum {
+    VI_OPERATION_FAILED = 0x272, // vi (114): operation failed (1)
+    VI_NOT_FOUND = 0xe72,         // not found (7)
+    DISPLAY_W = 1280,
+    DISPLAY_H = 720,
+    SLOTS = 64,
+    GRAPHIC_BUFFER = 0x16c, // NvGraphicBuffer
+    FENCE = 0x24,           // num fences, 4 x {id, value}
+    MAX_LAYERS = 8,
+};
+
+// Binder status codes.
+enum { ST_OK = 0, ST_NEEDS_REALLOCATION = 1, ST_NO_INIT = -19, ST_BAD_VALUE = -22 };
+
+enum { SLOT_FREE, SLOT_DEQUEUED, SLOT_QUEUED, SLOT_SHOWN };
+
+typedef struct {
+    int used, connected;
+    struct {
+        int state, has_buffer;
+        uint8_t buffer[GRAPHIC_BUFFER];
+        uint64_t frame;
+    } slots[SLOTS];
+    int queue[SLOTS], nqueue; // queued slots, oldest first
+    uint64_t frames;
+    KObj *buffer_event; // a buffer was released
+} Layer;
+
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t released;
+    Layer layers[MAX_LAYERS]; // layer id and binder id = index + 1
+    KObj *vsync;
+    int started;
+} vi = {.lock = PTHREAD_MUTEX_INITIALIZER, .released = PTHREAD_COND_INITIALIZER};
+
+// ---- the display thread ----------------------------------------------------------------------
+
+// With vi.lock held.
+static void release_slot(Layer *l, int s) {
+    l->slots[s].state = SLOT_FREE;
+    pthread_mutex_lock(&klock);
+    event_signal(l->buffer_event);
+    pthread_mutex_unlock(&klock);
+    pthread_cond_broadcast(&vi.released);
+}
+
+static void *display_thread(void *arg) {
+    (void)arg;
+    struct timespec next;
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    for (;;) {
+        next.tv_nsec += 16666667;
+        if (next.tv_nsec >= 1000000000) {
+            next.tv_nsec -= 1000000000;
+            next.tv_sec++;
+        }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+        pthread_mutex_lock(&vi.lock);
+        for (int i = 0; i < MAX_LAYERS; i++) {
+            Layer *l = &vi.layers[i];
+            if (!l->used || !l->nqueue) continue;
+            for (int s = 0; s < SLOTS; s++)
+                if (l->slots[s].state == SLOT_SHOWN) release_slot(l, s);
+            l->slots[l->queue[0]].state = SLOT_SHOWN;
+            memmove(l->queue, l->queue + 1, (size_t)--l->nqueue * sizeof l->queue[0]);
+        }
+        pthread_mutex_unlock(&vi.lock);
+        pthread_mutex_lock(&klock);
+        if (vi.vsync) event_signal(vi.vsync);
+        pthread_mutex_unlock(&klock);
+    }
+    return NULL;
+}
+
+static void vi_start(void) {
+    pthread_mutex_lock(&vi.lock);
+    if (!vi.started) {
+        vi.started = 1;
+        pthread_condattr_t a;
+        pthread_condattr_init(&a);
+        pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+        pthread_cond_init(&vi.released, &a);
+        pthread_t t;
+        if (pthread_create(&t, NULL, display_thread, NULL) != 0) rt_fatal("switch1: vi: cannot start the display thread");
+        pthread_detach(t);
+    }
+    pthread_mutex_unlock(&vi.lock);
+}
+
+uint64_t vi_layer_new(void) {
+    vi_start();
+    pthread_mutex_lock(&vi.lock);
+    for (int i = 0; i < MAX_LAYERS; i++)
+        if (!vi.layers[i].used) {
+            Layer *l = &vi.layers[i];
+            KObj *e = l->buffer_event;
+            memset(l, 0, sizeof *l);
+            l->used = 1;
+            l->buffer_event = e ? e : event_new("vi buffer released");
+            pthread_mutex_unlock(&vi.lock);
+            return (uint64_t)i + 1;
+        }
+    rt_fatal("switch1: vi: too many layers");
+}
+
+static Layer *layer_get(uint64_t id) {
+    return id >= 1 && id <= MAX_LAYERS && vi.layers[id - 1].used ? &vi.layers[id - 1] : NULL;
+}
+
+// ---- parcels ---------------------------------------------------------------------------------
+// A parcel: header {data size, data offset, objects size, objects offset}, then 4-byte aligned
+// fields. A request's data starts with the interface token: u32, length, length + 1 UTF-16 units.
+
+typedef struct {
+    const uint8_t *p;
+    uint64_t n, at;
+} In;
+
+static void in_need(In *in, uint64_t size) {
+    if (in->at + size > in->n) rt_fatal("switch1: vi: a parcel is shorter than its transaction");
+}
+static uint32_t rd32(In *in) {
+    in_need(in, 4);
+    uint32_t v;
+    memcpy(&v, in->p + in->at, 4);
+    in->at += 4;
+    return v;
+}
+static uint64_t rd64(In *in) {
+    uint64_t lo = rd32(in);
+    return lo | (uint64_t)rd32(in) << 32;
+}
+static const uint8_t *rd_bytes(In *in, uint64_t size) {
+    in_need(in, size);
+    const uint8_t *p = in->p + in->at;
+    in->at += (size + 3) & ~3ull;
+    return p;
+}
+// A flattened object: s64 size, then the object, which must be `size` bytes.
+static const uint8_t *rd_flat(In *in, uint64_t size) {
+    uint64_t n = rd64(in);
+    if (n != size) rt_fatal("switch1: vi: flattened object of %llu bytes, expected %llu", (unsigned long long)n, (unsigned long long)size);
+    return rd_bytes(in, size);
+}
+
+typedef struct {
+    uint8_t data[0x400];
+    uint32_t n;
+} Out;
+
+static void wr(Out *o, const void *p, uint32_t size) {
+    if (o->n + ((size + 3) & ~3u) > sizeof o->data) rt_fatal("switch1: vi: reply parcel too large");
+    memcpy(o->data + o->n, p, size);
+    o->n += (size + 3) & ~3u;
+}
+static void wr32(Out *o, uint32_t v) { wr(o, &v, 4); }
+
+// Serializes a parcel of `data` and `objects` zero bytes into b; returns its size.
+static uint64_t parcel_write(Buf b, const Out *data, uint32_t objects) {
+    uint32_t h[4] = {data->n, 16, objects, 16 + data->n};
+    uint64_t size = 16 + data->n + objects;
+    uint8_t tmp[16 + sizeof data->data + 16] = {0};
+    memcpy(tmp, h, 16);
+    memcpy(tmp + 16, data->data, data->n);
+    memcpy((void *)b.addr, tmp, size < b.size ? size : b.size);
+    return size;
+}
+
+// ---- the buffer queue (IGraphicBufferProducer) ------------------------------------------------
+
+static void no_fence(Out *o) {
+    uint32_t f[9] = {0, (uint32_t)-1, 0, (uint32_t)-1, 0, (uint32_t)-1, 0, (uint32_t)-1, 0};
+    wr32(o, 1);  // present
+    uint64_t size = FENCE;
+    wr(o, &size, 8);
+    wr(o, f, FENCE);
+}
+
+static void queue_output(Out *o, Layer *l) {
+    uint32_t q[4] = {DISPLAY_W, DISPLAY_H, 0, (uint32_t)l->nqueue};
+    wr(o, q, 16);
+}
+
+static int32_t transact(Layer *l, uint32_t code, In *in, Out *o) {
+    switch (code) {
+    case 1: { // RequestBuffer(slot) -> buffer
+        uint32_t s = rd32(in);
+        if (s >= SLOTS || !l->slots[s].has_buffer) {
+            wr32(o, 0);
+            return ST_BAD_VALUE;
+        }
+        wr32(o, 1);
+        uint64_t size = GRAPHIC_BUFFER;
+        wr(o, &size, 8);
+        wr(o, l->slots[s].buffer, GRAPHIC_BUFFER);
+        return ST_OK;
+    }
+    case 2: // SetBufferCount
+        return ST_OK;
+    case 3: { // DequeueBuffer(async, width, height, format, usage) -> slot, fence
+        // "async" adds a buffer to the queue on Android; it does not make the call non-blocking
+        // (only a queue whose producer and consumer are both the app's does that). Waits for a
+        // buffer the display released.
+        rd32(in);
+        int best = -1;
+        for (;;) {
+            for (int s = 0; s < SLOTS; s++)
+                if (l->slots[s].has_buffer && l->slots[s].state == SLOT_FREE &&
+                    (best < 0 || l->slots[s].frame < l->slots[best].frame))
+                    best = s;
+            if (best >= 0) break;
+            int any = 0;
+            for (int s = 0; s < SLOTS; s++) any |= l->slots[s].has_buffer;
+            if (!any) rt_fatal("switch1: vi: a buffer was dequeued before any was preallocated");
+            pthread_cond_wait(&vi.released, &vi.lock);
+        }
+        l->slots[best].state = SLOT_DEQUEUED;
+        wr32(o, (uint32_t)best);
+        no_fence(o);
+        return ST_OK;
+    }
+    case 7: { // QueueBuffer(slot, flattened input: timestamp ... fence) -> output
+        uint32_t s = rd32(in);
+        rd_flat(in, 84);
+        if (s >= SLOTS || l->slots[s].state != SLOT_DEQUEUED) return ST_BAD_VALUE;
+        l->slots[s].state = SLOT_QUEUED;
+        l->slots[s].frame = ++l->frames;
+        l->queue[l->nqueue++] = (int)s;
+        queue_output(o, l);
+        return ST_OK;
+    }
+    case 8: { // CancelBuffer(slot, flattened fence)
+        uint32_t s = rd32(in);
+        rd_flat(in, FENCE);
+        if (s < SLOTS && l->slots[s].state == SLOT_DEQUEUED) release_slot(l, (int)s);
+        return ST_OK;
+    }
+    case 9: { // Query(what) -> value
+        uint32_t what = rd32(in), v;
+        switch (what) {
+        case 0: v = DISPLAY_W; break;  // width
+        case 1: v = DISPLAY_H; break;  // height
+        case 2: v = 1; break;          // format: RGBA8888
+        case 3: v = 1; break;          // min undequeued buffers
+        case 10: v = 0; break;         // consumer usage bits
+        default: rt_fatal("switch1: vi: buffer queue query %u is not implemented", what);
+        }
+        wr32(o, v);
+        return ST_OK;
+    }
+    case 10: { // Connect(has listener, api, controlled by app) -> output
+        if (rd32(in)) rt_fatal("switch1: vi: producer listeners are not implemented");
+        l->connected = 1;
+        queue_output(o, l);
+        return ST_OK;
+    }
+    case 11: // Disconnect(api): every buffer back
+        l->connected = 0;
+        for (int s = 0; s < SLOTS; s++)
+            if (l->slots[s].state != SLOT_FREE) release_slot(l, s);
+        l->nqueue = 0;
+        return ST_OK;
+    case 14: { // SetPreallocatedBuffer(slot, buffer object or none)
+        uint32_t s = rd32(in);
+        if (s >= SLOTS) return ST_BAD_VALUE;
+        if (rd32(in)) {
+            memcpy(l->slots[s].buffer, rd_flat(in, GRAPHIC_BUFFER), GRAPHIC_BUFFER);
+            l->slots[s].has_buffer = 1;
+        } else {
+            l->slots[s].has_buffer = 0;
+        }
+        release_slot(l, (int)s); // a free buffer: the producer may dequeue
+        l->slots[s].frame = 0;
+        return ST_OK;
+    }
+    }
+    rt_fatal("switch1: vi: buffer queue transaction %u is not implemented", code);
+}
+
+static void binder_handle(SObj *self, Req *r) {
+    switch (r->cmd) {
+    case 0:   // TransactParcel(binder, code, flags) A -> B
+    case 3: { // TransactParcelAuto
+        uint32_t id = in_u32(r, 0), code = in_u32(r, 4);
+        Buf bi = buf_in(r, 0), bo = buf_out(r, 0);
+        pthread_mutex_lock(&vi.lock);
+        Layer *l = layer_get(id);
+        if (!l) rt_fatal("switch1: vi: binder %u does not exist", id);
+        In in = {(const uint8_t *)bi.addr, bi.size, 4};
+        in.at = rd32(&in); // the header's data offset
+        rd32(&in); // interface token: strict mode policy, length, name
+        uint32_t len = rd32(&in);
+        rd_bytes(&in, ((uint64_t)len + 1) * 2);
+        Out o = {.n = 0};
+        int32_t st = transact(l, code, &in, &o);
+        static int trace = -1;
+        if (trace < 0) trace = getenv("THESEUS_TRACE_VI") != NULL;
+        if (trace) fprintf(stderr, "[vi] binder %u transaction %u -> %d (%u bytes)\n", id, code, st, o.n);
+        wr32(&o, (uint32_t)st);
+        parcel_write(bo, &o, 0);
+        pthread_mutex_unlock(&vi.lock);
+        return;
+    }
+    case 1: // AdjustRefcount(binder, add, type): layers live until closed
+        return;
+    case 2: { // GetNativeHandle(binder, type) -> the buffer released event
+        pthread_mutex_lock(&vi.lock);
+        Layer *l = layer_get(in_u32(r, 0));
+        KObj *e = l ? l->buffer_event : NULL;
+        pthread_mutex_unlock(&vi.lock);
+        if (!e) rt_fatal("switch1: vi: binder %u does not exist", in_u32(r, 0));
+        out_copy_handle(r, handle_open(e));
+        return;
+    }
+    }
+    unknown_cmd(self, r);
+}
+
+// ---- display services ------------------------------------------------------------------------
+
+static int display_name_ok(const uint8_t *name) {
+    static const char *const names[] = {"Default", "External", "Edid", "Internal", "Null"};
+    char n[0x40];
+    memcpy(n, name, 0x40);
+    n[0x3f] = 0;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (!strcmp(n, names[i])) return 1;
+    return 0;
+}
+
+// The parcel a title builds its native window from: {magic 2, pid 1, binder id, pad, "dispdrv"}.
+static uint64_t native_window(Buf b, uint64_t binder) {
+    Out o = {.n = 0};
+    uint32_t w[10] = {2, 1, (uint32_t)binder, (uint32_t)(binder >> 32), 0, 0, 0, 0, 0, 0};
+    memcpy(&w[6], "dispdrv", 8);
+    wr(&o, w, sizeof w);
+    return parcel_write(b, &o, 4); // one (zero) object entry follows the data
+}
+
+static void system_display_handle(SObj *self, Req *r) { unknown_cmd(self, r); }
+
+static void manager_display_handle(SObj *self, Req *r) {
+    switch (r->cmd) {
+    case 2010: // CreateManagedLayer(flags, display, aruid) -> layer
+        out_u64(r, vi_layer_new());
+        return;
+    case 2011: // DestroyManagedLayer
+        return;
+    case 6000: // AddToLayerStack
+    case 6002: // SetLayerVisibility
+        return;
+    }
+    unknown_cmd(self, r);
+}
+
+static void display_handle(SObj *self, Req *r) {
+    switch (r->cmd) {
+    case 100: // GetRelayService
+    case 103: // GetIndirectDisplayTransactionService
+        out_object(r, sobj_new("vi:IHOSBinderDriver", binder_handle, NULL));
+        return;
+    case 101: // GetSystemDisplayService
+        out_object(r, sobj_new("vi:ISystemDisplayService", system_display_handle, NULL));
+        return;
+    case 102: // GetManagerDisplayService
+        out_object(r, sobj_new("vi:IManagerDisplayService", manager_display_handle, NULL));
+        return;
+    case 1000: { // ListDisplays -> count, B buffer of DisplayInfo
+        Buf b = buf_out(r, 0);
+        if (b.size >= 0x60) {
+            uint8_t info[0x60] = {0};
+            memcpy(info, "Default", 8);
+            info[0x40] = 1; // limited layers
+            uint64_t v[3] = {1, 1920, 1080};
+            memcpy(info + 0x48, v, sizeof v);
+            memcpy((void *)b.addr, info, sizeof info);
+        }
+        out_u64(r, b.size >= 0x60);
+        return;
+    }
+    case 1010: // OpenDisplay(name) -> display id
+        if (!display_name_ok(r->in)) r->rc = VI_OPERATION_FAILED;
+        else out_u64(r, 1);
+        return;
+    case 1011: // OpenDefaultDisplay
+        out_u64(r, 1);
+        return;
+    case 1020: // CloseDisplay
+    case 1101: // SetDisplayEnabled
+        return;
+    case 1102: // GetDisplayResolution(display) -> width, height
+        out_u64(r, DISPLAY_W);
+        out_u64(r, DISPLAY_H);
+        return;
+    case 2020: { // OpenLayer(display name, layer, aruid) -> size, B native window
+        uint64_t id = in_u64(r, 0x40);
+        pthread_mutex_lock(&vi.lock);
+        int ok = layer_get(id) != NULL;
+        pthread_mutex_unlock(&vi.lock);
+        if (!ok) {
+            r->rc = VI_NOT_FOUND;
+            return;
+        }
+        out_u64(r, native_window(buf_out(r, 0), id));
+        return;
+    }
+    case 2021: // CloseLayer
+        return;
+    case 2030: { // CreateStrayLayer(flags, display) -> layer, size, B native window
+        uint64_t id = vi_layer_new();
+        out_u64(r, id);
+        out_u64(r, native_window(buf_out(r, 0), id));
+        return;
+    }
+    case 2031: { // DestroyStrayLayer
+        pthread_mutex_lock(&vi.lock);
+        Layer *l = layer_get(in_u64(r, 0));
+        if (l) l->used = 0;
+        pthread_mutex_unlock(&vi.lock);
+        if (!l) r->rc = VI_NOT_FOUND;
+        return;
+    }
+    case 2101: // SetLayerScalingMode(mode, layer)
+        if (in_u32(r, 0) > 4) r->rc = VI_OPERATION_FAILED;
+        return;
+    case 2102: { // ConvertScalingMode(mode) -> converted
+        static const uint64_t conv[5] = {3, 0, 1, 2, 4};
+        uint32_t m = in_u32(r, 0);
+        if (m > 4) r->rc = VI_OPERATION_FAILED;
+        else out_u64(r, conv[m]);
+        return;
+    }
+    case 2460: { // GetIndirectLayerImageRequiredMemoryInfo(width, height) -> size, alignment
+        uint64_t size = in_u64(r, 0) * in_u64(r, 8) * 4;
+        out_u64(r, (size + 0x1ffff) & ~0x1ffffull);
+        out_u64(r, 0x1000);
+        return;
+    }
+    case 5202: { // GetDisplayVsyncEvent(display)
+        vi_start();
+        pthread_mutex_lock(&klock);
+        if (!vi.vsync) vi.vsync = event_new("vi vsync");
+        KObj *e = vi.vsync;
+        pthread_mutex_unlock(&klock);
+        out_copy_handle(r, handle_open(e));
+        return;
+    }
+    }
+    unknown_cmd(self, r);
+}
+
+static void root_handle(SObj *self, Req *r) {
+    switch (r->cmd) {
+    case 0: // GetDisplayService(policy) on vi:u
+    case 1: // on vi:s
+    case 2: // on vi:m
+        out_object(r, sobj_new("vi:IApplicationDisplayService", display_handle, NULL));
+        return;
+    }
+    unknown_cmd(self, r);
+}
+
+SObj *srv_vi_open(void) { return sobj_new("vi", root_handle, NULL); }

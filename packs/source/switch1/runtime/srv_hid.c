@@ -1,0 +1,251 @@
+// "hid": controllers. Input reaches a title through a 0x40000-byte shared memory block of ring
+// buffers (LIFOs) the service appends to and the title's SDK reads. One Pro Controller is
+// connected as player 1; a sampling thread appends its state to the LIFO every 4 ms. It has no
+// input source yet: every button reads released, both sticks centered.
+#define _GNU_SOURCE // nanosleep
+#include "horizon.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+// Shared memory layout (nn::hid::detail::SharedMemoryFormat).
+enum {
+    SHMEM_SIZE = 0x40000,
+    OFF_NPAD = 0x9a00,      // 10 entries of NPAD_ENTRY_SIZE: players 1-8, handheld, other
+    NPAD_ENTRY_SIZE = 0x5000,
+    OFF_NPAD_CONDITION = 0x3e200,
+    LIFO_ENTRIES = 17,      // a LIFO: timestamp, entry count (17), tail, count, entries
+    LIFO_HEADER = 0x20,
+};
+
+// Offsets in an npad entry (NpadInternalState).
+enum {
+    NP_STYLE = 0x0,
+    NP_ASSIGNMENT = 0x4,
+    NP_FULLKEY_COLOR = 0x8, // attribute, body, buttons
+    NP_JOY_COLOR = 0x14,    // attribute, left body/buttons, right body/buttons
+    NP_LIFOS = 0x28,        // fullkey, handheld, joy dual, left, right, palma, system ext
+    NP_SIXAXIS = 0x1758,    // six LIFOs of 0x708
+    NP_DEVICE_TYPE = 0x4188,
+    NP_SYSTEM_PROPERTIES = 0x4190,
+    NP_BATTERY = 0x419c,    // dual, left, right
+    NP_FOOTER_TYPE = 0x41ac,
+    NP_GC_TRIGGER = 0x4228,
+    NP_SIXAXIS_PROPERTIES = 0x43f0,
+    GENERIC_STATE = 0x28,   // sampling number, buttons, left stick, right stick, attributes, pad
+    SIXAXIS_STATE = 0x60,
+    GC_TRIGGER_STATE = 0x10,
+};
+
+enum { STYLE_FULLKEY = 1, COLOR_OK = 0, COLOR_NONE = 2, BATTERY_FULL = 4, FOOTER_PRO = 12 };
+
+static struct {
+    pthread_mutex_t lock;
+    KObj *shmem;
+    uint8_t *view;
+    uint32_t supported_styles;
+    int connected;            // player 1's Pro Controller
+    KObj *style_event[10];    // per npad: its style set changed
+    uint64_t sampling;
+    int hold_type, handheld_mode, vibration_permitted;
+} hid = {.lock = PTHREAD_MUTEX_INITIALIZER, .supported_styles = 0xffffffff, .hold_type = 1, .vibration_permitted = 1};
+
+static void w32(uint64_t off, uint32_t v) { memcpy(hid.view + off, &v, 4); }
+static void w64(uint64_t off, uint64_t v) { memcpy(hid.view + off, &v, 8); }
+
+static void lifo_init(uint64_t off) { w64(off + 8, LIFO_ENTRIES); }
+
+// Appends a state (whose first field is its sampling number) to a LIFO.
+static void lifo_push(uint64_t off, const void *state, uint32_t size, uint64_t sampling) {
+    uint64_t tail, count;
+    memcpy(&tail, hid.view + off + 0x10, 8);
+    memcpy(&count, hid.view + off + 0x18, 8);
+    uint64_t next = (tail + 1) % LIFO_ENTRIES, e = off + LIFO_HEADER + next * (8 + size);
+    memcpy(hid.view + e + 8, state, size);
+    __atomic_store_n((uint64_t *)(hid.view + e), sampling << 1, __ATOMIC_RELEASE);
+    w64(off, tick());
+    if (count < LIFO_ENTRIES - 1) w64(off + 0x18, count + 1);
+    __atomic_store_n((uint64_t *)(hid.view + off + 0x10), next, __ATOMIC_RELEASE);
+}
+
+static int npad_index(uint32_t id) {
+    if (id < 8) return (int)id;
+    if (id == 0x20) return 8;
+    if (id == 0x10) return 9;
+    rt_fatal("switch1: hid: npad id %#x is not valid", id);
+}
+
+static void layout_init(void) {
+    for (int i = 0; i < 10; i++) {
+        uint64_t n = OFF_NPAD + (uint64_t)i * NPAD_ENTRY_SIZE;
+        w32(n + NP_FULLKEY_COLOR, COLOR_NONE);
+        w32(n + NP_JOY_COLOR, COLOR_NONE);
+        for (int l = 0; l < 7; l++) lifo_init(n + NP_LIFOS + (uint64_t)l * (LIFO_HEADER + LIFO_ENTRIES * (8 + GENERIC_STATE)));
+        for (int l = 0; l < 6; l++) lifo_init(n + NP_SIXAXIS + (uint64_t)l * (LIFO_HEADER + LIFO_ENTRIES * (8 + SIXAXIS_STATE)));
+        lifo_init(n + NP_GC_TRIGGER);
+    }
+    // Debug pad, touch screen, mouse, keyboard, home, sleep and capture buttons, gesture.
+    static const uint32_t others[] = {0x0, 0x400, 0x3400, 0x3800, 0x4c00, 0x4e00, 0x5000, 0x3ba00, 0x3dc00};
+    for (size_t i = 0; i < sizeof others / sizeof others[0]; i++) lifo_init(others[i]);
+    // NpadCondition: initialized, horizontal hold, valid.
+    w32(OFF_NPAD_CONDITION + 4, 1);
+    w32(OFF_NPAD_CONDITION + 8, 1);
+    w32(OFF_NPAD_CONDITION + 12, 1);
+}
+
+// With hid.lock held.
+static void connect_player1(void) {
+    if (hid.connected) return;
+    if (!(hid.supported_styles & STYLE_FULLKEY))
+        rt_fatal("switch1: hid: the title does not support a Pro Controller (supported styles %#x)", hid.supported_styles);
+    uint64_t n = OFF_NPAD;
+    w32(n + NP_ASSIGNMENT, 0);
+    static const uint8_t body[4] = {0x2d, 0x2d, 0x2d, 0xff}, buttons[4] = {0xe6, 0xe6, 0xe6, 0xff};
+    w32(n + NP_FULLKEY_COLOR, COLOR_OK);
+    memcpy(hid.view + n + NP_FULLKEY_COLOR + 4, body, 4);
+    memcpy(hid.view + n + NP_FULLKEY_COLOR + 8, buttons, 4);
+    w32(n + NP_DEVICE_TYPE, 1);                          // fullkey
+    w64(n + NP_SYSTEM_PROPERTIES, 1u << 11 | 1u << 13 | 1u << 14); // vertical, uses + and -
+    w32(n + NP_BATTERY, BATTERY_FULL);
+    hid.view[n + NP_FOOTER_TYPE] = FOOTER_PRO;
+    hid.view[n + NP_SIXAXIS_PROPERTIES] = 1;             // newly assigned
+    w32(n + NP_STYLE, STYLE_FULLKEY);
+    hid.connected = 1;
+    pthread_mutex_lock(&klock);
+    if (hid.style_event[0]) event_signal(hid.style_event[0]);
+    pthread_mutex_unlock(&klock);
+}
+
+static void *sampler(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&hid.lock);
+        if (hid.connected) {
+            uint64_t s = ++hid.sampling;
+            uint8_t st[GENERIC_STATE] = {0};
+            memcpy(st, &s, 8);
+            uint32_t attributes = 1 | 2; // connected, wired
+            memcpy(st + 0x20, &attributes, 4);
+            lifo_push(OFF_NPAD + NP_LIFOS, st, GENERIC_STATE, s);
+            uint8_t six[SIXAXIS_STATE] = {0};
+            memcpy(six + 8, &s, 8);
+            float one = 1.0f; // at rest, facing up: orientation is the identity
+            memcpy(six + 0x34, &one, 4);
+            memcpy(six + 0x44, &one, 4);
+            memcpy(six + 0x54, &one, 4);
+            lifo_push(OFF_NPAD + NP_SIXAXIS, six, SIXAXIS_STATE, s);
+        }
+        pthread_mutex_unlock(&hid.lock);
+        nanosleep(&(struct timespec){0, 4000000}, NULL);
+    }
+    return NULL;
+}
+
+static void hid_init(void) {
+    pthread_mutex_lock(&hid.lock);
+    if (!hid.shmem) {
+        void *view;
+        hid.shmem = shmem_new(SHMEM_SIZE, &view);
+        hid.view = view;
+        layout_init();
+        pthread_t t;
+        if (pthread_create(&t, NULL, sampler, NULL) != 0) rt_fatal("switch1: hid: cannot start the sampling thread");
+        pthread_detach(t);
+    }
+    pthread_mutex_unlock(&hid.lock);
+}
+
+static void resource_handle(SObj *self, Req *r) {
+    switch (r->cmd) {
+    case 0: // GetSharedMemoryHandle
+        out_copy_handle(r, handle_open(hid.shmem));
+        return;
+    }
+    unknown_cmd(self, r);
+}
+
+static void hid_handle(SObj *self, Req *r) {
+    switch (r->cmd) {
+    case 0: // CreateAppletResource(aruid)
+        hid_init();
+        out_object(r, sobj_new("hid:IAppletResource", resource_handle, NULL));
+        return;
+    case 1:   // ActivateDebugPad
+    case 11:  // ActivateTouchScreen
+    case 21:  // ActivateMouse
+    case 31:  // ActivateKeyboard
+    case 66:  // StartSixAxisSensor
+    case 67:  // StopSixAxisSensor
+    case 79:  // SetGyroscopeZeroDriftMode
+    case 91:  // ActivateGesture
+    case 103: // ActivateNpad
+    case 104: // DeactivateNpad
+    case 109: // ActivateNpadWithRevision
+    case 122: // SetNpadJoyAssignmentModeSingleByDefault
+    case 123: // SetNpadJoyAssignmentModeSingle
+    case 124: // SetNpadJoyAssignmentModeDual: a Pro Controller has no Joy-Con to assign
+    case 1000: // SetNpadCommunicationMode
+        return;
+    case 82: // IsSixAxisSensorAtRest
+        out_u32(r, 1);
+        return;
+    case 100: // SetSupportedNpadStyleSet(styles, aruid)
+        pthread_mutex_lock(&hid.lock);
+        hid.supported_styles = in_u32(r, 0);
+        pthread_mutex_unlock(&hid.lock);
+        return;
+    case 101: // GetSupportedNpadStyleSet
+        out_u32(r, hid.supported_styles);
+        return;
+    case 102: { // SetSupportedNpadIdType(aruid) ids: connect player 1 if the title takes it
+        Buf b = buf_in(r, 0);
+        int player1 = 0;
+        for (uint64_t i = 0; i + 4 <= b.size; i += 4)
+            if (*(const uint32_t *)(b.addr + i) == 0) player1 = 1;
+        if (!player1) rt_fatal("switch1: hid: the title does not accept player 1");
+        hid_init();
+        pthread_mutex_lock(&hid.lock);
+        connect_player1();
+        pthread_mutex_unlock(&hid.lock);
+        return;
+    }
+    case 106: { // AcquireNpadStyleSetUpdateEventHandle(npad id, aruid, unknown)
+        int i = npad_index(in_u32(r, 0));
+        pthread_mutex_lock(&klock);
+        if (!hid.style_event[i]) hid.style_event[i] = event_new("hid style set");
+        KObj *e = hid.style_event[i];
+        pthread_mutex_unlock(&klock);
+        out_copy_handle(r, handle_open(e));
+        return;
+    }
+    case 108: { // GetPlayerLedPattern(npad id): one LED per player number
+        uint32_t id = in_u32(r, 0);
+        static const uint64_t leds[8] = {0x1, 0x3, 0x7, 0xf, 0x9, 0x5, 0xd, 0x6};
+        out_u64(r, id < 8 ? leds[id] : 0);
+        return;
+    }
+    case 120: // SetNpadJoyHoldType(aruid, hold type)
+        hid.hold_type = (int)in_u64(r, 8);
+        w32(OFF_NPAD_CONDITION + 8, (uint32_t)hid.hold_type);
+        return;
+    case 121: // GetNpadJoyHoldType
+        out_u64(r, (uint64_t)hid.hold_type);
+        return;
+    case 128: // SetNpadHandheldActivationMode
+        hid.handheld_mode = (int)in_u64(r, 8);
+        return;
+    case 129: // GetNpadHandheldActivationMode
+        out_u64(r, (uint64_t)hid.handheld_mode);
+        return;
+    case 204: // PermitVibration
+        hid.vibration_permitted = r->in[0];
+        return;
+    case 205: // IsVibrationPermitted
+        out_u32(r, (uint32_t)hid.vibration_permitted);
+        return;
+    }
+    unknown_cmd(self, r);
+}
+
+SObj *srv_hid_open(void) { return sobj_new("hid", hid_handle, NULL); }

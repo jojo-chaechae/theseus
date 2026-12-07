@@ -22,6 +22,7 @@ enum {
     RC_INVALID_PRIORITY = 0xe001,
     RC_INVALID_CORE = 0xe201,
     RC_INVALID_HANDLE = 0xe401,
+    RC_INVALID_COMBINATION = 0xe801,
     RC_TIMED_OUT = 0xea01,
     RC_CANCELLED = 0xec01,
     RC_OUT_OF_RANGE = 0xee01,
@@ -61,14 +62,21 @@ uint64_t tick(void);
 // One kernel lock (klock) guards every object, the handle table and every wait. A waiting thread
 // sleeps on its own condition variable; whoever ends its wait signals it.
 
-enum { K_THREAD = 1, K_EVENT_R, K_EVENT_W, K_SESSION, K_TRANSFER_MEMORY };
+enum { K_THREAD = 1, K_EVENT_R, K_EVENT_W, K_SESSION, K_TRANSFER_MEMORY, K_SHARED_MEMORY };
 
 typedef struct SObj SObj;
 typedef struct KObj KObj;
 
+// A domain: objects reached through one session (and its clones) by id = index + 1.
+struct Domain {
+    SObj **objs;
+    int n, refs;
+};
+
 struct KObj {
     int type;
     int refs;
+    const char *label; // what made it, for the wait dump (kill -USR1)
 
     // K_THREAD
     uint64_t tid;
@@ -93,27 +101,32 @@ struct KObj {
     int signaled;
     KObj *peer;
 
-    // K_TRANSFER_MEMORY: addr (above) and size
+    // K_TRANSFER_MEMORY: addr (above) and size; K_SHARED_MEMORY: size, the backing memfd and
+    // the services' view of it
     uint64_t size;
+    int memfd;
+    void *view;
 
-    // K_SESSION: the object a plain session talks to, or the domain's objects (id = index + 1)
+    // K_SESSION: the object a plain session talks to, or its domain (shared by its clones)
     SObj *obj;
-    SObj **dom;
-    int ndom, domain;
+    struct Domain *dom;
 };
 
 extern pthread_mutex_t klock;
 
-void kernel_start(uint32_t *main_handle); // registers the main thread
+// Registers the main thread; SIGUSR1 then prints every thread's wait to stderr.
+void kernel_start(uint32_t *main_handle);
 KObj *self(void);
 // Called with klock held.
 uint32_t handle_new(KObj *o);
 KObj *handle_get(uint32_t h);
 void obj_release(KObj *o);
 uint32_t handle_open(KObj *o); // handle_new, taking klock
+// A new shared memory object (one reference, no handle) and the services' zeroed view of it.
+KObj *shmem_new(uint64_t size, void **view);
 // Readable end of a new event (one reference, no handle). event_signal and event_clear are
 // called with klock held.
-KObj *event_new(void);
+KObj *event_new(const char *label);
 void event_signal(KObj *readable);
 void event_clear(KObj *readable);
 
@@ -196,6 +209,20 @@ _Noreturn void unknown_cmd(SObj *self, Req *r);
 void svc_connect_to_named_port(ThCtx *c);
 void svc_send_sync_request(ThCtx *c, uint64_t msg, uint32_t handle);
 
+// The path of a file the builder wrote next to the guest image (srv_fs.c): romfs.bin, fonts.bin.
+void beside_image(char *out, size_t size, const char *name);
+
+// The account the title was started with (srv_am.c; acc reports the same).
+extern const uint64_t switch1_user_id[2];
+
+// A new layer on the default display (srv_vi.c); am creates the title's.
+uint64_t vi_layer_new(void);
+
+// The GPU (gpu.c): runs a submission's GPFIFO entries, with nvdrv's lock held. gpu_translate
+// (srv_nvdrv.c) is the guest memory behind a GPU address range; an unmapped one stops the program.
+void gpu_submit(const uint64_t *entries, uint32_t n);
+void *gpu_translate(uint64_t va, uint64_t size);
+
 // sm.c and the services it lists (srv_*.c)
 SObj *sm_open(void);
 SObj *srv_lm_open(void);
@@ -203,3 +230,14 @@ SObj *srv_apm_open(void);
 SObj *srv_appletoe_open(void);
 SObj *srv_aoc_open(void);
 SObj *srv_pctl_open(void);
+SObj *srv_nvdrv_open(void);
+SObj *srv_time_open(void);
+SObj *srv_fs_open(void);
+SObj *srv_acc_open(void);
+SObj *srv_set_open(void);
+SObj *srv_hid_open(void);
+SObj *srv_vi_open(void);
+SObj *srv_pl_open(void);
+SObj *srv_audren_open(void);
+SObj *srv_audout_open(void);
+SObj *srv_mm_open(void);

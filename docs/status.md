@@ -43,8 +43,14 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   start (NPDM address space, main thread stack, priority and core, TLS), rtld relocates it at run
   time; a handle table, memory, threads, synchronization, events and transfer memory; IPC (HIPC
   and CMIF, domains) to services implemented in the pack: `sm:`, `lm`, `apm`, `appletOE`,
-  `aoc:u`, `pctl`. Anything else is fatal with the SVC's, service's or command's name. Built
-  interpreter-only, the reference game gets through its startup to the GPU driver (`nvdrv`).
+  `aoc:u`, `pctl`, `nvdrv`, `vi`, `hid`, `audren:u`, `audout:u`, `mm:u`, `time`, `fsp-srv`,
+  `acc:u0`, `set`, `pl:u`.
+  The title's RomFS (update applied) and the shared fonts are extracted at build time. Anything
+  else is fatal with the SVC's, service's or command's name. GPU command lists run for what the
+  CPU reads back (semaphores, reports, inline uploads, linear copies), nothing is drawn, video is
+  not decoded, no frame is shown and no sound played. Lifted, the reference game runs past its
+  startup: it presents frames (about 20 a second, none drawn) and plays its intro movies through
+  to the end without a fatal error.
 - Function discovery: entry, symbols, call targets to a fixed point; branches to other function
   starts are tail calls, fall-through into another function is a tail call.
 - Jump tables: a forward dataflow over each function's discovered code evaluates `br` targets for
@@ -87,8 +93,8 @@ the front end on real code.
 1. ~~Front end gaps the reference game uses: CRC32/CRC32C, AES/SHA/PMULL, DC/IC~~ (done).
 2. 0.3.0: the `ps4` target for the CPU core.
 3. 0.4.0: the rest of the `switch1` OS layer (in progress on `linux-x64`: process start, memory and
-   threads, synchronization and IPC done; services one by one as the reference game asks, next
-   `nvdrv`).
+   threads, synchronization, IPC and the startup services done; services one by one as the
+   reference game asks, next whatever it asks after loading).
 
 ## Then
 

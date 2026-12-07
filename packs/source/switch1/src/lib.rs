@@ -1,13 +1,17 @@
 //! The `switch1` source platform pack's loader: title containers (NSP, the NCAs in it, their
-//! ExeFS), the NSO executables and their place in the guest address space, as an [`image::Image`].
+//! ExeFS and RomFS), the NSO executables and their place in the guest address space, as an
+//! [`image::Image`].
 //!
-//! Dumps and keys are read in place; nothing read here is written anywhere.
+//! Dumps, firmware and keys are read in place. What is read is written only where the builder
+//! asks: the guest image, the RomFS image and the shared fonts, into its work directory.
 
 pub mod crypto;
+pub mod fonts;
 pub mod keys;
 pub mod nca;
 pub mod nso;
 pub mod pfs0;
+pub mod romfs;
 pub mod title;
 
 use std::fmt;

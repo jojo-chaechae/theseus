@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -271,6 +272,36 @@ static void load_image(const char *path) {
     munmap(b, len);
 }
 
+// A memory fault stops the program naming the address and, when the thread was interpreting,
+// the guest function; the default action then runs (a core dump, under a debugger a stop).
+static void on_fault(int sig, siginfo_t *si, void *uc) {
+    char msg[256];
+    unsigned long long host_pc = 0;
+#if defined(__linux__) && defined(__x86_64__)
+    host_pc = (unsigned long long)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
+#else
+    (void)uc;
+#endif
+    uint64_t fn = rt_interp_current();
+    int n = snprintf(msg, sizeof msg, "theseus: %s at address %#llx (host pc %#llx)%s", sig == SIGBUS ? "bus error" : "memory fault",
+                     (unsigned long long)(uintptr_t)si->si_addr, host_pc, fn ? "" : "\n");
+    if (fn && n > 0 && (size_t)n < sizeof msg)
+        n += snprintf(msg + n, sizeof msg - (size_t)n, ", interpreting guest function %#llx\n", (unsigned long long)fn);
+    if (n > 0) write(2, msg, (size_t)n < sizeof msg ? (size_t)n : sizeof msg - 1);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void install_fault_report(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_fault;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -283,6 +314,7 @@ int main(int argc, char **argv) {
     const char *miss_log = getenv("THESEUS_MISS_LOG");
     if (!miss_log) miss_log = theseus_miss_log;
     rt_interp_init(path, miss_log, theseus_fn_table, theseus_fn_count);
+    install_fault_report();
 
     static ThCtx ctx;
     ctx.excl_addr = ~0ull;

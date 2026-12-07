@@ -4,6 +4,28 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` services: `nvdrv` (nvmap; nvhost-ctrl, -ctrl-gpu, -as-gpu with the GPU address space
+  and its page table, -gpu channels whose submissions complete at once without running),
+  `vi:u`/`vi:s`/`vi:m` with the buffer queue behind a layer (binder parcels, a 60 Hz display
+  thread), `hid` (shared memory, one Pro Controller sampled every 4 ms, no input source yet),
+  `audren:u` (the update protocol; voices use up their wave buffers in real time, nothing is mixed
+  or played), `time:u`/`a`/`s` (UTC), `fsp-srv` (the title's RomFS; save data in host folders),
+  `acc:u0`, `set`, `pl:u` (shared fonts). Kernel: shared memory, SetMemoryAttribute. `build`
+  writes `romfs.bin` (the title's RomFS with the update's BKTR patch applied) and, with
+  `--firmware <dir>`, `fonts.bin` (the shared fonts from the console's system archives) to the
+  work folder. `THESEUS_TRACE_NV=1` prints every GPU driver ioctl.
+- `switch1` GPU command processor (`gpu.c`): a channel submission's GPFIFO entries and command
+  lists run at once: subchannel binding, channel semaphores, 3D/compute report semaphores, inline
+  uploads and pitch-linear copies; no drawing. `nvhost-nvdec` and `nvhost-vic` channels (not
+  run), `audout:u`, `mm:u`. vi: a dequeue blocks until the display releases a buffer, the reply
+  always carries its fence. `THESEUS_TRACE_GPU=1`, `THESEUS_TRACE_VI=1`; `kill -USR1` prints each
+  guest thread's wait.
+- Lifted builds compile in shards: `build` emits the lifted program as 1 module per ~1500
+  functions (a function stays in its shard across builds), recompiles only shards whose IR
+  changed, in parallel, and links the objects; one large module ran clang out of source
+  locations on a full game.
+- A memory fault prints the address, the host pc and the guest function being interpreted.
+  `disasm --func` decodes from any address, not only found function starts.
 - `switch1` kernel: mutex arbitration, condition variables, the address arbiter,
   WaitSynchronization and CancelSynchronization, events, transfer memory, MapMemory and
   UnmapMemory. IPC: HIPC messages with CMIF requests, domains and control requests, handled in

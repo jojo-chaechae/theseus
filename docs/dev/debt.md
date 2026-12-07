@@ -112,8 +112,9 @@ AnyPS5's `TechnicalDebt.md`.
 ## Source pack: switch1
 
 - Only NSP with NCA3 and common tickets: XCI, NSZ/NCZ, NCA0/NCA2 and personalized tickets are
-  refused; only CTR and unencrypted sections, no RomFS or BKTR (update RomFS) yet
-  ([nca.rs](../../packs/source/switch1/src/nca.rs)). [correctness]
+  refused; only CTR, AES-CTR-extended (update patches) and unencrypted sections
+  ([nca.rs](../../packs/source/switch1/src/nca.rs), [romfs.rs](../../packs/source/switch1/src/romfs.rs)).
+  [correctness]
 - Modules are always placed at `CODE_BASE`, and the alias, heap, stack and TLS regions at fixed
   addresses (no ASLR); only 64-bit titles with a 39-bit address space are accepted
   ([title.rs](../../packs/source/switch1/src/title.rs),
@@ -146,9 +147,46 @@ AnyPS5's `TechnicalDebt.md`.
   [correctness]
 - The core runtime allocates an 8 MiB main stack this pack does not use (the title's stack comes
   from the NPDM). [perf]
-- `build` writes the decrypted, unrelocated game code to `<exe>.work/guest.elf` and the
-  executable reads it at run time: a local build artifact that must never be shared or
-  committed. [builder]
+- `build` writes the decrypted, unrelocated game code to `<exe>.work/guest.elf`, the title's
+  decrypted RomFS to `romfs.bin` (as large as the game) and the console's shared fonts to
+  `fonts.bin`, and the executable reads them at run time: local build artifacts that must never
+  be shared or committed. [builder]
+- `nvdrv`: a submission's command lists run at once and its fence is reached when they return; a
+  wait on a fence no submission reached is fatal; error notifier events never fire; the ZBC table
+  is kept but unused; the GPU is always a GM20B
+  ([srv_nvdrv.c](../../packs/source/switch1/runtime/srv_nvdrv.c)). [silent-stub]
+- GPU: only what the CPU reads back runs: channel semaphores, 3D/compute report semaphores
+  (counters report 0), inline-to-memory uploads to pitch-linear memory and pitch-linear copies.
+  Draws, clears, compute dispatches, 2D blits and every other engine method only set registers;
+  copies with a block-linear side are dropped; syncpoint methods in command lists are ignored (the
+  submission's fence flags count); an acquire that memory does not satisfy yet is fatal
+  ([gpu.c](../../packs/source/switch1/runtime/gpu.c)). [silent-stub]
+- `nvhost-nvdec` and `nvhost-vic`: command buffers are not run (no video decoding or composition):
+  output frames keep what they held, the syncpoints move at once; buffer pinning hands out 32-bit
+  addresses that are never reused ([srv_nvdrv.c](../../packs/source/switch1/runtime/srv_nvdrv.c)).
+  [silent-stub]
+- `vi`: no frame is shown. Queued buffers are taken in order at 60 Hz without waiting on their
+  fences; one display at 1280x720; no producer listeners; closing a layer leaves it allocated
+  ([srv_vi.c](../../packs/source/switch1/runtime/srv_vi.c)). [silent-stub]
+- `hid`: one Pro Controller as player 1 with no input source: every button reads released, both
+  sticks centered, the six-axis sensor at rest; vibration is accepted and dropped
+  ([srv_hid.c](../../packs/source/switch1/runtime/srv_hid.c)). [silent-stub]
+- `audout:u`: nothing is played; appended buffers are released at the output rate. Volume is
+  stored only ([srv_audout.c](../../packs/source/switch1/runtime/srv_audout.c)). [silent-stub]
+- `mm:u` records clock requests without changing anything
+  ([srv_mm.c](../../packs/source/switch1/runtime/srv_mm.c)). [correctness]
+- `audren:u`: nothing is mixed or played; voices use up wave buffers at their rate. Effects report
+  used while enabled, sinks report nothing, performance has no history, voices are never dropped,
+  the work buffer size is an estimate; manual execution mode is fatal
+  ([srv_audio.c](../../packs/source/switch1/runtime/srv_audio.c)). [silent-stub]
+- `time`: UTC only, the network clock is the user clock, the steady clock starts at boot
+  ([srv_time.c](../../packs/source/switch1/runtime/srv_time.c)). [correctness]
+- `fsp-srv`: save data lives in `save/` next to the build output, without size limits; commits
+  are no-ops (writes go straight to the host) ([srv_fs.c](../../packs/source/switch1/runtime/srv_fs.c)).
+  [correctness]
+- `acc:u0` has one user, "Player", without a profile image; `set` reports en-US and the Americas;
+  `pl:u` needs `--firmware` at build time. SetMemoryAttribute records "uncached" without effect.
+  [correctness]
 - Every relocated pointer into code becomes a function start; a pointer into the middle of a
   function splits it (still correct, as a tail call with a full sync). [perf]
 - Discovery decodes past calls that never return, into padding and data (the `udf` and invalid

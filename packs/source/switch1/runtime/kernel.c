@@ -5,6 +5,8 @@
 #include "horizon.h"
 
 #include <errno.h>
+#include <signal.h>
+#include <stdio.h>
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,7 +75,10 @@ void obj_release(KObj *o) {
     if (o->type == K_EVENT_W) obj_release(o->peer);
     if (o->type == K_SESSION) {
         // Service objects live as long as the process (see docs/dev/debt.md).
-        free(o->dom);
+        if (o->dom && --o->dom->refs == 0) {
+            free(o->dom->objs);
+            free(o->dom);
+        }
     }
     free(o);
 }
@@ -402,10 +407,11 @@ void svc_cancel_synchronization(ThCtx *c) {
     c->x[0] = t ? RC_SUCCESS : RC_INVALID_HANDLE;
 }
 
-KObj *event_new(void) {
+KObj *event_new(const char *label) {
     KObj *r = calloc(1, sizeof *r);
     if (!r) rt_fatal("switch1: out of memory");
     r->type = K_EVENT_R;
+    r->label = label;
     r->refs = 1;
     return r;
 }
@@ -421,7 +427,7 @@ void event_signal(KObj *r) {
 void event_clear(KObj *r) { r->signaled = 0; }
 
 void svc_create_event(ThCtx *c) {
-    KObj *r = event_new(), *w = calloc(1, sizeof *w);
+    KObj *r = event_new("event"), *w = calloc(1, sizeof *w);
     if (!w) rt_fatal("switch1: out of memory");
     w->type = K_EVENT_W;
     w->peer = r;
@@ -486,7 +492,32 @@ void svc_create_transfer_memory(ThCtx *c) {
 
 // ---- threads -------------------------------------------------------------------------------
 
+// SIGUSR1: what every thread waits for. Reads the kernel state without its lock (a debugging aid).
+static void dump_waits(int sig) {
+    (void)sig;
+    static const char *const kinds[] = {"running", "mutex", "condition variable", "address arbiter", "objects"};
+    for (int i = 0; i < nthreads; i++) {
+        KObj *t = threads[i];
+        if (t->exited) continue;
+        fprintf(stderr, "[wait] thread %llu prio %d: %s", (unsigned long long)t->tid, t->prio,
+                t->waiting ? kinds[t->wait_kind] : "running");
+        if (t->waiting && (t->wait_kind == W_LOCK || t->wait_kind == W_ARBITER))
+            fprintf(stderr, " %#llx", (unsigned long long)t->addr);
+        if (t->waiting && t->wait_kind == W_CONDVAR)
+            fprintf(stderr, " key %#llx mutex %#llx", (unsigned long long)t->key, (unsigned long long)t->addr);
+        if (t->waiting && t->wait_kind == W_SYNC)
+            for (int k = 0; k < t->nsync; k++) {
+                KObj *o = t->sync[k];
+                fprintf(stderr, "%s %s", k ? "," : "",
+                        o->type == K_THREAD ? "thread" : o->label ? o->label : "?");
+                if (o->type == K_THREAD) fprintf(stderr, " %llu", (unsigned long long)o->tid);
+            }
+        fputc('\n', stderr);
+    }
+}
+
 void kernel_start(uint32_t *main_handle) {
+    signal(SIGUSR1, dump_waits);
     pthread_mutex_lock(&klock);
     thread_init(&main_thread);
     main_thread.tid = next_tid++;

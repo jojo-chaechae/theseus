@@ -92,38 +92,65 @@ Buf buf_out(Req *r, int i) { return r->b[i].size ? r->b[i] : r->c[i]; }
 
 // ---- the service framework's control requests ------------------------------------------------
 
-static int dom_add(KObj *s, SObj *o) {
-    for (int i = 0; i < s->ndom; i++)
-        if (!s->dom[i]) {
-            s->dom[i] = o;
+// Called with klock held.
+static int dom_add(struct Domain *d, SObj *o) {
+    for (int i = 0; i < d->n; i++)
+        if (!d->objs[i]) {
+            d->objs[i] = o;
             return i + 1;
         }
-    SObj **d = realloc(s->dom, (size_t)(s->ndom + 16) * sizeof *d);
-    if (!d) rt_fatal("switch1: out of memory");
-    memset(d + s->ndom, 0, 16 * sizeof *d);
-    s->dom = d;
-    s->ndom += 16;
-    return dom_add(s, o);
+    SObj **v = realloc(d->objs, (size_t)(d->n + 16) * sizeof *v);
+    if (!v) rt_fatal("switch1: out of memory");
+    memset(v + d->n, 0, 16 * sizeof *v);
+    d->objs = v;
+    d->n += 16;
+    return dom_add(d, o);
+}
+
+// The domain object with this id, or NULL. Called with klock held.
+static SObj *dom_get(struct Domain *d, uint32_t id) {
+    return d && id && (int)id <= d->n ? d->objs[id - 1] : NULL;
+}
+
+static uint32_t session_clone(KObj *s) {
+    if (!s->dom) return session_new(s->obj);
+    KObj *n = calloc(1, sizeof *n);
+    if (!n) rt_fatal("switch1: out of memory");
+    n->type = K_SESSION;
+    n->obj = s->obj;
+    pthread_mutex_lock(&klock);
+    n->dom = s->dom;
+    s->dom->refs++;
+    pthread_mutex_unlock(&klock);
+    return handle_open(n);
 }
 
 static void control(KObj *s, Req *r) {
     switch (r->cmd) {
-    case 0: // ConvertCurrentObjectToDomain
-        if (s->domain) rt_fatal("switch1: %s: session is already a domain", s->obj->name);
-        s->domain = 1;
-        out_u32(r, (uint32_t)dom_add(s, s->obj));
+    case 0: { // ConvertCurrentObjectToDomain
+        if (s->dom) rt_fatal("switch1: %s: session is already a domain", s->obj->name);
+        struct Domain *d = calloc(1, sizeof *d);
+        if (!d) rt_fatal("switch1: out of memory");
+        d->refs = 1;
+        pthread_mutex_lock(&klock);
+        s->dom = d;
+        int id = dom_add(d, s->obj);
+        pthread_mutex_unlock(&klock);
+        out_u32(r, (uint32_t)id);
         return;
+    }
     case 1: { // CopyFromCurrentDomain
         uint32_t id = in_u32(r, 0);
-        if (!s->domain || id == 0 || (int)id > s->ndom || !s->dom[id - 1])
-            rt_fatal("switch1: CopyFromCurrentDomain of unknown object %u", id);
-        out_move_handle(r, session_new(s->dom[id - 1]));
+        pthread_mutex_lock(&klock);
+        SObj *o = dom_get(s->dom, id);
+        pthread_mutex_unlock(&klock);
+        if (!o) rt_fatal("switch1: CopyFromCurrentDomain of unknown object %u", id);
+        out_move_handle(r, session_new(o));
         return;
     }
     case 2: // CloneCurrentObject
     case 4: // CloneCurrentObjectEx
-        if (s->domain) rt_fatal("switch1: cloning a domain session is not implemented");
-        out_move_handle(r, session_new(s->obj));
+        out_move_handle(r, session_clone(s));
         return;
     case 3: // QueryPointerBufferSize
         out_u32(r, POINTER_BUFFER_SIZE);
@@ -200,7 +227,7 @@ void svc_send_sync_request(ThCtx *c, uint64_t msg, uint32_t handle) {
     if (type != 4 && type != 5 && type != 6 && type != 7)
         rt_fatal("switch1: IPC message type %u is not implemented", type);
     int is_control = type == 5 || type == 7;
-    int in_domain = s->domain && !is_control;
+    int in_domain = s->dom && !is_control;
 
     const uint8_t *data = (const uint8_t *)(((uint64_t)raw + 15) & ~15ull);
     const uint8_t *end = (const uint8_t *)(raw + ndata);
@@ -212,18 +239,18 @@ void svc_send_sync_request(ThCtx *c, uint64_t msg, uint32_t handle) {
         uint32_t id;
         memcpy(&dsize, data + 2, 2);
         memcpy(&id, data + 4, 4);
-        if (id == 0 || (int)id > s->ndom || !s->dom[id - 1]) rt_fatal("switch1: request to unknown domain object %u", id);
-        if (dtype == 2) { // close the object
-            pthread_mutex_lock(&klock);
-            s->dom[id - 1] = NULL;
-            pthread_mutex_unlock(&klock);
+        pthread_mutex_lock(&klock);
+        target = dom_get(s->dom, id);
+        if (target && dtype == 2) s->dom->objs[id - 1] = NULL; // close the object
+        pthread_mutex_unlock(&klock);
+        if (!target) rt_fatal("switch1: request to unknown domain object %u", id);
+        if (dtype == 2) {
             m[0] = 0;
             m[1] = 0;
             c->x[0] = RC_SUCCESS;
             return;
         }
         if (dtype != 1) rt_fatal("switch1: domain message type %u is not implemented", dtype);
-        target = s->dom[id - 1];
         data += 16;
         if (r.nin_obj > 8) rt_fatal("switch1: too many objects in a request");
         for (int i = 0; i < r.nin_obj; i++) memcpy(&r.in_obj[i], data + dsize + 4 * i, 4);
@@ -246,7 +273,7 @@ void svc_send_sync_request(ThCtx *c, uint64_t msg, uint32_t handle) {
     for (int i = 0; i < r.nout_obj; i++) {
         if (in_domain) {
             pthread_mutex_lock(&klock);
-            objs[i] = (uint32_t)dom_add(s, r.out_obj[i]);
+            objs[i] = (uint32_t)dom_add(s->dom, r.out_obj[i]);
             pthread_mutex_unlock(&klock);
         } else {
             objs[i] = session_new(r.out_obj[i]);

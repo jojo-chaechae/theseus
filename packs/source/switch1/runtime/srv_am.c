@@ -34,7 +34,7 @@ static void update_msg_event(void) {
 }
 
 static uint32_t new_event_handle(int signaled) {
-    KObj *e = event_new();
+    KObj *e = event_new("am event");
     pthread_mutex_lock(&klock);
     if (signaled) event_signal(e);
     pthread_mutex_unlock(&klock);
@@ -146,6 +146,8 @@ static void common_state_getter(SObj *self, Req *r) {
     case 61: // GetDefaultDisplayResolutionChangeEvent
         out_copy_handle(r, new_event_handle(0));
         return;
+    case 66: // SetCpuBoostMode: clocks are the host's
+        return;
     }
     unknown_cmd(self, r);
 }
@@ -170,6 +172,9 @@ static void self_controller(SObj *self, Req *r) {
         return;
     case 9: // GetLibraryAppletLaunchableEvent
         out_copy_handle(r, new_event_handle(1));
+        return;
+    case 40: // CreateManagedDisplayLayer -> layer
+        out_u64(r, vi_layer_new());
         return;
     case 69: // IsAutoSleepDisabled
         out_reserve(r, 1);
@@ -283,7 +288,7 @@ static void proxy_service(SObj *self, Req *r) {
 SObj *srv_appletoe_open(void) {
     pthread_mutex_lock(&klock);
     if (!am.msg_event) {
-        am.msg_event = event_new();
+        am.msg_event = event_new("am messages");
         am.focus_pending = 1; // the first message an application gets
         update_msg_event();
     }

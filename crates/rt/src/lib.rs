@@ -286,24 +286,42 @@ impl Host for RtHost {
 pub unsafe extern "C" fn rt_interp_enter(c: *mut Ctx) {
     let mut h = RtHost { c };
     let mut target = unsafe { (*c).pc };
-    loop {
+    let outer = INTERP_FN.get();
+    let r = loop {
+        INTERP_FN.set(target);
         let f = lifted(target);
         match interp::run(&f, &mut h) {
             Exit::Return(a) => {
                 unsafe { (*c).pc = a };
-                return;
+                break None;
             }
-            Exit::Unwind => return,
+            Exit::Unwind => break None,
             Exit::Tail(a) => {
                 let next = unsafe { rt_lookup(c, a) };
                 if next as usize == rt_interp_enter as usize {
                     target = unsafe { (*c).pc };
                 } else {
-                    return unsafe { next(c) };
+                    break Some(next);
                 }
             }
         }
+    };
+    INTERP_FN.set(outer);
+    if let Some(next) = r {
+        unsafe { next(c) }
     }
+}
+
+thread_local! {
+    /// The guest function this thread is interpreting, innermost first (0: none), for the fault
+    /// report.
+    static INTERP_FN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The guest function the calling thread is interpreting, or 0 (the runtime's fault report).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_interp_current() -> u64 {
+    INTERP_FN.get()
 }
 
 fn helper(c: *mut Ctx, id: u32, args: &[u128; 3]) -> u128 {

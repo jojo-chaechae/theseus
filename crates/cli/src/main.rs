@@ -22,6 +22,7 @@ build options:
                    the <exe>.misses log a built program writes is in this format
   --keys <file>    console keys for Switch titles (default: ~/.switch/prod.keys)
   --update <nsp>   a Switch title's update, whose code replaces the base NSP's
+  --firmware <dir> a folder of the console's system NCAs, for the shared fonts Switch titles use
   --interp-only    lift nothing: every guest function runs in the runtime's interpreter
   --full-sync      sync every guest register with the context around calls and at returns,
                    for code that does not follow the source ABI (AAPCS64)
@@ -148,6 +149,155 @@ fn title(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Writes the title's RomFS (the update's patch applied, decrypted) to `<work>/romfs.bin`, where
+/// the `switch1` runtime reads it. Skipped when the stamp next to it says it came from the same
+/// NSPs.
+fn switch1_romfs(a: &Args, base: &Path, work: &Path) -> Result<(), String> {
+    let update = a.value("--update").map(PathBuf::from);
+    let mut stamp = String::new();
+    for p in std::iter::once(base).chain(update.as_deref()) {
+        let m = std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        stamp.push_str(&format!("{} {} {t}\n", p.display(), m.len()));
+    }
+    let out = work.join("romfs.bin");
+    let stamp_path = work.join("romfs.bin.stamp");
+    if out.exists() && std::fs::read_to_string(&stamp_path).is_ok_and(|s| s == stamp) {
+        return Ok(());
+    }
+    let keys = switch1::keys::Keys::load(&keys_path(a)?).map_err(|e| e.to_string())?;
+    let mut r = switch1::romfs::RomFs::open(base, update.as_deref(), &keys).map_err(|e| e.to_string())?;
+    eprintln!("theseus: writing the RomFS ({} MiB) to {}", r.size >> 20, out.display());
+    let _ = std::fs::remove_file(&stamp_path);
+    let f = std::fs::File::create(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let mut w = std::io::BufWriter::with_capacity(16 << 20, f);
+    r.write(&mut w).map_err(|e| e.to_string())?;
+    std::io::Write::flush(&mut w).map_err(|e| format!("{}: {e}", out.display()))?;
+    std::fs::write(&stamp_path, stamp).map_err(|e| format!("{}: {e}", stamp_path.display()))
+}
+
+/// The system's shared fonts, from `--firmware`, as `fonts.bin` in the work folder (rewritten
+/// when the firmware folder changes). Without `--firmware` a title that asks for them stops.
+fn switch1_fonts(a: &Args, work: &Path) -> Result<(), String> {
+    let out = work.join("fonts.bin");
+    let stamp_path = work.join("fonts.bin.stamp");
+    let Some(dir) = a.value("--firmware").map(PathBuf::from) else {
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&stamp_path);
+        return Ok(());
+    };
+    let m = std::fs::metadata(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let stamp = format!("{} {t}\n", dir.display());
+    if out.exists() && std::fs::read_to_string(&stamp_path).is_ok_and(|s| s == stamp) {
+        return Ok(());
+    }
+    let keys = switch1::keys::Keys::load(&keys_path(a)?).map_err(|e| e.to_string())?;
+    let img = switch1::fonts::image(&dir, &keys).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&stamp_path);
+    std::fs::write(&out, img).map_err(|e| format!("{}: {e}", out.display()))?;
+    std::fs::write(&stamp_path, stamp).map_err(|e| format!("{}: {e}", stamp_path.display()))
+}
+
+/// The compiler with the flags every compile of a build shares.
+fn cc_command(a: &Args) -> Command {
+    let mut cmd = Command::new(a.value("--cc").unwrap_or("clang"));
+    cmd.arg(format!("-{}", a.value("--opt").unwrap_or("O2"))).arg("-g").arg("-Wno-override-module");
+    // 16-byte compare-and-exchange (CASP, STXP) inline instead of a libatomic call. The target is
+    // the build host for now.
+    if cfg!(target_arch = "x86_64") {
+        cmd.arg("-mcx16");
+    }
+    cmd
+}
+
+/// Shards so that each holds about 1500 functions; a power of two, so it rarely changes between
+/// builds of one program.
+fn shard_count(funcs: usize) -> usize {
+    (funcs / 1500).max(1).next_power_of_two()
+}
+
+/// Emits the lifted program as shards in `<work>/lifted/` and compiles them to objects, in
+/// parallel; a shard whose text and flags did not change keeps its object. Returns the objects.
+fn compile_lifted(
+    a: &Args,
+    funcs: &[gir::Function],
+    meta: &llvm::ModuleMeta,
+    work: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let dir = work.join("lifted");
+    let n = shard_count(funcs.len());
+    let stamp = format!("{} {} {n}\n", a.value("--cc").unwrap_or("clang"), a.value("--opt").unwrap_or("O2"));
+    let stamp_path = dir.join("flags");
+    if std::fs::read_to_string(&stamp_path).ok().as_deref() != Some(stamp.as_str()) {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let _ = std::fs::remove_file(work.join("lifted.ll")); // from builds before shards
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::write(&stamp_path, &stamp).map_err(|e| format!("{}: {e}", stamp_path.display()))?;
+
+    let mut objs = Vec::new();
+    let mut todo = Vec::new();
+    let mut err = None;
+    llvm::emit_shards(funcs, meta, n, &mut |i, text| {
+        let ll = dir.join(format!("{i:04}.ll"));
+        let obj = dir.join(format!("{i:04}.o"));
+        if !std::fs::read(&ll).is_ok_and(|old| old == text.as_bytes()) {
+            let _ = std::fs::remove_file(&obj);
+            if let Err(e) = std::fs::write(&ll, text) {
+                err.get_or_insert(format!("{}: {e}", ll.display()));
+            }
+        }
+        if !obj.exists() {
+            todo.push((ll, obj.clone()));
+        }
+        objs.push(obj);
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    if todo.is_empty() {
+        return Ok(objs);
+    }
+    // Each compile of a large shard takes a few GiB.
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mem_gib = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|m| {
+            m.lines()
+                .find(|l| l.starts_with("MemAvailable:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        })
+        .map_or(u64::MAX, |kib| kib >> 20);
+    let jobs = cpus.min((mem_gib / 2).max(1) as usize).min(todo.len());
+    eprintln!("theseus: compiling {} of {} lifted shards, {jobs} at a time", todo.len(), objs.len());
+    let queue = std::sync::Mutex::new(todo);
+    let failed = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            s.spawn(|| {
+                loop {
+                    let Some((ll, obj)) = queue.lock().unwrap().pop() else { break };
+                    let mut cmd = cc_command(a);
+                    cmd.arg("-c").arg(&ll).arg("-o").arg(&obj);
+                    match cmd.status() {
+                        Ok(st) if st.success() => {}
+                        r => {
+                            let _ = std::fs::remove_file(&obj);
+                            failed.lock().unwrap().push(format!("{}: {r:?}", ll.display()));
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner().unwrap();
+    if !failed.is_empty() {
+        return Err(format!("compiling lifted code failed: {}", failed.join("; ")));
+    }
+    Ok(objs)
+}
+
 fn keys_path(a: &Args) -> Result<PathBuf, String> {
     Ok(match a.value("--keys") {
         Some(k) => PathBuf::from(k),
@@ -179,8 +329,14 @@ fn roots(a: &Args) -> Result<Vec<u64>, String> {
 fn disasm(args: &[String]) -> Result<(), String> {
     let a = Args::parse(args, &["--func", LOAD_OPTS[0], LOAD_OPTS[1]]);
     let (_, img) = load(&a)?;
-    let starts = a64::discover(&img, &[]);
+    let mut starts = a64::discover(&img, &[]);
     let only = a.value("--func").map(parse_hex).transpose()?;
+    // --func decodes from any address, found as a function start or not (a .misses entry, say).
+    if let Some(o) = only
+        && !starts.contains(&o)
+    {
+        starts = a64::discover(&img, &[o]);
+    }
     for &f in &starts {
         if only.is_some_and(|o| o != f) {
             continue;
@@ -299,7 +455,7 @@ fn c_sources(dir: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn build(args: &[String]) -> Result<(), String> {
-    let a = Args::parse(args, &["-o", "--work", "--cc", "--opt", "--roots", LOAD_OPTS[0], LOAD_OPTS[1]]);
+    let a = Args::parse(args, &["-o", "--work", "--cc", "--opt", "--roots", "--firmware", LOAD_OPTS[0], LOAD_OPTS[1]]);
     let Guest { path, img, run, pack, config } = load_guest(&a)?;
     let out = PathBuf::from(a.value("-o").ok_or("build needs -o <exe>")?);
     let work = match a.value("--work") {
@@ -328,8 +484,12 @@ fn build(args: &[String]) -> Result<(), String> {
             std::fs::write(&p, r.write_elf()).map_err(|e| format!("{}: {e}", p.display()))?;
             p
         }
-        None => path,
+        None => path.clone(),
     };
+    if pack == "switch1" {
+        switch1_romfs(&a, &path, &work)?;
+        switch1_fonts(&a, &work)?;
+    }
     let meta = llvm::ModuleMeta {
         entry: img.entry,
         image_path: image_path.display().to_string(),
@@ -337,20 +497,12 @@ fn build(args: &[String]) -> Result<(), String> {
         sync: sync_policy(&a),
         platform_config: config,
     };
-    let ll = llvm::emit_module(&funcs, &meta);
-    let ll_path = work.join("lifted.ll");
-    std::fs::write(&ll_path, ll).map_err(|e| format!("{}: {e}", ll_path.display()))?;
+    let objs = compile_lifted(&a, &funcs, &meta, &work)?;
 
     let rt = runtime_dir();
     let plat = platform_runtime(pack);
-    let mut cmd = Command::new(a.value("--cc").unwrap_or("clang"));
-    cmd.arg(format!("-{}", a.value("--opt").unwrap_or("O2"))).arg("-g").arg("-Wno-override-module");
-    // 16-byte compare-and-exchange (CASP, STXP) inline instead of a libatomic call. The target is
-    // the build host for now.
-    if cfg!(target_arch = "x86_64") {
-        cmd.arg("-mcx16");
-    }
-    cmd.arg("-I").arg(rt.join("include")).arg(&ll_path);
+    let mut cmd = cc_command(&a);
+    cmd.arg("-I").arg(rt.join("include")).args(&objs);
     cmd.args(c_sources(&rt)?);
     cmd.args(c_sources(&plat)?);
     cmd.arg(rtlib()?);

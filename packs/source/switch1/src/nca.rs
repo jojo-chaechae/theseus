@@ -134,27 +134,50 @@ impl Nca {
         Ok(Nca { src, content_type, program_id: u64le(&h, 0x210), key_generation, rights_id, sections, ctr_key })
     }
 
-    /// Decrypted bytes of section `idx` at `off` from its start.
-    pub fn read(&mut self, idx: usize, off: u64, n: usize) -> Result<Vec<u8>> {
+    fn section(&self, idx: usize, off: u64, n: usize) -> Result<&Section> {
         let Some(s) = self.sections.get(idx).and_then(|s| s.as_ref()) else {
             return err(format!("NCA has no section {idx}"));
         };
         if off + n as u64 > s.end - s.start {
             return err(format!("NCA section {idx}: read {off:#x}+{n:#x} past its end"));
         }
-        let abs = s.start + off;
-        match s.encryption() {
-            1 => self.src.read(abs, n),
-            3 => {
-                let Some(key) = self.ctr_key else {
-                    return err("NCA has a rights ID but no ticket was found for it");
-                };
-                let upper = u64le(&s.fs_header, 0x140);
-                let a = abs & !15;
-                let pad = (abs - a) as usize;
-                let mut v = self.src.read(a, (pad + n).next_multiple_of(16))?;
-                ctr_apply(&key, upper, a, &mut v);
-                Ok(v[pad..pad + n].to_vec())
+        Ok(s)
+    }
+
+    /// The section's counter high half (fs header 0x140: generation, then secure value).
+    pub fn counter_upper(&self, idx: usize) -> Result<u64> {
+        Ok(u64le(&self.section(idx, 0, 0)?.fs_header, 0x140))
+    }
+
+    /// Bytes of section `idx` at `off` from its start, as stored.
+    pub fn read_raw(&mut self, idx: usize, off: u64, n: usize) -> Result<Vec<u8>> {
+        let abs = self.section(idx, off, n)?.start + off;
+        self.src.read(abs, n)
+    }
+
+    /// Bytes of section `idx` at `off` decrypted with AES-CTR, counter high half `upper`.
+    pub fn read_ctr(&mut self, idx: usize, off: u64, n: usize, upper: u64) -> Result<Vec<u8>> {
+        let abs = self.section(idx, off, n)?.start + off;
+        let Some(key) = self.ctr_key else {
+            return err("NCA has a rights ID but no ticket was found for it");
+        };
+        let a = abs & !15;
+        let pad = (abs - a) as usize;
+        let mut v = self.src.read(a, (pad + n).next_multiple_of(16))?;
+        ctr_apply(&key, upper, a, &mut v);
+        v.drain(..pad);
+        v.truncate(n);
+        Ok(v)
+    }
+
+    /// Decrypted bytes of section `idx` at `off` from its start. An update's patch section
+    /// (AES-CTR-extended) reads as plain AES-CTR here, which is right for its tables only.
+    pub fn read(&mut self, idx: usize, off: u64, n: usize) -> Result<Vec<u8>> {
+        match self.section(idx, off, n)?.encryption() {
+            1 => self.read_raw(idx, off, n),
+            3 | 4 => {
+                let upper = self.counter_upper(idx)?;
+                self.read_ctr(idx, off, n, upper)
             }
             x => err(format!("NCA section {idx}: encryption type {x} is not supported")),
         }

@@ -11,6 +11,11 @@ ps5 = ""
 # Your own console's key file, for sources whose dumps are encrypted (switch1 NSP/XCI).
 switch1 = ""
 
+[firmware]
+# A folder of your console's system NCAs (an installed firmware's registered contents), for the
+# system data titles use: switch1's shared fonts.
+switch1 = ""
+
 [consoles.ps4]
 # A jailbroken PS4 on the local network (GoldHEN), for running ps4 builds and their tests.
 host = ""            # IP address or host name

@@ -59,6 +59,7 @@ enum {
     MS_CODE = 0x03,
     MS_CODE_DATA = 0x04,
     MS_NORMAL = 0x05,
+    MS_SHARED = 0x06,
     MS_STACK = 0x0b,
     MS_THREAD_LOCAL = 0x0c,
     MS_INACCESSIBLE = 0x10,
@@ -269,6 +270,83 @@ static void svc_map_memory(ThCtx *c, int unmap) {
     c->x[0] = rc;
 }
 
+// SetMemoryAttribute(addr, size, mask, attribute): only "uncached" (8), which the host's
+// coherent memory ignores; it is recorded for QueryMemory.
+#define ATTR_UNCACHED 8
+static void svc_set_memory_attribute(ThCtx *c) {
+    uint64_t addr = c->x[0], size = c->x[1];
+    uint32_t mask = (uint32_t)c->x[2], attr = (uint32_t)c->x[3];
+    if (addr & 0xfff) c->x[0] = RC_INVALID_ADDRESS;
+    else if (!size || size & 0xfff || addr + size < addr) c->x[0] = RC_INVALID_SIZE;
+    else if ((mask | attr) != mask || (mask | attr) & ~ATTR_UNCACHED) c->x[0] = RC_INVALID_COMBINATION;
+    else {
+        pthread_mutex_lock(&mem_lock);
+        uint32_t rc = RC_SUCCESS;
+        for (uint64_t at = addr; at < addr + size;) {
+            Region r = query(at);
+            if (r.state != MS_NORMAL && r.state != MS_CODE_DATA && r.state != MS_STACK) rc = RC_INVALID_CURRENT_MEMORY;
+            at = r.addr + r.size;
+        }
+        for (uint64_t at = addr; rc == RC_SUCCESS && at < addr + size;) {
+            Region r = query(at);
+            uint64_t end = r.addr + r.size < addr + size ? r.addr + r.size : addr + size;
+            region_set(at, end - at, r.state, (r.attr & ~mask) | attr, r.perm);
+            at = end;
+        }
+        pthread_mutex_unlock(&mem_lock);
+        c->x[0] = rc;
+    }
+}
+
+// ---- shared memory ---------------------------------------------------------------------------
+// Backed by a memfd: services write through their own view, the title maps the same pages where
+// it chooses.
+
+KObj *shmem_new(uint64_t size, void **view) {
+    KObj *o = calloc(1, sizeof *o);
+    if (!o) rt_fatal("switch1: out of memory");
+    o->type = K_SHARED_MEMORY;
+    o->refs = 1;
+    o->size = size;
+    o->memfd = memfd_create("switch1-shared", MFD_CLOEXEC);
+    if (o->memfd < 0 || ftruncate(o->memfd, (off_t)size) != 0) rt_fatal("switch1: cannot create shared memory: %s", strerror(errno));
+    o->view = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, o->memfd, 0);
+    if (o->view == MAP_FAILED) rt_fatal("switch1: cannot map shared memory: %s", strerror(errno));
+    *view = o->view;
+    return o;
+}
+
+static void svc_map_shared_memory(ThCtx *c, int unmap) {
+    uint64_t addr = c->x[1], size = c->x[2];
+    pthread_mutex_lock(&klock);
+    KObj *o = handle_get((uint32_t)c->x[0]);
+    if (o && o->type != K_SHARED_MEMORY) o = NULL;
+    pthread_mutex_unlock(&klock);
+    uint32_t rc = RC_SUCCESS;
+    if (!o) rc = RC_INVALID_HANDLE;
+    else if (addr & 0xfff) rc = RC_INVALID_ADDRESS;
+    else if (!size || size & 0xfff || size != ((o->size + 0xfff) & ~0xfffull)) rc = RC_INVALID_SIZE;
+    if (rc != RC_SUCCESS) {
+        c->x[0] = rc;
+        return;
+    }
+    pthread_mutex_lock(&mem_lock);
+    Region r = query(addr);
+    if (r.addr + r.size < addr + size || r.state != (unmap ? MS_SHARED : MS_FREE)) {
+        rc = RC_INVALID_CURRENT_MEMORY;
+    } else if (unmap) {
+        munmap((void *)addr, size);
+        region_set(addr, size, MS_FREE, 0, 0);
+    } else {
+        void *p = mmap((void *)addr, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, o->memfd, 0);
+        if (p == MAP_FAILED || (uint64_t)p != addr)
+            rt_fatal("switch1: cannot map shared memory at %#llx: %s", (unsigned long long)addr, strerror(errno));
+        region_set(addr, size, MS_SHARED, 0, (uint32_t)c->x[3] & (PERM_R | PERM_W));
+    }
+    pthread_mutex_unlock(&mem_lock);
+    c->x[0] = rc;
+}
+
 static void svc_get_info(ThCtx *c, uint32_t imm) {
     uint32_t type = (uint32_t)c->x[1];
     uint64_t sub = c->x[3], v;
@@ -306,6 +384,7 @@ static void svc_get_info(ThCtx *c, uint32_t imm) {
 void plat_svc(ThCtx *c, uint32_t imm) {
     switch (imm) {
     case 0x01: svc_set_heap_size(c); return;
+    case 0x03: svc_set_memory_attribute(c); return;
     case 0x04: svc_map_memory(c, 0); return;
     case 0x05: svc_map_memory(c, 1); return;
     case 0x06: svc_query_memory(c); return;
@@ -321,6 +400,8 @@ void plat_svc(ThCtx *c, uint32_t imm) {
     case 0x10: c->x[0] = (uint64_t)self()->core; return;
     case 0x11: svc_signal_event(c); return;
     case 0x12: svc_clear_event(c); return;
+    case 0x13: svc_map_shared_memory(c, 0); return;
+    case 0x14: svc_map_shared_memory(c, 1); return;
     case 0x15: svc_create_transfer_memory(c); return;
     case 0x16: svc_close_handle(c); return;
     case 0x17: svc_reset_signal(c); return;
