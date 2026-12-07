@@ -14,3 +14,4 @@ theseus-gir.workspace = true
 theseus-a64.workspace = true
 theseus-llvm.workspace = true
 theseus-image.workspace = true
+theseus-switch1.workspace = true

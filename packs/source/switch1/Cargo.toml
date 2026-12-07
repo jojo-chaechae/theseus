@@ -1,0 +1,13 @@
+[package]
+name = "theseus-switch1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "switch1"
+
+[dependencies]
+theseus-image.workspace = true
+aes = "0.8"

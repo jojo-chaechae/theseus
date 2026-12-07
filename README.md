@@ -29,6 +29,7 @@ Contributing: [CONTRIBUTING.md](CONTRIBUTING.md); rules: [docs/dev/conventions.m
 | `crates/image` | Executable images (ELF64 so far) |
 | `crates/cli` | `theseus`, the builder |
 | `runtime/` | Core runtime (C): guest image mapping, function lookup, traps, the runtime ABI (`include/theseus/rt.h`) |
+| `packs/source/switch1/` | Switch 1 source pack: NSP/NCA/NSO loader (`theseus-switch1`) |
 | `packs/source/a64-linux-test/` | Test source platform: static AArch64 Linux programs, a few syscalls; its runtime half and the differential test programs |
 | `tools/difftest.py` | Runs every test program under qemu-aarch64 and as a Theseus build, and compares |
 

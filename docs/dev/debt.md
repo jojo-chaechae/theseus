@@ -20,7 +20,7 @@ AnyPS5's `TechnicalDebt.md`.
 
 - DC/IC cache maintenance, SYS instructions and the RCpc unscaled forms (LDAPUR, STLUR) decode as
   unknown and trap when reached ([decode.rs](../../crates/a64/src/decode.rs)). [correctness]
-- Not decoded (trap when reached): FP16 arithmetic, crypto (AES, SHA, PMULL), PMUL, FRECPX,
+- Not decoded (trap when reached): CRC32/CRC32C, FP16 arithmetic, crypto (AES, SHA, PMULL), PMUL, FRECPX,
   FCVTXN, URECPE/URSQRTE, SUQADD/USQADD, and the ARMv8.1+ SIMD extensions (SQRDMLAH, dot product,
   complex, BF16, FRINT32/64, FJCVTZS) ([simd.rs](../../crates/a64/src/simd.rs)). [correctness]
 - FPSR is stored and read back, but no instruction sets its exception flags or QC: saturation and
@@ -99,6 +99,20 @@ AnyPS5's `TechnicalDebt.md`.
   [silent-stub]
 - The guest stack is a fixed 8 MiB mapping. [correctness]
 
+## Source pack: switch1
+
+- Only NSP with NCA3 and common tickets: XCI, NSZ/NCZ, NCA0/NCA2 and personalized tickets are
+  refused; only CTR and unencrypted sections, no RomFS or BKTR (update RomFS) yet
+  ([nca.rs](../../packs/source/switch1/src/nca.rs)). [correctness]
+- Modules are always placed at `CODE_BASE` (no ASLR), and the NPDM is not parsed yet: address
+  space type, main thread priority and stack size are ignored
+  ([title.rs](../../packs/source/switch1/src/title.rs)). [correctness]
+- Every relocated pointer into code becomes a function start; a pointer into the middle of a
+  function splits it (still correct, as a tail call with a full sync). [perf]
+- Discovery decodes past calls that never return, into padding and data (the `udf` and invalid
+  words in `theseus stats`). [builder]
+- Real dumps are not part of any automated test. [test-gap]
+
 ## Source pack: a64-linux-test
 
 - Syscalls: `write`, `exit`, `exit_group`, `set_tid_address`, `futex` (wait and wake),
@@ -119,7 +133,7 @@ AnyPS5's `TechnicalDebt.md`.
   old place, or warns and logs nothing if it cannot (`THESEUS_MISS_LOG` overrides). [builder]
 - Discovery traverses every function to a fixed point, then the lift traverses each again, and
   `build` runs discovery a third time for the unsupported-instruction count. [builder] [perf]
-- Only ELF64 AArch64 images are read; the source platform pack is chosen implicitly
+- ELF64 AArch64 images and Switch NSPs (by file extension) are read; the source platform pack is chosen implicitly
   ([main.rs](../../crates/cli/src/main.rs)). [builder]
 
 ## Tests and CI

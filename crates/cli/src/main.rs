@@ -6,17 +6,22 @@ use std::process::{Command, ExitCode};
 const USAGE: &str = "\
 theseus: static recompilation framework
 
+<image> is an ELF executable or a Switch title's NSP.
+
 usage:
   theseus disasm <image> [--func <hex addr>]   decoded instructions per function
   theseus lift   <image> [--gir] [-o <file>] [--roots <file>]   GIR (--gir) or LLVM IR
   theseus build  <image> -o <exe> [--work <dir>] [--cc <clang>] [--opt <level>]
                  [--roots <file>] [--interp-only] [--full-sync]
-  theseus stats  <image> [--roots <file>]      functions, instructions, unsupported words
+  theseus title  <nsp> [--update <nsp>]       a Switch title's program ID and modules
+  theseus stats  <image> [--roots <file>] [--all]   functions, instructions, unsupported words
   theseus --version
 
 build options:
   --roots <file>   extra function starts, one hex address per line ('#' starts a comment);
                    the <exe>.misses log a built program writes is in this format
+  --keys <file>    console keys for Switch titles (default: ~/.switch/prod.keys)
+  --update <nsp>   a Switch title's update, whose code replaces the base NSP's
   --interp-only    lift nothing: every guest function runs in the runtime's interpreter
   --full-sync      sync every guest register with the context around calls and at returns,
                    for code that does not follow the source ABI (AAPCS64)
@@ -33,6 +38,7 @@ fn main() -> ExitCode {
         Some("lift") => lift(&args[1..]),
         Some("build") => build(&args[1..]),
         Some("stats") => stats(&args[1..]),
+        Some("title") => title(&args[1..]),
         Some("--version" | "version") => {
             println!("theseus {} (runtime ABI {})", env!("CARGO_PKG_VERSION"), llvm::ABI_VERSION);
             return ExitCode::SUCCESS;
@@ -84,14 +90,54 @@ impl Args {
     }
 }
 
+/// Options every command that loads an image takes.
+const LOAD_OPTS: [&str; 2] = ["--keys", "--update"];
+
 fn load(a: &Args) -> Result<(PathBuf, image::Image), String> {
     let p = a.positional.first().ok_or("no image given")?;
     let path = std::fs::canonicalize(p).map_err(|e| format!("{p}: {e}"))?;
-    let img = image::Image::load(&path).map_err(|e| e.to_string())?;
+    let img = if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("nsp")) {
+        load_switch1(a, &path)?
+    } else {
+        image::Image::load(&path).map_err(|e| e.to_string())?
+    };
     if img.machine != image::EM_AARCH64 {
         return Err(format!("{}: only AArch64 images are supported so far", path.display()));
     }
     Ok((path, img))
+}
+
+/// A Switch title from its NSP (and an update NSP), with the console keys.
+fn load_switch1(a: &Args, path: &Path) -> Result<image::Image, String> {
+    let keys = switch1::keys::Keys::load(&keys_path(a)?).map_err(|e| e.to_string())?;
+    let update = a.value("--update").map(PathBuf::from);
+    let t = switch1::title::open(path, update.as_deref(), &keys).map_err(|e| e.to_string())?;
+    Ok(t.image())
+}
+
+fn title(args: &[String]) -> Result<(), String> {
+    let a = Args::parse(args, &LOAD_OPTS);
+    let p = a.positional.first().ok_or("no NSP given")?;
+    let keys = keys_path(&a)?;
+    let keys = switch1::keys::Keys::load(&keys).map_err(|e| e.to_string())?;
+    let update = a.value("--update").map(PathBuf::from);
+    let t = switch1::title::open(Path::new(p), update.as_deref(), &keys).map_err(|e| e.to_string())?;
+    println!("program {:016x}", t.program_id);
+    for (base, m) in &t.modules {
+        let id: String = m.build_id.iter().map(|b| format!("{b:02x}")).collect();
+        println!("  {:<8} {base:#011x}  {:#9x} bytes  build {id}", m.name, m.size());
+    }
+    Ok(())
+}
+
+fn keys_path(a: &Args) -> Result<PathBuf, String> {
+    Ok(match a.value("--keys") {
+        Some(k) => PathBuf::from(k),
+        None => {
+            let home = std::env::var_os("HOME").ok_or("no --keys given and HOME is not set")?;
+            Path::new(&home).join(".switch/prod.keys")
+        }
+    })
 }
 
 fn parse_hex(s: &str) -> Result<u64, String> {
@@ -113,7 +159,7 @@ fn roots(a: &Args) -> Result<Vec<u64>, String> {
 }
 
 fn disasm(args: &[String]) -> Result<(), String> {
-    let a = Args::parse(args, &["--func"]);
+    let a = Args::parse(args, &["--func", LOAD_OPTS[0], LOAD_OPTS[1]]);
     let (_, img) = load(&a)?;
     let starts = a64::discover(&img, &[]);
     let only = a.value("--func").map(parse_hex).transpose()?;
@@ -140,7 +186,7 @@ fn sync_policy(a: &Args) -> gir::SyncPolicy {
 }
 
 fn lift(args: &[String]) -> Result<(), String> {
-    let a = Args::parse(args, &["-o", "--roots"]);
+    let a = Args::parse(args, &["-o", "--roots", LOAD_OPTS[0], LOAD_OPTS[1]]);
     let (path, img) = load(&a)?;
     let funcs = a64::lift_program(&img, &roots(&a)?);
     let text = if a.flag("--gir") {
@@ -180,11 +226,17 @@ fn unsupported(img: &image::Image, extra: &[u64]) -> (usize, usize, Vec<(u64, u3
 }
 
 fn stats(args: &[String]) -> Result<(), String> {
-    let a = Args::parse(args, &["--roots"]);
+    let a = Args::parse(args, &["--roots", LOAD_OPTS[0], LOAD_OPTS[1]]);
     let (_, img) = load(&a)?;
     let (nf, ni, unknown) = unsupported(&img, &roots(&a)?);
-    println!("{nf} functions, {ni} instructions, {} unsupported", unknown.len());
-    for (pc, w) in unknown.iter().take(50) {
+    let text: u64 = img.segments.iter().filter(|s| s.flags & image::PF_X != 0).map(|s| s.data.len() as u64 / 4).sum();
+    println!(
+        "{nf} functions, {ni} instructions ({:.1}% of {text} executable words), {} unsupported",
+        ni as f64 * 100.0 / text.max(1) as f64,
+        unknown.len()
+    );
+    let shown = if a.flag("--all") { unknown.len() } else { 50 };
+    for (pc, w) in unknown.iter().take(shown) {
         println!("  {pc:#x}: {w:08x}");
     }
     Ok(())
@@ -228,7 +280,7 @@ fn c_sources(dir: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn build(args: &[String]) -> Result<(), String> {
-    let a = Args::parse(args, &["-o", "--work", "--cc", "--opt", "--roots"]);
+    let a = Args::parse(args, &["-o", "--work", "--cc", "--opt", "--roots", LOAD_OPTS[0], LOAD_OPTS[1]]);
     let (path, img) = load(&a)?;
     let out = PathBuf::from(a.value("-o").ok_or("build needs -o <exe>")?);
     let work = match a.value("--work") {

@@ -30,6 +30,12 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   one FP mode: round to nearest even, subnormals kept, quiet NaN results with unspecified payload.
   The runtime refuses FPCR writes that would change the mode (only DN and FZ16 pass). Runtime
   ABI 4: FPCR, FPSR and the 32 V registers in the context.
+- `switch1` loader ([packs/source/switch1](../packs/source/switch1/README.md)): NSP, NCA3
+  (header and section decryption, key area and common-ticket title keys), ExeFS, NSO (LZ4), an
+  update's ExeFS over the base's; modules laid out as Horizon's loader does, dynamic relocations
+  applied, relocated code pointers as discovery roots. `theseus title` lists a title's modules and
+  build IDs; `stats`, `disasm` and `lift` take an NSP. On a reference game, discovery reaches 84% of
+  the executable words and the decoder knows all of them but 61 (crypto, CRC32, DC/IC).
 - Function discovery: entry, symbols, call targets to a fixed point; branches to other function
   starts are tail calls, fall-through into another function is a tail call.
 - Jump tables: a forward dataflow over each function's discovered code evaluates `br` targets for
@@ -60,6 +66,15 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
 4. ~~SIMD and floating point (GIR vector and FP types with explicit FP mode)~~ (done).
 5. ~~ABI-aware state sync: flags dead at calls and returns, AAPCS64 callee-saved registers trusted~~
    (done).
+
+## Toward a Switch game as a PS4 fpkg
+
+The order to the 0.7.0 goal. The loader above is the first piece of 0.4.0, done early to measure
+the front end on real code.
+
+1. Front end gaps the reference game uses: CRC32/CRC32C, AES/SHA/PMULL, DC/IC.
+2. 0.3.0: the `ps4` target for the CPU core.
+3. 0.4.0: the rest of the `switch1` OS layer.
 
 ## Then
 
