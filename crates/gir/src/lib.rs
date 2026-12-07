@@ -243,6 +243,20 @@ impl fmt::Display for Loc {
     }
 }
 
+/// What the source ABI lets code generation leave out when it syncs guest state with the context
+/// around calls and at returns. The default (all empty) syncs every location a function uses;
+/// supervisor calls, tail calls and traps always do.
+#[derive(Clone, Debug, Default)]
+pub struct SyncPolicy {
+    /// Not written to the context before a call: the callee reads them only to save and restore
+    /// them, or not at all.
+    pub call_unread: BTreeSet<Loc>,
+    /// Not reloaded after a call: the callee preserves them, or they are undefined after it.
+    pub call_kept: BTreeSet<Loc>,
+    /// Not written to the context at a return: undefined after a call.
+    pub ret_dead: BTreeSet<Loc>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinOp {
     Add,

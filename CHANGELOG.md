@@ -9,6 +9,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   `ps4` graphics, 0.7.0 first game; Windows and Android move to 0.8.0, `switch2` and `ps5` to 0.9.0
   and 0.10.0.
 
+- ABI-aware state sync: GIR `SyncPolicy`, AAPCS64 policy from the AArch64 front end (callee-saved
+  registers kept across calls, flags dead at calls and returns); `theseus build --full-sync` for
+  code that breaks the ABI.
+
 - SIMD and floating point: scalar FP and Advanced SIMD (ARMv8.0, no FP16 arithmetic or crypto)
   in the AArch64 front end, the interpreter and the LLVM back end; GIR F16/F32/F64 and vector types
   with one explicit FP mode; FPCR/FPSR in the context (runtime ABI 4); new difftests `t_float` and

@@ -10,7 +10,7 @@ usage:
   theseus disasm <image> [--func <hex addr>]   decoded instructions per function
   theseus lift   <image> [--gir] [-o <file>] [--roots <file>]   GIR (--gir) or LLVM IR
   theseus build  <image> -o <exe> [--work <dir>] [--cc <clang>] [--opt <level>]
-                 [--roots <file>] [--interp-only]
+                 [--roots <file>] [--interp-only] [--full-sync]
   theseus stats  <image> [--roots <file>]      functions, instructions, unsupported words
   theseus --version
 
@@ -18,6 +18,8 @@ build options:
   --roots <file>   extra function starts, one hex address per line ('#' starts a comment);
                    the <exe>.misses log a built program writes is in this format
   --interp-only    lift nothing: every guest function runs in the runtime's interpreter
+  --full-sync      sync every guest register with the context around calls and at returns,
+                   for code that does not follow the source ABI (AAPCS64)
 
 environment:
   THESEUS_RUNTIME   runtime source folder (default: the repository's runtime/)
@@ -133,6 +135,10 @@ fn disasm(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn sync_policy(a: &Args) -> gir::SyncPolicy {
+    if a.flag("--full-sync") { gir::SyncPolicy::default() } else { a64::aapcs64_sync() }
+}
+
 fn lift(args: &[String]) -> Result<(), String> {
     let a = Args::parse(args, &["-o", "--roots"]);
     let (path, img) = load(&a)?;
@@ -140,8 +146,12 @@ fn lift(args: &[String]) -> Result<(), String> {
     let text = if a.flag("--gir") {
         funcs.iter().map(|f| f.to_string()).collect::<Vec<_>>().join("\n")
     } else {
-        let meta =
-            llvm::ModuleMeta { entry: img.entry, image_path: path.display().to_string(), miss_log: String::new() };
+        let meta = llvm::ModuleMeta {
+            entry: img.entry,
+            image_path: path.display().to_string(),
+            miss_log: String::new(),
+            sync: sync_policy(&a),
+        };
         llvm::emit_module(&funcs, &meta)
     };
     match a.value("-o") {
@@ -243,6 +253,7 @@ fn build(args: &[String]) -> Result<(), String> {
         entry: img.entry,
         image_path: path.display().to_string(),
         miss_log: format!("{}.misses", out_abs.display()),
+        sync: sync_policy(&a),
     };
     let ll = llvm::emit_module(&funcs, &meta);
     let ll_path = work.join("lifted.ll");

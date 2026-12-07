@@ -42,7 +42,9 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   discovery roots. `--interp-only` builds a program that interprets everything.
 - Code generation: guest registers and flags in allocas promoted to SSA by LLVM, synced with the
   context at entry, calls, SVCs and exits; guest address = host address; a sorted function table
-  for indirect calls (`rt_lookup`).
+  for indirect calls (`rt_lookup`). Calls and returns follow the source ABI's sync policy (AAPCS64:
+  callee-saved registers kept in SSA across calls, flags dead at calls and returns), which makes
+  the lifted test programs 10-30% smaller; `--full-sync` turns it off.
 - Runtime: maps the original image's segments at their own addresses, guest stack, traps with the
   guest pc.
 - Source pack `a64-linux-test` and `tools/difftest.py`: 9 test programs (2 of them also built with
@@ -56,7 +58,8 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
 2. ~~Runtime fallback for code discovery missed~~ (done).
 3. ~~Exclusives, acquire/release, LSE atomics; threads in the test pack~~ (done).
 4. ~~SIMD and floating point (GIR vector and FP types with explicit FP mode)~~ (done).
-5. ABI-aware state sync: flags dead at calls and returns, AAPCS64 callee-saved registers trusted.
+5. ~~ABI-aware state sync: flags dead at calls and returns, AAPCS64 callee-saved registers trusted~~
+   (done).
 
 ## Then
 

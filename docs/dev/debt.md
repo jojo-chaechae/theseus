@@ -55,11 +55,19 @@ AnyPS5's `TechnicalDebt.md`.
 
 ## GIR and code generation
 
-- Every guest location a function uses is written back to the context and reloaded around every
-  call, SVC and exit, flags included; AAPCS64 (flags dead at calls, callee-saved registers) is not
-  used ([llvm/lib.rs](../../crates/llvm/src/lib.rs)). [perf]
+- Calls trust AAPCS64 ([a64/lib.rs](../../crates/a64/src/lib.rs) `aapcs64_sync`): X19-X28, V8-V15
+  and NZCV are not written to the context before a BL/BLR, X19-X29, SP, V8-V15 and NZCV are not
+  reloaded after it, and NZCV is not written back at a return. Code that breaks the ABI (flags or
+  callee-saved registers passed into or out of a call, BL used to read the PC, setjmp/getcontext
+  reading the callers' callee-saved registers) needs `theseus build --full-sync`. [correctness]
+- Within the ABI, every location a function uses is still synced at SVCs, tail calls, traps and
+  returns, and caller-saved registers around calls even when dead
+  ([llvm/lib.rs](../../crates/llvm/src/lib.rs)). [perf]
+- `--full-sync` is covered by a unit test only; the difftests build with the AAPCS64 policy.
+  [test-gap]
 - Flags come from AddWithCarry in 128-bit (64-bit ops) arithmetic, left to LLVM to simplify; the
-  generated code still computes flags nobody reads before a call. [perf]
+  flags are still written to the context (so computed) before every SVC and tail call, read or not.
+  [perf]
 - Guest calls are host calls: guest recursion depth is bounded by the host stack (8 MiB main thread
   default), not the guest stack. [correctness]
 
