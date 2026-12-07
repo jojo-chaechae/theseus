@@ -5,13 +5,16 @@
 //! front end the builder uses, caches the GIR, runs it with the GIR interpreter, and appends the
 //! address to the miss log so the next build can take it as a discovery root.
 
-use gir::Function;
 use gir::abi::Ctx;
+use gir::{Function, Ord, RmwOp, Ty};
 use interp::{Exit, Host};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fs::File;
 use std::io::Write;
+use std::sync::atomic::{
+    AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering,
+};
 use std::sync::{Arc, Mutex, OnceLock};
 
 type GuestFn = unsafe extern "C" fn(*mut Ctx);
@@ -29,6 +32,78 @@ unsafe extern "C" {
     fn rt_syswrite(c: *mut Ctx, reg: u32, v: u64);
     fn rt_trap(c: *mut Ctx, pc: u64, why: *const c_char) -> !;
     fn rt_fatal(fmt: *const c_char, ...) -> !;
+    fn rt_cas16(p: *mut c_void, expected: *mut u64, desired: *const u64);
+}
+
+// Every atomic access is SeqCst: at least as strong as any order GIR asks for.
+const SC: Ordering = Ordering::SeqCst;
+
+fn check_align(addr: u64, size: u32) {
+    if !addr.is_multiple_of(size as u64) {
+        fatal(&format!("misaligned {size}-byte atomic access at {addr:#x}"));
+    }
+}
+
+/// Run `$body` with `$a` bound to the atomic of the access size at `$addr` (unsigned, or signed
+/// for the signed min/max).
+macro_rules! with_atomic {
+    ($addr:expr, $size:expr, $signed:expr, |$a:ident, $t:ident| $body:expr) => {{
+        let addr = $addr;
+        check_align(addr, $size);
+        unsafe {
+            match ($size, $signed) {
+                (1, false) => {
+                    #[allow(dead_code)]
+                    type $t = u8;
+                    let $a = AtomicU8::from_ptr(addr as *mut u8);
+                    $body
+                }
+                (2, false) => {
+                    #[allow(dead_code)]
+                    type $t = u16;
+                    let $a = AtomicU16::from_ptr(addr as *mut u16);
+                    $body
+                }
+                (4, false) => {
+                    #[allow(dead_code)]
+                    type $t = u32;
+                    let $a = AtomicU32::from_ptr(addr as *mut u32);
+                    $body
+                }
+                (8, false) => {
+                    #[allow(dead_code)]
+                    type $t = u64;
+                    let $a = AtomicU64::from_ptr(addr as *mut u64);
+                    $body
+                }
+                (1, true) => {
+                    #[allow(dead_code)]
+                    type $t = i8;
+                    let $a = AtomicI8::from_ptr(addr as *mut i8);
+                    $body
+                }
+                (2, true) => {
+                    #[allow(dead_code)]
+                    type $t = i16;
+                    let $a = AtomicI16::from_ptr(addr as *mut i16);
+                    $body
+                }
+                (4, true) => {
+                    #[allow(dead_code)]
+                    type $t = i32;
+                    let $a = AtomicI32::from_ptr(addr as *mut i32);
+                    $body
+                }
+                (8, true) => {
+                    #[allow(dead_code)]
+                    type $t = i64;
+                    let $a = AtomicI64::from_ptr(addr as *mut i64);
+                    $body
+                }
+                _ => fatal(&format!("{}-byte atomic access at {addr:#x}", $size)),
+            }
+        }
+    }};
 }
 
 fn fatal(msg: &str) -> ! {
@@ -121,11 +196,46 @@ struct RtHost {
 }
 
 impl Host for RtHost {
-    fn get(&mut self, l: gir::Loc) -> u64 {
+    fn get(&mut self, l: gir::Loc) -> u128 {
         unsafe { (*self.c).get(l) }
     }
-    fn set(&mut self, l: gir::Loc, v: u64) {
+    fn set(&mut self, l: gir::Loc, v: u128) {
         unsafe { (*self.c).set(l, v) }
+    }
+    fn atomic_load(&mut self, addr: u64, size: u32, _: Ord) -> u128 {
+        with_atomic!(addr, size, false, |a, T| a.load(SC) as u128)
+    }
+    fn atomic_store(&mut self, addr: u64, size: u32, v: u128, _: Ord) {
+        with_atomic!(addr, size, false, |a, T| a.store(v as T, SC))
+    }
+    fn rmw(&mut self, op: RmwOp, addr: u64, size: u32, v: u128, _: Ord) -> u128 {
+        let mask = Ty::from_bytes(size).mask();
+        let signed = matches!(op, RmwOp::Smax | RmwOp::Smin);
+        let old = with_atomic!(addr, size, signed, |a, T| {
+            let v = v as T;
+            (match op {
+                RmwOp::Xchg => a.swap(v, SC),
+                RmwOp::Add => a.fetch_add(v, SC),
+                RmwOp::And => a.fetch_and(v, SC),
+                RmwOp::Or => a.fetch_or(v, SC),
+                RmwOp::Xor => a.fetch_xor(v, SC),
+                RmwOp::Smax | RmwOp::Umax => a.fetch_max(v, SC),
+                RmwOp::Smin | RmwOp::Umin => a.fetch_min(v, SC),
+            }) as u128
+        });
+        old & mask
+    }
+    fn cmpxchg(&mut self, addr: u64, size: u32, expected: u128, new: u128, _: Ord) -> u128 {
+        if size == 16 {
+            check_align(addr, 16);
+            let mut e = [expected as u64, (expected >> 64) as u64];
+            let n = [new as u64, (new >> 64) as u64];
+            unsafe { rt_cas16(addr as *mut c_void, e.as_mut_ptr(), n.as_ptr()) };
+            return (e[1] as u128) << 64 | e[0] as u128;
+        }
+        with_atomic!(addr, size, false, |a, T| match a.compare_exchange(expected as T, new as T, SC, SC) {
+            Ok(x) | Err(x) => x as u128,
+        })
     }
     fn load(&mut self, addr: u64, size: u32) -> u128 {
         let mut b = [0u8; 16];

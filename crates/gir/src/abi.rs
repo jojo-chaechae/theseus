@@ -6,7 +6,7 @@ use crate::Loc;
 use std::mem::offset_of;
 
 /// The runtime ABI version; must equal `THESEUS_ABI_VERSION` in rt.h.
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Debug, Default)]
@@ -22,6 +22,9 @@ pub struct Ctx {
     pub pad0: u32,
     pub tpidr: u64,
     pub tpidrro: u64,
+    pub excl_addr: u64,
+    /// Low and high halves of the exclusive monitor's value.
+    pub excl_val: [u64; 2],
 }
 
 pub const OFF_PC: u64 = offset_of!(Ctx, pc) as u64;
@@ -41,30 +44,36 @@ pub const fn loc_off(l: Loc) -> u64 {
         Loc::Z => offset_of!(Ctx, z),
         Loc::C => offset_of!(Ctx, c),
         Loc::V => offset_of!(Ctx, v),
+        Loc::ExclAddr => offset_of!(Ctx, excl_addr),
+        Loc::ExclVal => offset_of!(Ctx, excl_val),
     }) as u64
 }
 
 impl Ctx {
-    pub fn get(&self, l: Loc) -> u64 {
+    pub fn get(&self, l: Loc) -> u128 {
         match l {
-            Loc::X(n) => self.x[n as usize],
-            Loc::Sp => self.sp,
-            Loc::N => self.n as u64,
-            Loc::Z => self.z as u64,
-            Loc::C => self.c as u64,
-            Loc::V => self.v as u64,
+            Loc::X(n) => self.x[n as usize] as u128,
+            Loc::Sp => self.sp as u128,
+            Loc::N => self.n as u128,
+            Loc::Z => self.z as u128,
+            Loc::C => self.c as u128,
+            Loc::V => self.v as u128,
+            Loc::ExclAddr => self.excl_addr as u128,
+            Loc::ExclVal => (self.excl_val[1] as u128) << 64 | self.excl_val[0] as u128,
         }
     }
 
-    /// Flags take the low bit of `v`.
-    pub fn set(&mut self, l: Loc, v: u64) {
+    /// `v` is truncated to the location's type (flags take the low bit).
+    pub fn set(&mut self, l: Loc, v: u128) {
         match l {
-            Loc::X(n) => self.x[n as usize] = v,
-            Loc::Sp => self.sp = v,
+            Loc::X(n) => self.x[n as usize] = v as u64,
+            Loc::Sp => self.sp = v as u64,
             Loc::N => self.n = (v & 1) as u8,
             Loc::Z => self.z = (v & 1) as u8,
             Loc::C => self.c = (v & 1) as u8,
             Loc::V => self.v = (v & 1) as u8,
+            Loc::ExclAddr => self.excl_addr = v as u64,
+            Loc::ExclVal => self.excl_val = [v as u64, (v >> 64) as u64],
         }
     }
 }
@@ -83,6 +92,8 @@ mod tests {
         assert_eq!(loc_off(Loc::V), 267);
         assert_eq!(OFF_TPIDR, 272);
         assert_eq!(OFF_TPIDRRO, 280);
-        assert_eq!(std::mem::size_of::<Ctx>(), 288);
+        assert_eq!(loc_off(Loc::ExclAddr), 288);
+        assert_eq!(loc_off(Loc::ExclVal), 296);
+        assert_eq!(std::mem::size_of::<Ctx>(), 312);
     }
 }

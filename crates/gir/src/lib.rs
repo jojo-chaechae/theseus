@@ -89,13 +89,18 @@ pub enum Loc {
     Z,
     C,
     V,
+    /// The exclusive monitor: the address of the last load-exclusive (all ones: none) ...
+    ExclAddr,
+    /// ... and the value it loaded, zero-extended (128 bits for 64-bit pairs).
+    ExclVal,
 }
 
 impl Loc {
     pub fn ty(self) -> Ty {
         match self {
-            Loc::X(_) | Loc::Sp => Ty::I64,
+            Loc::X(_) | Loc::Sp | Loc::ExclAddr => Ty::I64,
             Loc::N | Loc::Z | Loc::C | Loc::V => Ty::I1,
+            Loc::ExclVal => Ty::I128,
         }
     }
 }
@@ -109,6 +114,8 @@ impl fmt::Display for Loc {
             Loc::Z => write!(f, "zf"),
             Loc::C => write!(f, "cf"),
             Loc::V => write!(f, "vf"),
+            Loc::ExclAddr => write!(f, "excl_addr"),
+            Loc::ExclVal => write!(f, "excl_val"),
         }
     }
 }
@@ -156,6 +163,30 @@ pub enum Pred {
     Sge,
 }
 
+/// Memory order of an atomic access, with the C++ / LLVM meaning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ord {
+    Relaxed,
+    Acquire,
+    Release,
+    AcqRel,
+    SeqCst,
+}
+
+/// Atomic read-modify-write operations; all return the old value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RmwOp {
+    Xchg,
+    Add,
+    And,
+    Or,
+    Xor,
+    Smax,
+    Smin,
+    Umax,
+    Umin,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cast {
     Zext,
@@ -177,6 +208,14 @@ pub enum Op {
     Fshr(Val, Val, Val),
     Load(Val),
     Store(Val, Val),
+    /// Single-copy atomic load / store; the address must be aligned to the access size.
+    AtomicLoad(Val, Ord),
+    AtomicStore(Val, Val, Ord),
+    /// Atomic read-modify-write of memory at the address; the result is the old value.
+    Rmw(RmwOp, Val, Val, Ord),
+    /// Atomic compare-and-exchange (address, expected, new); the result is the old value, and
+    /// the store happened if it equals the expected value.
+    Cmpxchg(Val, Val, Val, Ord),
     Fence,
     /// Call the guest function at this address. All guest state is visible to the callee.
     Call(u64),
@@ -458,6 +497,31 @@ impl Builder {
         self.push(None, Op::Store(addr, v));
     }
 
+    pub fn atomic_load(&mut self, ty: Ty, addr: Val, ord: Ord) -> Val {
+        assert_eq!(self.ty(addr), Ty::I64, "load address must be i64");
+        self.emit(ty, Op::AtomicLoad(addr, ord))
+    }
+
+    pub fn atomic_store(&mut self, addr: Val, v: Val, ord: Ord) {
+        assert_eq!(self.ty(addr), Ty::I64, "store address must be i64");
+        self.push(None, Op::AtomicStore(addr, v, ord));
+    }
+
+    pub fn rmw(&mut self, op: RmwOp, addr: Val, v: Val, ord: Ord) -> Val {
+        assert_eq!(self.ty(addr), Ty::I64, "rmw address must be i64");
+        let ty = self.ty(v);
+        assert!(ty.bits() >= 8 && ty.bits() <= 64, "rmw of {ty}");
+        self.emit(ty, Op::Rmw(op, addr, v, ord))
+    }
+
+    pub fn cmpxchg(&mut self, addr: Val, expected: Val, new: Val, ord: Ord) -> Val {
+        assert_eq!(self.ty(addr), Ty::I64, "cmpxchg address must be i64");
+        let ty = self.ty(expected);
+        assert_eq!(ty, self.ty(new), "cmpxchg: operand types differ");
+        assert!(ty.bits() >= 8, "cmpxchg of {ty}");
+        self.emit(ty, Op::Cmpxchg(addr, expected, new, ord))
+    }
+
     pub fn fence(&mut self) {
         self.push(None, Op::Fence);
     }
@@ -507,6 +571,10 @@ impl fmt::Display for Function {
                     Op::Fshr(a, b, c) => write!(f, "fshr {a}, {b}, {c}")?,
                     Op::Load(a) => write!(f, "load {a}")?,
                     Op::Store(a, v) => write!(f, "store {a}, {v}")?,
+                    Op::AtomicLoad(a, o) => write!(f, "load.atomic.{o:?} {a}")?,
+                    Op::AtomicStore(a, v, o) => write!(f, "store.atomic.{o:?} {a}, {v}")?,
+                    Op::Rmw(op, a, v, o) => write!(f, "rmw.{op:?}.{o:?} {a}, {v}")?,
+                    Op::Cmpxchg(a, e, n, o) => write!(f, "cmpxchg.{o:?} {a}, {e}, {n}")?,
                     Op::Fence => write!(f, "fence")?,
                     Op::Call(t) => write!(f, "call {t:#x}")?,
                     Op::CallIndirect(v) => write!(f, "call_indirect {v}")?,

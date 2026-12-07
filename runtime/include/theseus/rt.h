@@ -6,7 +6,7 @@
 
 // Bumped on any change to ThCtx, the rt_* entry points or the symbols the builder emits;
 // must equal gir::abi::ABI_VERSION.
-#define THESEUS_ABI_VERSION 2
+#define THESEUS_ABI_VERSION 3
 
 typedef struct ThCtx {
     uint64_t x[31];   // 0
@@ -16,12 +16,16 @@ typedef struct ThCtx {
     uint32_t pad0;    // 268
     uint64_t tpidr;   // 272: TPIDR_EL0
     uint64_t tpidrro; // 280: TPIDRRO_EL0
+    uint64_t excl_addr;   // 288: exclusive monitor address, all ones when clear
+    uint64_t excl_val[2]; // 296: the value the load-exclusive saw (low, high)
 } ThCtx;
 
 _Static_assert(offsetof(ThCtx, sp) == 248, "ThCtx layout");
 _Static_assert(offsetof(ThCtx, n) == 264, "ThCtx layout");
 _Static_assert(offsetof(ThCtx, tpidr) == 272, "ThCtx layout");
 _Static_assert(offsetof(ThCtx, tpidrro) == 280, "ThCtx layout");
+_Static_assert(offsetof(ThCtx, excl_addr) == 288, "ThCtx layout");
+_Static_assert(sizeof(ThCtx) == 312, "ThCtx layout");
 
 typedef void (*ThGuestFn)(ThCtx *);
 
@@ -31,6 +35,8 @@ void rt_svc(ThCtx *c, uint32_t imm, uint64_t pc);
 uint64_t rt_sysread(ThCtx *c, uint32_t reg);
 void rt_syswrite(ThCtx *c, uint32_t reg, uint64_t v);
 _Noreturn void rt_trap(ThCtx *c, uint64_t pc, const char *why);
+// 16-byte compare-and-exchange for the interpreter: expected[2] is replaced by the old value.
+void rt_cas16(void *p, uint64_t *expected, const uint64_t *desired);
 
 // The interpreter fallback (crates/rt). rt_lookup returns rt_interp_enter, with the target in
 // c->pc, for addresses that have no lifted code.
@@ -39,6 +45,15 @@ void rt_interp_enter(ThCtx *c);
 
 // Core helpers for platform packs.
 _Noreturn void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+// Guest threads. Each runs on its own host thread with its own copy of the context.
+// rt_thread_spawn starts one at init->pc (through rt_lookup, so code the build did not find is
+// interpreted); `data` is the pack's per-thread state, returned by rt_thread_data on that thread
+// (NULL on the main thread). rt_thread_exit ends the calling spawned thread; the pack releases its
+// data first.
+void rt_thread_spawn(const ThCtx *init, void *data);
+void *rt_thread_data(void);
+_Noreturn void rt_thread_exit(void);
 
 // Provided by the source platform pack.
 void plat_start(ThCtx *c, uint64_t stack_top);

@@ -4,6 +4,14 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- Atomics: exclusives, load-acquire / store-release, LDAPR and LSE (CAS, CASP, SWP, LDADD..LDUMIN);
+  GIR atomic load/store, read-modify-write and compare-and-exchange with memory orders.
+- Threads: `rt_thread_spawn` / `rt_thread_exit` in the core runtime; `clone`, `futex`,
+  `set_tid_address`, `gettid`, `sched_yield` in the test pack. Runtime ABI 3 (the exclusive monitor
+  in the context).
+- Difftests: `t_atomic` and `t_thread`, each also built with LSE; test directives
+  `difftest-variant` and `difftest-expect-misses`.
+
 - Runtime fallback: code the build did not find is lifted at run time and run in the new GIR
   interpreter (`crates/interp`, `crates/rt`); misses are logged to `<exe>.misses` and fed back
   with `theseus build --roots`. `--interp-only` interprets everything. Runtime ABI 2: the context

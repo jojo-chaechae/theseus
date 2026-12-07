@@ -376,6 +376,9 @@ impl State {
                 if writes_flags(k_) {
                     self.flags = None;
                 }
+                if writes_memory(k_) {
+                    self.mem.clear();
+                }
             }
         }
     }
@@ -394,6 +397,11 @@ fn writes_flags(k_: &Kind) -> bool {
     }
 }
 
+/// Memory writes the evaluator does not model (atomics, and anything unknown).
+fn writes_memory(k_: &Kind) -> bool {
+    matches!(k_, Kind::StoreEx { .. } | Kind::StoreRel { .. } | Kind::Cas { .. } | Kind::Atomic { .. } | Kind::Unknown)
+}
+
 fn dests(k_: &Kind) -> Vec<Reg> {
     match *k_ {
         Kind::Adr { rd, .. }
@@ -410,8 +418,14 @@ fn dests(k_: &Kind) -> Vec<Reg> {
         | Kind::Dp1 { rd, .. }
         | Kind::Dp2 { rd, .. }
         | Kind::Dp3 { rd, .. } => vec![rd],
-        Kind::Mrs { rt, .. } => vec![rt],
-        Kind::CondCmp { .. } | Kind::Msr { .. } => vec![],
+        Kind::Mrs { rt, .. } | Kind::LoadAcq { rt, .. } | Kind::Atomic { rt, .. } => vec![rt],
+        Kind::LoadEx { rt, rt2, .. } => [Some(rt), rt2].into_iter().flatten().collect(),
+        Kind::StoreEx { rs, .. } | Kind::Cas { pair: false, rs, .. } => vec![rs],
+        Kind::Cas { pair: true, rs, .. } => match rs {
+            Reg::X(n) if n < 30 => vec![rs, Reg::X(n + 1)],
+            _ => vec![rs],
+        },
+        Kind::CondCmp { .. } | Kind::Msr { .. } | Kind::StoreRel { .. } | Kind::Clrex => vec![],
         // Unknown: could write any register.
         _ => (0..31).map(Reg::X).chain([Reg::Sp]).collect(),
     }

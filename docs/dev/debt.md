@@ -18,9 +18,18 @@ AnyPS5's `TechnicalDebt.md`.
 
 ## CPU front end (AArch64)
 
-- SIMD/FP, exclusives (LDXR/STXR), acquire/release loads and stores, LSE atomics, DC/IC cache
-  maintenance and SYS instructions decode as unknown and trap when reached
-  ([decode.rs](../../crates/a64/src/decode.rs)). [correctness]
+- SIMD/FP, DC/IC cache maintenance, SYS instructions and the RCpc unscaled forms (LDAPUR, STLUR)
+  decode as unknown and trap when reached ([decode.rs](../../crates/a64/src/decode.rs)). [correctness]
+- Store-exclusive is a compare-and-exchange against the value the load-exclusive saw (as in QEMU):
+  a store of the same value by another thread in between goes unnoticed, and the monitor is not
+  cleared by SVCs ([lift.rs](../../crates/a64/src/lift.rs) `store_exclusive`). [correctness]
+- Plain guest loads and stores are non-atomic LLVM accesses. Racy guest code that relies on plain
+  LDR/STR (C relaxed atomics, volatile flags) may be miscompiled, e.g. a load hoisted out of a spin
+  loop ([llvm/lib.rs](../../crates/llvm/src/lib.rs)). [correctness]
+- Misaligned atomic accesses fault on Arm and are fatal in the interpreter, but lifted code
+  performs them (as split locked accesses on x86-64). [correctness]
+- Every barrier (DMB, DSB, ISB) is a sequentially consistent fence, whatever its domain and type.
+  [perf]
 - Jump tables are resolved only when the `br` target is computable from the function's own code
   with a constant compare-and-branch bound on the index (`b.hi`/`b.ls`/`b.hs`/`b.lo`). Other
   computed branches (bounds from `and` masks, tables built at run time, `br` through a register
@@ -50,8 +59,12 @@ AnyPS5's `TechnicalDebt.md`.
 
 - POSIX only (`mmap`, `MAP_FIXED_NOREPLACE`, `clock_gettime`): no Windows platform layer yet
   ([rt.c](../../runtime/rt.c)). [portability]
-- One guest thread: the context is a static in `main`; nothing is thread-safe
-  ([rt.c](../../runtime/rt.c)). [correctness]
+- Guest thread exit longjmps to the thread's start, skipping the lifted and interpreted frames:
+  the interpreter's per-call allocations on that stack leak, and skipping Rust frames is formally
+  undefined behaviour ([rt.c](../../runtime/rt.c) `rt_thread_exit`). [correctness]
+- Spawned guest threads get a fixed 64 MiB host stack, which bounds guest recursion depth. [correctness]
+- The interpreter performs every atomic access as sequentially consistent
+  ([rt/lib.rs](../../crates/rt/src/lib.rs)). [perf]
 - The interpreter fallback lifts from the image file, not from guest memory: code written or
   patched at run time is not seen ([rt/lib.rs](../../crates/rt/src/lib.rs)). [correctness]
 - The interpreter fallback always uses the AArch64 front end; the runtime has no notion of the
@@ -67,8 +80,11 @@ AnyPS5's `TechnicalDebt.md`.
 
 ## Source pack: a64-linux-test
 
-- Syscalls: `write`, `exit`, `exit_group` only; anything else is fatal
+- Syscalls: `write`, `exit`, `exit_group`, `set_tid_address`, `futex` (wait and wake),
+  `sched_yield`, `gettid`, and `clone` for threads only; anything else is fatal
   ([linux.c](../../packs/source/a64-linux-test/runtime/linux.c)). [correctness]
+- `exit` on the main thread ends the process even while other threads run; thread ids are the
+  pack's own (1000 up), not the host's. [correctness]
 - The initial stack has argc 0, no argv, no environment and no auxv entries. [correctness]
 
 ## Builder

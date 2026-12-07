@@ -1,7 +1,7 @@
 //! AArch64 to GIR, one function at a time.
 
 use crate::decode::*;
-use gir::{BinOp, BlockId, Builder, Function, Loc, Pred, Term, Ty, UnOp, Val};
+use gir::{BinOp, BlockId, Builder, Function, Loc, Ord, Pred, RmwOp, Term, Ty, UnOp, Val};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Where the lifter reads instruction words from.
@@ -146,6 +146,24 @@ struct Lifter<'a> {
     b: Builder,
     ids: &'a BTreeMap<u64, BlockId>,
     tables: &'a BTreeMap<u64, Vec<u64>>,
+}
+
+fn atomic_ord(acq: bool, rel: bool) -> Ord {
+    match (acq, rel) {
+        (true, true) => Ord::SeqCst,
+        (true, false) => Ord::Acquire,
+        (false, true) => Ord::Release,
+        (false, false) => Ord::Relaxed,
+    }
+}
+
+/// The second register of an even-numbered pair (CASP); X30's partner is XZR.
+fn next_reg(r: Reg) -> Reg {
+    match r {
+        Reg::X(30) => Reg::Zr,
+        Reg::X(n) => Reg::X(n + 1),
+        _ => unreachable!("CASP register pairs are even-numbered"),
+    }
 }
 
 fn width(sf: bool) -> Ty {
@@ -329,6 +347,63 @@ impl Lifter<'_> {
         self.b.store(addr, v);
     }
 
+    /// Two registers' low `size` bytes as one value, the first at the lower address.
+    fn pair_val(&mut self, lo: Reg, hi: Reg, size: u32) -> Val {
+        let (e, w) = (Ty::from_bytes(size), Ty::from_bytes(2 * size));
+        let l = self.read(lo, true);
+        let l = self.b.trunc(l, e);
+        let l = self.b.zext(l, w);
+        let h = self.read(hi, true);
+        let h = self.b.trunc(h, e);
+        let h = self.b.zext(h, w);
+        let h = self.b.bin_k(BinOp::Shl, h, size as u128 * 8);
+        self.b.or(l, h)
+    }
+
+    fn write_pair(&mut self, lo: Reg, hi: Reg, v: Val, size: u32) {
+        let e = Ty::from_bytes(size);
+        let l = self.b.trunc(v, e);
+        let h = self.b.bin_k(BinOp::Lshr, v, size as u128 * 8);
+        let h = self.b.trunc(h, e);
+        self.write(lo, l);
+        self.write(hi, h);
+    }
+
+    fn clear_monitor(&mut self) {
+        let none = self.k(Ty::I64, u64::MAX as u128);
+        self.b.set(Loc::ExclAddr, none);
+    }
+
+    /// STXR / STXP: the store happens only if the monitor holds this address and memory still holds
+    /// the value the load-exclusive saw (a compare-and-exchange, so an intervening store of the same
+    /// value goes unnoticed, as in QEMU). Status 0 on success, 1 on failure; the monitor is cleared.
+    fn store_exclusive(&mut self, pc: u64, rel: bool, rs: Reg, addr: Val, v: Val) {
+        let ea = self.b.get(Loc::ExclAddr);
+        let same = self.b.cmp(Pred::Eq, addr, ea);
+        let try_b = self.b.f.add_block(pc);
+        let fail_b = self.b.f.add_block(pc);
+        let cont = self.b.f.add_block(pc);
+        self.b.terminate(Term::CondBr(same, try_b, fail_b));
+
+        self.b.switch_to(try_b);
+        let ev = self.b.get(Loc::ExclVal);
+        let exp = self.b.trunc(ev, self.b.ty(v));
+        let old = self.b.cmpxchg(addr, exp, v, if rel { Ord::SeqCst } else { Ord::Relaxed });
+        let ok = self.b.cmp(Pred::Eq, old, exp);
+        let (zero, one) = (self.k(Ty::I32, 0), self.k(Ty::I32, 1));
+        let st = self.b.select(ok, zero, one);
+        self.write(rs, st);
+        self.b.terminate(Term::Br(cont));
+
+        self.b.switch_to(fail_b);
+        let one = self.k(Ty::I32, 1);
+        self.write(rs, one);
+        self.b.terminate(Term::Br(cont));
+
+        self.b.switch_to(cont);
+        self.clear_monitor();
+    }
+
     fn insn(&mut self, pc: u64, k: &Kind) {
         match *k {
             Kind::Adr { rd, target } => {
@@ -502,6 +577,96 @@ impl Lifter<'_> {
                 if let Some((base, nv)) = wb {
                     self.write(base, nv);
                 }
+            }
+            Kind::LoadEx { size, acq, rt, rt2, rn } => {
+                let a = self.read(rn, true);
+                let v = match rt2 {
+                    None => {
+                        let ord = if acq { Ord::SeqCst } else { Ord::Relaxed };
+                        let v = self.b.atomic_load(Ty::from_bytes(size), a, ord);
+                        let x = self.b.zext(v, Ty::I64);
+                        self.write(rt, x);
+                        v
+                    }
+                    Some(rt2) => {
+                        // Not one atomic access: the store-exclusive's compare-and-exchange of the
+                        // whole pair rejects a torn read.
+                        let v = self.b.load(Ty::from_bytes(2 * size), a);
+                        if acq {
+                            self.b.fence();
+                        }
+                        self.write_pair(rt, rt2, v, size);
+                        v
+                    }
+                };
+                let v = self.b.zext(v, Ty::I128);
+                self.b.set(Loc::ExclVal, v);
+                self.b.set(Loc::ExclAddr, a);
+            }
+            Kind::StoreEx { size, rel, rs, rt, rt2, rn } => {
+                let a = self.read(rn, true);
+                let v = match rt2 {
+                    None => {
+                        let v = self.read(rt, true);
+                        self.b.trunc(v, Ty::from_bytes(size))
+                    }
+                    Some(rt2) => self.pair_val(rt, rt2, size),
+                };
+                self.store_exclusive(pc, rel, rs, a, v);
+            }
+            Kind::Clrex => self.clear_monitor(),
+            Kind::LoadAcq { size, rcpc, rt, rn } => {
+                let a = self.read(rn, true);
+                // LDAR is RCsc: ordered after an earlier STLR, which C++ acquire does not give.
+                let v = self.b.atomic_load(Ty::from_bytes(size), a, if rcpc { Ord::Acquire } else { Ord::SeqCst });
+                let v = self.b.zext(v, Ty::I64);
+                self.write(rt, v);
+            }
+            Kind::StoreRel { size, rt, rn } => {
+                let a = self.read(rn, true);
+                let v = self.read(rt, true);
+                let v = self.b.trunc(v, Ty::from_bytes(size));
+                self.b.atomic_store(a, v, Ord::SeqCst);
+            }
+            Kind::Cas { size, pair, acq, rel, rs, rt, rn } => {
+                let a = self.read(rn, true);
+                let ord = atomic_ord(acq, rel);
+                if pair {
+                    let (rs2, rt2) = (next_reg(rs), next_reg(rt));
+                    let exp = self.pair_val(rs, rs2, size);
+                    let new = self.pair_val(rt, rt2, size);
+                    let old = self.b.cmpxchg(a, exp, new, ord);
+                    self.write_pair(rs, rs2, old, size);
+                } else {
+                    let ty = Ty::from_bytes(size);
+                    let exp = self.read(rs, true);
+                    let exp = self.b.trunc(exp, ty);
+                    let new = self.read(rt, true);
+                    let new = self.b.trunc(new, ty);
+                    let old = self.b.cmpxchg(a, exp, new, ord);
+                    self.write(rs, old);
+                }
+            }
+            Kind::Atomic { size, op, acq, rel, rs, rt, rn } => {
+                let a = self.read(rn, true);
+                let v = self.read(rs, true);
+                let mut v = self.b.trunc(v, Ty::from_bytes(size));
+                let op = match op {
+                    AtomOp::Add => RmwOp::Add,
+                    AtomOp::Clr => {
+                        v = self.b.not(v);
+                        RmwOp::And
+                    }
+                    AtomOp::Eor => RmwOp::Xor,
+                    AtomOp::Set => RmwOp::Or,
+                    AtomOp::Smax => RmwOp::Smax,
+                    AtomOp::Smin => RmwOp::Smin,
+                    AtomOp::Umax => RmwOp::Umax,
+                    AtomOp::Umin => RmwOp::Umin,
+                    AtomOp::Swp => RmwOp::Xchg,
+                };
+                let old = self.b.rmw(op, a, v, atomic_ord(acq, rel));
+                self.write(rt, old);
             }
             Kind::Pair { load, size, ext, rt, rt2, base, off, mode } => {
                 let (a, wb) = self.address(&Addr::Imm { base, off, mode });

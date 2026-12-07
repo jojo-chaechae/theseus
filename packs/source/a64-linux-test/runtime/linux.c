@@ -4,7 +4,78 @@
 #include "theseus/rt.h"
 
 #include <errno.h>
+#include <linux/futex.h>
+#include <sched.h>
+#include <stdlib.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+// Per guest thread. Thread ids are our own, not the host's: the parent needs the child's id before
+// the child runs (CLONE_PARENT_SETTID).
+typedef struct {
+    int32_t tid;
+    uint64_t clear_ctid; // CLONE_CHILD_CLEARTID / set_tid_address
+} LinuxThread;
+
+static LinuxThread main_thread = {1000, 0};
+static int32_t next_tid = 1001;
+
+static LinuxThread *me(void) {
+    LinuxThread *t = rt_thread_data();
+    return t ? t : &main_thread;
+}
+
+enum {
+    L_CLONE_VM = 0x100,
+    L_CLONE_FS = 0x200,
+    L_CLONE_FILES = 0x400,
+    L_CLONE_SIGHAND = 0x800,
+    L_CLONE_THREAD = 0x10000,
+    L_CLONE_SYSVSEM = 0x40000,
+    L_CLONE_SETTLS = 0x80000,
+    L_CLONE_PARENT_SETTID = 0x100000,
+    L_CLONE_CHILD_CLEARTID = 0x200000,
+    L_CLONE_CHILD_SETTID = 0x1000000,
+};
+
+// clone(flags, newsp, parent_tid, tls, child_tid): threads only. The child continues after the
+// SVC with x0 = 0, which is never a function start, so it starts in the interpreter until a build
+// takes the logged address as a root.
+static uint64_t sys_clone(ThCtx *c) {
+    uint64_t flags = c->x[0];
+    const uint64_t need = L_CLONE_VM | L_CLONE_SIGHAND | L_CLONE_THREAD;
+    const uint64_t known = need | L_CLONE_FS | L_CLONE_FILES | L_CLONE_SYSVSEM | L_CLONE_SETTLS |
+                           L_CLONE_PARENT_SETTID | L_CLONE_CHILD_CLEARTID | L_CLONE_CHILD_SETTID;
+    if ((flags & need) != need || (flags & ~known))
+        rt_fatal("a64-linux-test: clone flags %#llx: only threads are supported",
+                 (unsigned long long)flags);
+    LinuxThread *t = malloc(sizeof *t);
+    if (!t) rt_fatal("out of memory in clone");
+    t->tid = __atomic_fetch_add(&next_tid, 1, __ATOMIC_RELAXED);
+    t->clear_ctid = flags & L_CLONE_CHILD_CLEARTID ? c->x[4] : 0;
+    if (flags & L_CLONE_PARENT_SETTID) *(int32_t *)c->x[2] = t->tid;
+    if (flags & L_CLONE_CHILD_SETTID) *(int32_t *)c->x[4] = t->tid;
+    ThCtx child = *c;
+    child.x[0] = 0;
+    if (c->x[1]) child.sp = c->x[1];
+    if (flags & L_CLONE_SETTLS) child.tpidr = c->x[3];
+    child.pc = c->pc + 4;
+    rt_thread_spawn(&child, t);
+    return (uint64_t)t->tid;
+}
+
+static _Noreturn void thread_exit(int code) {
+    LinuxThread *t = rt_thread_data();
+    if (!t) _exit(code); // the main thread: see docs/dev/debt.md
+    if (t->clear_ctid) {
+        __atomic_store_n((int32_t *)t->clear_ctid, 0, __ATOMIC_SEQ_CST);
+        syscall(SYS_futex, (int32_t *)t->clear_ctid, FUTEX_WAKE, 1, NULL, NULL, 0);
+    }
+    free(t);
+    rt_thread_exit();
+}
+
+static uint64_t ret(long r) { return r < 0 ? (uint64_t)(int64_t)-errno : (uint64_t)r; }
 
 void plat_start(ThCtx *c, uint64_t stack_top) {
     // Linux's initial stack: argc, argv[] NULL, envp[] NULL, auxv AT_NULL.
@@ -23,8 +94,29 @@ void plat_svc(ThCtx *c, uint32_t imm) {
         return;
     }
     case 93: // exit
+        thread_exit((int)c->x[0]);
     case 94: // exit_group
         _exit((int)c->x[0]);
+    case 96: // set_tid_address
+        me()->clear_ctid = c->x[0];
+        c->x[0] = (uint64_t)me()->tid;
+        return;
+    case 98: { // futex: guest addresses are host addresses, and the timespec layout is the same
+        int cmd = (int)c->x[1] & ~(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+        if (cmd != FUTEX_WAIT && cmd != FUTEX_WAKE && cmd != FUTEX_WAIT_BITSET && cmd != FUTEX_WAKE_BITSET)
+            rt_fatal("a64-linux-test: futex op %#llx", (unsigned long long)c->x[1]);
+        c->x[0] = ret(syscall(SYS_futex, c->x[0], c->x[1], c->x[2], c->x[3], c->x[4], c->x[5]));
+        return;
+    }
+    case 124: // sched_yield
+        c->x[0] = ret(sched_yield());
+        return;
+    case 178: // gettid
+        c->x[0] = (uint64_t)me()->tid;
+        return;
+    case 220: // clone
+        c->x[0] = sys_clone(c);
+        return;
     }
     rt_fatal("a64-linux-test: unsupported syscall %llu at %#llx", (unsigned long long)c->x[8],
              (unsigned long long)c->pc);

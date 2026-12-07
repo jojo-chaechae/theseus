@@ -251,12 +251,13 @@ fn build(args: &[String]) -> Result<(), String> {
     let rt = runtime_dir();
     let plat = platform_runtime();
     let mut cmd = Command::new(a.value("--cc").unwrap_or("clang"));
-    cmd.arg(format!("-{}", a.value("--opt").unwrap_or("O2")))
-        .arg("-g")
-        .arg("-Wno-override-module")
-        .arg("-I")
-        .arg(rt.join("include"))
-        .arg(&ll_path);
+    cmd.arg(format!("-{}", a.value("--opt").unwrap_or("O2"))).arg("-g").arg("-Wno-override-module");
+    // 16-byte compare-and-exchange (CASP, STXP) inline instead of a libatomic call. The target is
+    // the build host for now.
+    if cfg!(target_arch = "x86_64") {
+        cmd.arg("-mcx16");
+    }
+    cmd.arg("-I").arg(rt.join("include")).arg(&ll_path);
     cmd.args(c_sources(&rt)?);
     cmd.args(c_sources(&plat)?);
     cmd.arg(rtlib()?);

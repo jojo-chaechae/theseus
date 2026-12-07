@@ -4,6 +4,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -95,9 +97,64 @@ void rt_syswrite(ThCtx *c, uint32_t reg, uint64_t v) {
     rt_fatal("write of unsupported system register %#x", reg);
 }
 
+void rt_cas16(void *p, uint64_t *expected, const uint64_t *desired) {
+    unsigned __int128 e = (unsigned __int128)expected[1] << 64 | expected[0];
+    unsigned __int128 d = (unsigned __int128)desired[1] << 64 | desired[0];
+    __atomic_compare_exchange_n((unsigned __int128 *)p, &e, d, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    expected[0] = (uint64_t)e, expected[1] = (uint64_t)(e >> 64);
+}
+
 _Noreturn void rt_trap(ThCtx *c, uint64_t pc, const char *why) {
     c->pc = pc;
     rt_fatal("guest trap at %#llx: %s", (unsigned long long)pc, why);
+}
+
+// ---- threads -----------------------------------------------------------------------------
+
+typedef struct {
+    ThCtx ctx;
+    void *data;
+    jmp_buf exit;
+} ThThread;
+
+static __thread ThThread *th_self;
+
+static void *thread_main(void *arg) {
+    ThThread *t = arg;
+    th_self = t;
+    if (setjmp(t->exit) == 0) {
+        uint64_t entry = t->ctx.pc;
+        rt_lookup(&t->ctx, entry)(&t->ctx);
+        rt_fatal("guest thread started at %#llx returned from its entry", (unsigned long long)entry);
+    }
+    free(t);
+    return NULL;
+}
+
+void rt_thread_spawn(const ThCtx *init, void *data) {
+    ThThread *t = calloc(1, sizeof *t);
+    if (!t) rt_fatal("out of memory starting a guest thread");
+    t->ctx = *init;
+    t->ctx.excl_addr = ~0ull;
+    t->data = data;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    // Guest calls are host calls, so guest recursion runs on this stack.
+    pthread_attr_setstacksize(&a, 64u << 20);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    int e = pthread_create(&th, &a, thread_main, t);
+    pthread_attr_destroy(&a);
+    if (e) rt_fatal("cannot start a host thread: %s", strerror(e));
+}
+
+void *rt_thread_data(void) { return th_self ? th_self->data : NULL; }
+
+_Noreturn void rt_thread_exit(void) {
+    if (!th_self) rt_fatal("rt_thread_exit on the main guest thread");
+    // Skips the lifted and interpreted frames of this thread; none of them own anything that
+    // must be released except the interpreter's (see docs/dev/debt.md).
+    longjmp(th_self->exit, 1);
 }
 
 // ---- guest image -------------------------------------------------------------------------
@@ -196,6 +253,7 @@ int main(int argc, char **argv) {
     rt_interp_init(path, miss_log, theseus_fn_table, theseus_fn_count);
 
     static ThCtx ctx;
+    ctx.excl_addr = ~0ull;
     size_t stack_size = 8u << 20;
     void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (stack == MAP_FAILED) rt_fatal("cannot allocate the guest stack");

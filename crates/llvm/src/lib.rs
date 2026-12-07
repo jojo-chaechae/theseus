@@ -8,7 +8,7 @@
 //! The context layout must match `runtime/include/theseus/rt.h`.
 
 use gir::abi::{OFF_TPIDR, OFF_TPIDRRO, SYS_TPIDR_EL0, SYS_TPIDRRO_EL0, loc_off};
-use gir::{BinOp, Cast, Function, Loc, Op, Pred, Term, Ty, UnOp, Val};
+use gir::{BinOp, Cast, Function, Loc, Op, Ord, Pred, RmwOp, Term, Ty, UnOp, Val};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
@@ -24,6 +24,30 @@ pub struct ModuleMeta {
 
 fn loc_name(l: Loc) -> String {
     l.to_string()
+}
+
+fn ord(o: Ord) -> &'static str {
+    match o {
+        Ord::Relaxed => "monotonic",
+        Ord::Acquire => "acquire",
+        Ord::Release => "release",
+        Ord::AcqRel => "acq_rel",
+        Ord::SeqCst => "seq_cst",
+    }
+}
+
+/// The strongest ordering LLVM allows for the failure side of a cmpxchg with this success order.
+fn fail_ord(o: Ord) -> &'static str {
+    match o {
+        Ord::Relaxed | Ord::Release => "monotonic",
+        Ord::Acquire | Ord::AcqRel => "acquire",
+        Ord::SeqCst => "seq_cst",
+    }
+}
+
+/// Context fields: flags are bytes, everything else 8-byte aligned (the i128 monitor value too).
+fn ctx_align(ty: Ty) -> u32 {
+    if ty == Ty::I1 { 1 } else { 8 }
 }
 
 fn lit(ty: Ty, v: u128) -> String {
@@ -156,14 +180,15 @@ impl<'a> FnEmit<'a> {
         for l in self.locs.clone() {
             let n = loc_name(l);
             let t = self.t();
-            if l.ty() == Ty::I1 {
+            let ty = l.ty();
+            if ty == Ty::I1 {
                 self.line(format!("{t} = load i1, ptr %l.{n}"));
                 let t2 = self.t();
                 self.line(format!("{t2} = zext i1 {t} to i8"));
                 self.line(format!("store i8 {t2}, ptr %p.{n}"));
             } else {
-                self.line(format!("{t} = load i64, ptr %l.{n}"));
-                self.line(format!("store i64 {t}, ptr %p.{n}"));
+                self.line(format!("{t} = load {ty}, ptr %l.{n}"));
+                self.line(format!("store {ty} {t}, ptr %p.{n}, align {}", ctx_align(ty)));
             }
         }
     }
@@ -172,16 +197,24 @@ impl<'a> FnEmit<'a> {
         for l in self.locs.clone() {
             let n = loc_name(l);
             let t = self.t();
-            if l.ty() == Ty::I1 {
+            let ty = l.ty();
+            if ty == Ty::I1 {
                 self.line(format!("{t} = load i8, ptr %p.{n}"));
                 let t2 = self.t();
                 self.line(format!("{t2} = icmp ne i8 {t}, 0"));
                 self.line(format!("store i1 {t2}, ptr %l.{n}"));
             } else {
-                self.line(format!("{t} = load i64, ptr %p.{n}"));
-                self.line(format!("store i64 {t}, ptr %l.{n}"));
+                self.line(format!("{t} = load {ty}, ptr %p.{n}, align {}", ctx_align(ty)));
+                self.line(format!("store {ty} {t}, ptr %l.{n}"));
             }
         }
+    }
+
+    fn ptr(&mut self, a: Val) -> String {
+        let p = self.t();
+        let s = format!("{p} = inttoptr i64 {} to ptr", self.v(a));
+        self.line(s);
+        p
     }
 
     fn call_target(&mut self, addr: u64, tail: bool) {
@@ -344,6 +377,52 @@ impl<'a> FnEmit<'a> {
                 self.line(s);
                 let s = format!("store {ty} {}, ptr {p}, align 1", self.v(*v));
                 self.line(s);
+            }
+            Op::AtomicLoad(a, o) => {
+                assert!(!matches!(o, Ord::Release | Ord::AcqRel), "atomic load with {o:?}");
+                let ty = self.f.ty(dst.unwrap());
+                let p = self.ptr(*a);
+                self.line(format!("{d} = load atomic {ty}, ptr {p} {}, align {}", ord(*o), ty.bits() / 8));
+            }
+            Op::AtomicStore(a, v, o) => {
+                assert!(!matches!(o, Ord::Acquire | Ord::AcqRel), "atomic store with {o:?}");
+                let ty = self.ty(*v);
+                let p = self.ptr(*a);
+                let s = format!("store atomic {ty} {}, ptr {p} {}, align {}", self.v(*v), ord(*o), ty.bits() / 8);
+                self.line(s);
+            }
+            Op::Rmw(op, a, v, o) => {
+                let ty = self.ty(*v);
+                let name = match op {
+                    RmwOp::Xchg => "xchg",
+                    RmwOp::Add => "add",
+                    RmwOp::And => "and",
+                    RmwOp::Or => "or",
+                    RmwOp::Xor => "xor",
+                    RmwOp::Smax => "max",
+                    RmwOp::Smin => "min",
+                    RmwOp::Umax => "umax",
+                    RmwOp::Umin => "umin",
+                };
+                let p = self.ptr(*a);
+                let s =
+                    format!("{d} = atomicrmw {name} ptr {p}, {ty} {} {}, align {}", self.v(*v), ord(*o), ty.bits() / 8);
+                self.line(s);
+            }
+            Op::Cmpxchg(a, e, n, o) => {
+                let ty = self.ty(*e);
+                let p = self.ptr(*a);
+                let pair = self.t();
+                let s = format!(
+                    "{pair} = cmpxchg ptr {p}, {ty} {}, {ty} {} {} {}, align {}",
+                    self.v(*e),
+                    self.v(*n),
+                    ord(*o),
+                    fail_ord(*o),
+                    ty.bits() / 8
+                );
+                self.line(s);
+                self.line(format!("{d} = extractvalue {{ {ty}, i1 }} {pair}, 0"));
             }
             Op::Fence => self.line("fence seq_cst"),
             Op::Call(t) => {

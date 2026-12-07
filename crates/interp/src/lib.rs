@@ -5,15 +5,23 @@
 //! Everything outside the function (guest state, memory, calls, supervisor calls, system
 //! registers, traps) goes through a [`Host`].
 
-use gir::{BinOp, Cast, Function, Loc, Op, Pred, Term, Ty, UnOp};
+use gir::{BinOp, Cast, Function, Loc, Op, Ord, Pred, RmwOp, Term, Ty, UnOp};
 
 pub trait Host {
     /// A guest location; flags are 0 or 1.
-    fn get(&mut self, l: Loc) -> u64;
-    fn set(&mut self, l: Loc, v: u64);
+    fn get(&mut self, l: Loc) -> u128;
+    fn set(&mut self, l: Loc, v: u128);
     /// Little-endian load of `size` (1 to 16) bytes at a guest address.
     fn load(&mut self, addr: u64, size: u32) -> u128;
     fn store(&mut self, addr: u64, size: u32, v: u128);
+    /// Atomic accesses of `size` (1 to 8; 16 for `cmpxchg`) bytes at an aligned address. A host
+    /// may implement any order with a stronger one.
+    fn atomic_load(&mut self, addr: u64, size: u32, ord: Ord) -> u128;
+    fn atomic_store(&mut self, addr: u64, size: u32, v: u128, ord: Ord);
+    /// Atomically replace the value `old` with `op(old, v)` (computed by [`rmw_apply`]); returns `old`.
+    fn rmw(&mut self, op: RmwOp, addr: u64, size: u32, v: u128, ord: Ord) -> u128;
+    /// Atomically store `new` if memory holds `expected`; returns what memory held.
+    fn cmpxchg(&mut self, addr: u64, size: u32, expected: u128, new: u128, ord: Ord) -> u128;
     fn fence(&mut self);
     /// Call the guest function at `target` and return when it returns.
     fn call(&mut self, target: u64);
@@ -41,6 +49,33 @@ fn fshr(a: u128, b: u128, c: u128, ty: Ty) -> u128 {
     let w = ty.bits();
     let s = (c % w as u128) as u32;
     if s == 0 { b } else { ((b >> s) | (a << (w - s))) & ty.mask() }
+}
+
+/// The new value of an atomic read-modify-write at type `ty`.
+pub fn rmw_apply(op: RmwOp, old: u128, v: u128, ty: Ty) -> u128 {
+    match op {
+        RmwOp::Xchg => v,
+        RmwOp::Add => old.wrapping_add(v) & ty.mask(),
+        RmwOp::And => old & v,
+        RmwOp::Or => old | v,
+        RmwOp::Xor => old ^ v,
+        RmwOp::Smax => {
+            if sext(old, ty) >= sext(v, ty) {
+                old
+            } else {
+                v
+            }
+        }
+        RmwOp::Smin => {
+            if sext(old, ty) <= sext(v, ty) {
+                old
+            } else {
+                v
+            }
+        }
+        RmwOp::Umax => old.max(v),
+        RmwOp::Umin => old.min(v),
+    }
 }
 
 fn bin(op: BinOp, a: u128, b: u128, ty: Ty) -> u128 {
@@ -114,9 +149,9 @@ pub fn run(f: &Function, h: &mut dyn Host) -> Exit {
         for inst in &b.insts {
             let r = match &inst.op {
                 Op::Const(k) => *k,
-                Op::Get(l) => h.get(*l) as u128,
+                Op::Get(l) => h.get(*l),
                 Op::Set(l, x) => {
-                    h.set(*l, v[x.0 as usize] as u64);
+                    h.set(*l, v[x.0 as usize]);
                     continue;
                 }
                 Op::Bin(op, a, b) => bin(*op, v[a.0 as usize], v[b.0 as usize], f.ty(*a)),
@@ -147,6 +182,20 @@ pub fn run(f: &Function, h: &mut dyn Host) -> Exit {
                     let ty = f.ty(*x);
                     h.store(v[a.0 as usize] as u64, ty.bits().div_ceil(8), v[x.0 as usize]);
                     continue;
+                }
+                Op::AtomicLoad(a, o) => {
+                    let ty = f.ty(inst.dst.expect("load without a result"));
+                    h.atomic_load(v[a.0 as usize] as u64, ty.bits() / 8, *o)
+                }
+                Op::AtomicStore(a, x, o) => {
+                    let ty = f.ty(*x);
+                    h.atomic_store(v[a.0 as usize] as u64, ty.bits() / 8, v[x.0 as usize], *o);
+                    continue;
+                }
+                Op::Rmw(op, a, x, o) => h.rmw(*op, v[a.0 as usize] as u64, f.ty(*x).bits() / 8, v[x.0 as usize], *o),
+                Op::Cmpxchg(a, e, n, o) => {
+                    let size = f.ty(*e).bits() / 8;
+                    h.cmpxchg(v[a.0 as usize] as u64, size, v[e.0 as usize], v[n.0 as usize], *o)
                 }
                 Op::Fence => {
                     h.fence();
@@ -214,11 +263,29 @@ mod tests {
     }
 
     impl Host for Mock {
-        fn get(&mut self, l: Loc) -> u64 {
+        fn get(&mut self, l: Loc) -> u128 {
             self.ctx.get(l)
         }
-        fn set(&mut self, l: Loc, v: u64) {
+        fn set(&mut self, l: Loc, v: u128) {
             self.ctx.set(l, v)
+        }
+        fn atomic_load(&mut self, addr: u64, size: u32, _: Ord) -> u128 {
+            self.load(addr, size)
+        }
+        fn atomic_store(&mut self, addr: u64, size: u32, v: u128, _: Ord) {
+            self.store(addr, size, v)
+        }
+        fn rmw(&mut self, op: RmwOp, addr: u64, size: u32, v: u128, _: Ord) -> u128 {
+            let old = self.load(addr, size);
+            self.store(addr, size, rmw_apply(op, old, v, Ty::from_bytes(size)));
+            old
+        }
+        fn cmpxchg(&mut self, addr: u64, size: u32, expected: u128, new: u128, _: Ord) -> u128 {
+            let old = self.load(addr, size);
+            if old == expected {
+                self.store(addr, size, new);
+            }
+            old
         }
         fn load(&mut self, addr: u64, size: u32) -> u128 {
             (0..size as u64).map(|i| (*self.mem.get(&(addr + i)).unwrap_or(&0) as u128) << (8 * i)).sum()
@@ -260,6 +327,10 @@ mod tests {
         assert_eq!(fshr(0xdead, 0xbeef, 32, t32), 0xbeef);
         assert!(cmp(Pred::Slt, 0xff, 0x01, Ty::I8));
         assert!(!cmp(Pred::Ult, 0xff, 0x01, Ty::I8));
+        assert_eq!(rmw_apply(RmwOp::Smax, 0xff, 0x01, Ty::I8), 0x01);
+        assert_eq!(rmw_apply(RmwOp::Umax, 0xff, 0x01, Ty::I8), 0xff);
+        assert_eq!(rmw_apply(RmwOp::Smin, 0x8000, 0x7fff, Ty::I16), 0x8000);
+        assert_eq!(rmw_apply(RmwOp::Add, 0xff, 0x02, Ty::I8), 0x01);
     }
 
     /// x0 = sum of 1..=x0 with a loop, store it at x1, call 0x1000, return.

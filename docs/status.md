@@ -10,6 +10,15 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   division with Arm semantics, bit and byte reversal, loads and stores (all addressing modes,
   pairs, sign extension), direct, indirect and tail calls, conditional branches, SVC, MRS/MSR of
   NZCV and TPIDR, barriers. PAC branch forms treated as the identity.
+- Exclusives (LDXR/STXR and pairs, CLREX) through a per-thread monitor in the context and a
+  compare-and-exchange; LDAR/STLR as sequentially consistent accesses, LDAPR as acquire; LSE CAS,
+  CASP, SWP and LDADD..LDUMIN with their orderings. GIR has atomic load/store, read-modify-write and
+  compare-and-exchange with an explicit memory order; 16-byte compare-and-exchange inline
+  (`cmpxchg16b`).
+- Threads: the core runtime runs each guest thread on its own host thread with its own context
+  (`rt_thread_spawn`, `rt_thread_exit`); the test pack implements `clone` (threads),
+  `set_tid_address`, `futex`, `gettid`, `sched_yield`. A cloned thread's first instruction starts
+  in the interpreter and is logged like any other miss.
 - Function discovery: entry, symbols, call targets to a fixed point; branches to other function
   starts are tail calls, fall-through into another function is a tail call.
 - Jump tables: a forward dataflow over each function's discovered code evaluates `br` targets for
@@ -25,15 +34,15 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   for indirect calls (`rt_lookup`).
 - Runtime: maps the original image's segments at their own addresses, guest stack, traps with the
   guest pc.
-- Source pack `a64-linux-test` and `tools/difftest.py`: 5 test programs x 5 optimization levels x
-  3 build modes (lifted with no misses allowed; interpreter only; symbols stripped, then rebuilt
-  from the miss log with no misses left), 75/75 matching qemu-aarch64 (stdout and exit code).
-  Jump tables enabled.
+- Source pack `a64-linux-test` and `tools/difftest.py`: 7 test programs (2 of them also built with
+  LSE, armv8.1-a) x 5 optimization levels x 3 build modes (lifted with no misses allowed; interpreter
+  only; symbols stripped, then rebuilt from the miss log with no misses left), 135/135 matching
+  qemu-aarch64 (stdout and exit code). Jump tables enabled.
 
 ## Next: 0.2.0 (AArch64 front end complete for user code)
 
 1. ~~Jump tables~~ (done).
 2. ~~Runtime fallback for code discovery missed~~ (done).
-3. Exclusives, acquire/release, LSE atomics; threads in the test pack (`clone`, futex).
+3. ~~Exclusives, acquire/release, LSE atomics; threads in the test pack~~ (done).
 4. SIMD and floating point (GIR vector and FP types with explicit FP mode).
 5. ABI-aware state sync: flags dead at calls and returns, AAPCS64 callee-saved registers trusted.

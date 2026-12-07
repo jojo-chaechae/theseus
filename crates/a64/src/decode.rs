@@ -1,8 +1,8 @@
 //! AArch64 instruction decoder: 32-bit words to [`Kind`], with register meanings resolved
 //! (register 31 as XZR or SP depending on the encoding) and PC-relative targets made absolute.
 //!
-//! Coverage: the A64 base integer instruction set user code uses. SIMD/FP, atomics and
-//! exclusives decode as `Unknown` for now.
+//! Coverage: the A64 base integer instruction set user code uses, with exclusives,
+//! acquire/release and LSE atomics. SIMD/FP decodes as `Unknown` for now.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reg {
@@ -150,6 +150,20 @@ pub enum Dp3Op {
     Umulh,
 }
 
+/// LSE atomic memory operations (LDADD .. LDUMIN, SWP).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomOp {
+    Add,
+    Clr,
+    Eor,
+    Set,
+    Smax,
+    Smin,
+    Umax,
+    Umin,
+    Swp,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Adr {
@@ -261,6 +275,57 @@ pub enum Kind {
         mode: IdxMode,
     },
     Prfm,
+    /// LDXR / LDAXR, and LDXP / LDAXP when `rt2` is set (`size` is per register).
+    LoadEx {
+        size: u32,
+        acq: bool,
+        rt: Reg,
+        rt2: Option<Reg>,
+        rn: Reg,
+    },
+    /// STXR / STLXR, and STXP / STLXP when `rt2` is set; `rs` receives the status.
+    StoreEx {
+        size: u32,
+        rel: bool,
+        rs: Reg,
+        rt: Reg,
+        rt2: Option<Reg>,
+        rn: Reg,
+    },
+    /// LDAR / LDLAR, or LDAPR (`rcpc`: acquire without the store-release ordering).
+    LoadAcq {
+        size: u32,
+        rcpc: bool,
+        rt: Reg,
+        rn: Reg,
+    },
+    /// STLR / STLLR.
+    StoreRel {
+        size: u32,
+        rt: Reg,
+        rn: Reg,
+    },
+    /// CAS, or CASP (`pair`: rs, rs+1 and rt, rt+1; `size` is per register).
+    Cas {
+        size: u32,
+        pair: bool,
+        acq: bool,
+        rel: bool,
+        rs: Reg,
+        rt: Reg,
+        rn: Reg,
+    },
+    /// LSE atomic: old value of [rn] into rt, op(old, rs) stored.
+    Atomic {
+        size: u32,
+        op: AtomOp,
+        acq: bool,
+        rel: bool,
+        rs: Reg,
+        rt: Reg,
+        rn: Reg,
+    },
+    Clrex,
 
     LogicReg {
         sf: bool,
@@ -544,6 +609,9 @@ fn branch_sys(pc: u64, w: u32) -> Kind {
     if w & 0xffff_f01f == 0xd503_201f {
         return Kind::Hint;
     }
+    if w & 0xffff_f0ff == 0xd503_305f {
+        return Kind::Clrex;
+    }
     if w & 0xffff_f01f == 0xd503_301f {
         return Kind::Barrier;
     }
@@ -711,10 +779,65 @@ fn ldst_int(size: u32, opc: u32, rt: Reg, addr: Addr) -> Kind {
     }
 }
 
+/// Load/store exclusive, load-acquire / store-release and compare-and-swap (bits 29:24 = 001000).
+fn ldst_excl(w: u32) -> Kind {
+    let size = 1u32 << bits(w, 31, 30);
+    let (o2, l, o1, o0) = (bit(w, 23), bit(w, 22), bit(w, 21), bit(w, 15));
+    let (rs_, rt2, rt) = (bits(w, 20, 16), bits(w, 14, 10), bits(w, 4, 0));
+    let rn = rs(bits(w, 9, 5));
+    match (o2, o1) {
+        (false, false) if l => Kind::LoadEx { size, acq: o0, rt: rz(rt), rt2: None, rn },
+        (false, false) => Kind::StoreEx { size, rel: o0, rs: rz(rs_), rt: rz(rt), rt2: None, rn },
+        (false, true) => {
+            let size = if bit(w, 30) { 8 } else { 4 };
+            if bit(w, 31) {
+                let rt2 = Some(rz(rt2));
+                if l {
+                    Kind::LoadEx { size, acq: o0, rt: rz(rt), rt2, rn }
+                } else {
+                    Kind::StoreEx { size, rel: o0, rs: rz(rs_), rt: rz(rt), rt2, rn }
+                }
+            } else if rt2 != 31 || rs_ & 1 == 1 || rt & 1 == 1 {
+                Kind::Unknown
+            } else {
+                Kind::Cas { size, pair: true, acq: l, rel: o0, rs: rz(rs_), rt: rz(rt), rn }
+            }
+        }
+        (true, false) if l => Kind::LoadAcq { size, rcpc: false, rt: rz(rt), rn },
+        (true, false) => Kind::StoreRel { size, rt: rz(rt), rn },
+        (true, true) if rt2 == 31 => Kind::Cas { size, pair: false, acq: l, rel: o0, rs: rz(rs_), rt: rz(rt), rn },
+        _ => Kind::Unknown,
+    }
+}
+
+/// LSE atomic memory operations and LDAPR (bits 29:24 = 111000, bit 21 set, bits 11:10 = 00).
+fn ldst_atomic(w: u32) -> Kind {
+    let size = 1u32 << bits(w, 31, 30);
+    let (acq, rel) = (bit(w, 23), bit(w, 22));
+    let (rs_, rt) = (bits(w, 20, 16), rz(bits(w, 4, 0)));
+    let rn = rs(bits(w, 9, 5));
+    let op = match (bit(w, 15), bits(w, 14, 12)) {
+        (false, opc) => {
+            [AtomOp::Add, AtomOp::Clr, AtomOp::Eor, AtomOp::Set, AtomOp::Smax, AtomOp::Smin, AtomOp::Umax, AtomOp::Umin]
+                [opc as usize]
+        }
+        (true, 0) => AtomOp::Swp,
+        (true, 4) if acq && !rel && rs_ == 31 => return Kind::LoadAcq { size, rcpc: true, rt, rn },
+        _ => return Kind::Unknown,
+    };
+    Kind::Atomic { size, op, acq, rel, rs: rz(rs_), rt, rn }
+}
+
 fn ldst(pc: u64, w: u32) -> Kind {
     let rt = bits(w, 4, 0);
     let rn = bits(w, 9, 5);
     let simd = bit(w, 26);
+    if w & 0x3f00_0000 == 0x0800_0000 {
+        return ldst_excl(w);
+    }
+    if w & 0x3f20_0c00 == 0x3820_0000 {
+        return ldst_atomic(w);
+    }
     if w & 0x3b00_0000 == 0x1800_0000 {
         if simd {
             return Kind::Unknown;
@@ -820,6 +943,48 @@ mod tests {
             decode(0, 0x910003fd),
             Kind::AddSubImm { sf: true, sub: false, setflags: false, rd: Reg::X(29), rn: Reg::Sp, imm: 0 }
         );
+        // ldaxr w8, [x0]; stlxr w9, w10, [x0]; ldxp x2, x3, [x1]; casal x4, x5, [sp]
+        assert_eq!(decode(0, 0x885ffc08), Kind::LoadEx { size: 4, acq: true, rt: Reg::X(8), rt2: None, rn: Reg::X(0) });
+        assert_eq!(
+            decode(0, 0x8809fc0a),
+            Kind::StoreEx { size: 4, rel: true, rs: Reg::X(9), rt: Reg::X(10), rt2: None, rn: Reg::X(0) }
+        );
+        assert_eq!(
+            decode(0, 0xc87f0c22),
+            Kind::LoadEx { size: 8, acq: false, rt: Reg::X(2), rt2: Some(Reg::X(3)), rn: Reg::X(1) }
+        );
+        assert_eq!(
+            decode(0, 0xc8e4ffe5),
+            Kind::Cas { size: 8, pair: false, acq: true, rel: true, rs: Reg::X(4), rt: Reg::X(5), rn: Reg::Sp }
+        );
+        // ldaddal w1, w2, [x0]; swpb w3, w4, [x5]; ldapr x6, [x7]; stlr x1, [x2]; clrex
+        assert_eq!(
+            decode(0, 0xb8e10002),
+            Kind::Atomic {
+                size: 4,
+                op: AtomOp::Add,
+                acq: true,
+                rel: true,
+                rs: Reg::X(1),
+                rt: Reg::X(2),
+                rn: Reg::X(0)
+            }
+        );
+        assert_eq!(
+            decode(0, 0x382380a4),
+            Kind::Atomic {
+                size: 1,
+                op: AtomOp::Swp,
+                acq: false,
+                rel: false,
+                rs: Reg::X(3),
+                rt: Reg::X(4),
+                rn: Reg::X(5)
+            }
+        );
+        assert_eq!(decode(0, 0xf8bfc0e6), Kind::LoadAcq { size: 8, rcpc: true, rt: Reg::X(6), rn: Reg::X(7) });
+        assert_eq!(decode(0, 0xc89ffc41), Kind::StoreRel { size: 8, rt: Reg::X(1), rn: Reg::X(2) });
+        assert_eq!(decode(0, 0xd503305f), Kind::Clrex);
         // cmp w0, #5 (subs wzr, w0, #5)
         assert_eq!(
             decode(0, 0x7100141f),
