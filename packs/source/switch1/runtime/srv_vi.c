@@ -1,8 +1,8 @@
 // "vi:u", "vi:s", "vi:m": the display. A title draws into buffers it hands to a layer's buffer
 // queue, an Android BufferQueue spoken to through binder parcels (IHOSBinderDriver). A display
 // thread ticks at 60 Hz: it signals the vsync events and takes the oldest queued buffer of each
-// layer as the one on screen, releasing the one before. Frames are not shown yet (no GPU), and
-// the fence a title queues a buffer with is not waited on.
+// layer as the one on screen, releasing the one before, and hands it to the display (rt/). Only
+// one layer's frames can be shown. The fence a title queues a buffer with is not waited on.
 #define _GNU_SOURCE // nanosleep
 #include "horizon.h"
 
@@ -58,11 +58,41 @@ static void release_slot(Layer *l, int s) {
     pthread_cond_broadcast(&vi.released);
 }
 
+// NvGraphicBuffer, as u32 words: the surface's fields.
+enum {
+    GB_WIDTH = 23,
+    GB_HEIGHT = 24,
+    GB_FORMAT = 25, // u64
+    GB_LAYOUT = 27,
+    GB_PITCH = 28,
+    GB_NVMAP = 29,
+    GB_OFFSET = 30,
+    GB_BLOCK_HEIGHT_LOG2 = 32,
+    GB_SIZE = 37,
+};
+
+// Shows a graphic buffer's surface; the slot stays SHOWN, so the title leaves it alone meanwhile.
+static void show(const uint8_t *gb) {
+    uint32_t w[GRAPHIC_BUFFER / 4];
+    memcpy(w, gb, sizeof w);
+    uint64_t format, size;
+    memcpy(&format, &w[GB_FORMAT], 8);
+    uint64_t base = nvmap_address(w[GB_NVMAP], &size);
+    if (!base || (uint64_t)w[GB_OFFSET] + w[GB_SIZE] > size)
+        rt_fatal("switch1: vi: a queued buffer's surface (nvmap %#x, offset %#x, %#x bytes) is not in its memory",
+                 w[GB_NVMAP], w[GB_OFFSET], w[GB_SIZE]);
+    switch1_display_frame((const void *)(uintptr_t)(base + w[GB_OFFSET]), w[GB_SIZE], w[GB_WIDTH], w[GB_HEIGHT],
+                          w[GB_PITCH], w[GB_LAYOUT], w[GB_BLOCK_HEIGHT_LOG2], format);
+}
+
 static void *display_thread(void *arg) {
     (void)arg;
     struct timespec next;
     clock_gettime(CLOCK_MONOTONIC, &next);
+    int shown_layer = -1;
     for (;;) {
+        uint8_t frame[GRAPHIC_BUFFER];
+        int have_frame = 0;
         next.tv_nsec += 16666667;
         if (next.tv_nsec >= 1000000000) {
             next.tv_nsec -= 1000000000;
@@ -76,9 +106,15 @@ static void *display_thread(void *arg) {
             for (int s = 0; s < SLOTS; s++)
                 if (l->slots[s].state == SLOT_SHOWN) release_slot(l, s);
             l->slots[l->queue[0]].state = SLOT_SHOWN;
+            if (shown_layer < 0) shown_layer = i;
+            if (shown_layer != i) rt_fatal("switch1: vi: a second layer shows frames; composing layers is not implemented");
+            memcpy(frame, l->slots[l->queue[0]].buffer, GRAPHIC_BUFFER);
+            have_frame = 1;
             memmove(l->queue, l->queue + 1, (size_t)--l->nqueue * sizeof l->queue[0]);
         }
         pthread_mutex_unlock(&vi.lock);
+        if (have_frame) show(frame);
+        else switch1_display_poll();
         pthread_mutex_lock(&klock);
         if (vi.vsync) event_signal(vi.vsync);
         pthread_mutex_unlock(&klock);

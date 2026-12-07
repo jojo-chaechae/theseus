@@ -165,11 +165,16 @@ AnyPS5's `TechnicalDebt.md`.
   output frames keep what they held, the syncpoints move at once; buffer pinning hands out 32-bit
   addresses that are never reused ([srv_nvdrv.c](../../packs/source/switch1/runtime/srv_nvdrv.c)).
   [silent-stub]
-- `vi`: no frame is shown. Queued buffers are taken in order at 60 Hz without waiting on their
-  fences; one display at 1280x720; no producer listeners; closing a layer leaves it allocated
+- `vi`: queued buffers are taken in order at 60 Hz without waiting on their fences; only one
+  layer's frames are shown (a second is fatal) and only A8B8G8R8 surfaces; one display at
+  1280x720; no producer listeners; closing a layer leaves it allocated
   ([srv_vi.c](../../packs/source/switch1/runtime/srv_vi.c)). [silent-stub]
-- `hid`: one Pro Controller as player 1 whose only input source is a press script
-  (`THESEUS_INPUT`); without one every button reads released. Both sticks stay centered, the
+- Display: each frame is deswizzled on the CPU and uploaded, on vi's display thread, which also
+  owns the window (SDL video is not on the main thread)
+  ([rt/src/lib.rs](../../packs/source/switch1/rt/src/lib.rs)). [perf]
+- `hid`: one Pro Controller as player 1 whose input is the display window's keyboard (fixed keys,
+  the left stick only at full deflection) and a press script (`THESEUS_INPUT`). The right stick
+  stays centered, the
   six-axis sensor at rest; vibration values are kept and nothing vibrates
   ([srv_hid.c](../../packs/source/switch1/runtime/srv_hid.c)). [silent-stub]
 - `audout:u`: nothing is played; appended buffers are released at the output rate. Volume is

@@ -223,6 +223,16 @@ uint64_t vi_layer_new(void);
 void gpu_submit(const uint64_t *entries, uint32_t n);
 void *gpu_translate(uint64_t va, uint64_t size);
 
+// The guest memory behind an nvmap handle and its size (srv_nvdrv.c); 0 when it has none.
+uint64_t nvmap_address(uint32_t id, uint64_t *size);
+
+// The display (packs/source/switch1/rt): shows a frame on vi's display thread, polls the window
+// on the ticks between, and reads the keyboard that stands in for player 1's controller.
+void switch1_display_frame(const void *mem, uint64_t size, uint32_t width, uint32_t height, uint32_t pitch,
+                           uint32_t layout, uint32_t block_height_log2, uint64_t format);
+void switch1_display_poll(void);
+uint64_t switch1_keyboard(int32_t stick[2]);
+
 // sm.c and the services it lists (srv_*.c)
 SObj *sm_open(void);
 SObj *srv_lm_open(void);

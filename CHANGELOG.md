@@ -17,6 +17,13 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 - `switch1` `hid`: scripted button presses (`THESEUS_INPUT="<seconds>:<button>[+<button>] ..."`),
   vibration devices (info, values, the active device list, mounted), and the style set event is
   signalled for a controller connected before the title asked for it, so titles see player 1.
+- `switch1` display: the frame vi puts on screen is shown in a window (SDL3) through Vulkan,
+  deswizzled from block-linear or pitch-linear memory and scaled to fit; the keyboard stands in
+  for player 1 (X/Z/S/A for A/B/X/Y, Q/W/1/2 for L/R/ZL/ZR, Return/Backspace for plus/minus,
+  IJKL for the d-pad, arrows for the left stick). `THESEUS_HEADLESS=1` opens no window;
+  `THESEUS_SCREENSHOT=<dir>` writes a changed frame each second as PNG. switch1 programs link
+  `libtheseus_switch1_rt.a` (crates/rt with the pack's Rust runtime: `crates/sdl`,
+  `crates/vulkan`) and the system's libSDL3.
 - `switch1` kernel: neighbouring memory regions with the same state, attributes and permissions
   merge, so MapMemory accepts a thread stack that spans pieces split off by earlier maps.
 - `switch1`: a Break prints the result it carries and the guest's return addresses;

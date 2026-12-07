@@ -1,0 +1,20 @@
+[package]
+name = "theseus-switch1-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The runtime's Rust half for switch1 programs: crates/rt plus the display (a window through
+# SDL3, frames through Vulkan). The builder links it in place of libtheseus_rt.a, with -lSDL3.
+[lib]
+name = "theseus_switch1_rt"
+crate-type = ["staticlib"]
+test = false
+doctest = false
+
+[dependencies]
+theseus-rt.workspace = true
+theseus-switch1.workspace = true
+theseus-sdl.workspace = true
+theseus-vulkan.workspace = true

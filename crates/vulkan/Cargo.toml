@@ -1,0 +1,15 @@
+[package]
+name = "theseus-vulkan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The host GPU through Vulkan: device setup and presenting frames to a window's surface.
+[lib]
+name = "vulkan"
+test = false
+doctest = false
+
+[dependencies]
+ash = "0.38"

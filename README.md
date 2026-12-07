@@ -27,15 +27,18 @@ Contributing: [CONTRIBUTING.md](CONTRIBUTING.md); rules: [docs/dev/conventions.m
 | `crates/interp` | GIR interpreter (the runtime fallback, and a second reference for the back end) |
 | `crates/rt` | The runtime's Rust half: lifts and interprets code the build missed, writes the miss log |
 | `crates/image` | Executable images (ELF64 so far) |
+| `crates/vulkan` | The host GPU through Vulkan: device setup, presenting frames to a window |
+| `crates/sdl` | A window with a Vulkan surface and its keyboard, through the system's SDL3 |
 | `crates/cli` | `theseus`, the builder |
 | `runtime/` | Core runtime (C): guest image mapping, function lookup, traps, the runtime ABI (`include/theseus/rt.h`) |
-| `packs/source/switch1/` | Switch 1 source pack: NSP/NCA/NSO loader (`theseus-switch1`) |
+| `packs/source/switch1/` | Switch 1 source pack: NSP/NCA/NSO loader (`theseus-switch1`), OS runtime (`runtime/`, C), display (`rt/`, Rust) |
 | `packs/source/a64-linux-test/` | Test source platform: static AArch64 Linux programs, a few syscalls; its runtime half and the differential test programs |
 | `tools/difftest.py` | Runs every test program under qemu-aarch64 and as a Theseus build, and compares |
 
 ## Build and test
 
-Needs Rust, clang/lld with the AArch64 target, and qemu-aarch64 (user mode).
+Needs Rust, clang/lld with the AArch64 target, and qemu-aarch64 (user mode). Switch 1 builds also
+need SDL3 and a Vulkan driver at run time.
 
     cargo build --release
     tools/difftest.py                      # all tests at -O0..-O3, -Os

@@ -66,6 +66,15 @@ static NvMap *nvmap_get(uint32_t id) {
     return m->refs ? m : NULL;
 }
 
+uint64_t nvmap_address(uint32_t id, uint64_t *size) {
+    pthread_mutex_lock(&nv_lock);
+    NvMap *m = nvmap_get(id);
+    uint64_t a = m && m->allocated ? m->addr : 0;
+    if (size) *size = m ? m->size : 0;
+    pthread_mutex_unlock(&nv_lock);
+    return a;
+}
+
 static uint32_t nvmap_ioctl(uint32_t nr, uint8_t *a) {
     uint32_t w[8];
     memcpy(w, a, sizeof w < 32 ? sizeof w : 32);

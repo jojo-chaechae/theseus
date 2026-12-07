@@ -1,0 +1,223 @@
+//! The Rust half of a switch1 program's runtime: everything in crates/rt, and the display.
+//!
+//! vi's display thread (runtime/srv_vi.c) hands each frame it puts on screen to
+//! [`switch1_display_frame`] and calls [`switch1_display_poll`] on the ticks between. The first
+//! call opens a window and a Vulkan device for it; the thread that makes it is the only one that
+//! touches either. The keyboard stands in for player 1's controller ([`switch1_keyboard`]).
+//!
+//! `THESEUS_HEADLESS=1` opens no window. `THESEUS_SCREENSHOT=<dir>` writes each second's frame to
+//! `<dir>/frame-<second>.png` when it differs from the last one written.
+
+extern crate theseus_rt;
+
+use std::ffi::{CString, c_char};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+use switch1::surface;
+
+mod png;
+
+unsafe extern "C" {
+    fn rt_fatal(fmt: *const c_char, ...) -> !;
+}
+
+fn fatal(m: String) -> ! {
+    let m = CString::new(m.replace('\0', "?")).unwrap();
+    // SAFETY: a format and a C string.
+    unsafe { rt_fatal(c"switch1: display: %s".as_ptr(), m.as_ptr()) }
+}
+
+struct Screen {
+    window: sdl::Window,
+    presenter: vulkan::Presenter,
+    size: (u32, u32),
+}
+
+struct Display {
+    screen: Option<Screen>,
+    pixels: Vec<u8>,
+    shots: Option<PathBuf>,
+    started: Instant,
+    last_shot: Option<(u64, u64)>, // second, frame hash
+}
+
+static DISPLAY: Mutex<Option<Display>> = Mutex::new(None);
+
+fn display() -> std::sync::MutexGuard<'static, Option<Display>> {
+    let mut d = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    if d.is_none() {
+        let headless = std::env::var_os("THESEUS_HEADLESS").is_some_and(|v| v != "0" && !v.is_empty());
+        let screen = (!headless).then(|| open_screen().unwrap_or_else(|e| fatal(e)));
+        let shots = std::env::var_os("THESEUS_SCREENSHOT").map(PathBuf::from);
+        if let Some(s) = &shots {
+            std::fs::create_dir_all(s).unwrap_or_else(|e| fatal(format!("{}: {e}", s.display())));
+        }
+        *d = Some(Display { screen, pixels: Vec::new(), shots, started: Instant::now(), last_shot: None });
+    }
+    d
+}
+
+fn open_screen() -> Result<Screen, String> {
+    let window = sdl::Window::new("theseus", 1280, 720)?;
+    let ext = window.vulkan_extensions()?;
+    let gpu = vulkan::Gpu::new(&ext, Some(&|instance| window.vulkan_surface(instance)))?;
+    eprintln!("theseus: switch1: display on {}", gpu.name);
+    let size = window.size();
+    let presenter = vulkan::Presenter::new(gpu, size.0, size.1)?;
+    Ok(Screen { window, presenter, size })
+}
+
+/// Player 1's buttons from the keyboard (NpadButton bits) and the left stick.
+static KEYS: AtomicU64 = AtomicU64::new(0);
+
+/// The NpadButton bit for an SDL scancode, or the arrow keys' stick directions as 16..20.
+fn key_bit(scancode: u32) -> Option<u32> {
+    Some(match scancode {
+        27 => 0,  // X: A
+        29 => 1,  // Z: B
+        22 => 2,  // S: X
+        4 => 3,   // A: Y
+        20 => 6,  // Q: L
+        26 => 7,  // W: R
+        30 => 8,  // 1: ZL
+        31 => 9,  // 2: ZR
+        40 => 10, // Return: Plus
+        42 => 11, // Backspace: Minus
+        13 => 12, // J: d-pad left
+        12 => 13, // I: d-pad up
+        15 => 14, // L: d-pad right
+        14 => 15, // K: d-pad down
+        80 => 16, // arrows: left stick left, up, right, down
+        82 => 17,
+        79 => 18,
+        81 => 19,
+        _ => return None,
+    })
+}
+
+fn pump(screen: &mut Screen) {
+    for e in screen.window.events() {
+        match e {
+            sdl::Event::Quit => {
+                eprintln!("theseus: switch1: quitting (the window was closed, or the program was interrupted)");
+                std::process::exit(0);
+            }
+            sdl::Event::Key { scancode, down } => {
+                if let Some(b) = key_bit(scancode) {
+                    if down {
+                        KEYS.fetch_or(1 << b, Ordering::Relaxed);
+                    } else {
+                        KEYS.fetch_and(!(1 << b), Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+    let size = screen.window.size();
+    if size != screen.size {
+        screen.size = size;
+        screen.presenter.resized();
+    }
+}
+
+/// Polls the window's events.
+#[unsafe(no_mangle)]
+pub extern "C" fn switch1_display_poll() {
+    if let Some(s) = display().as_mut().and_then(|d| d.screen.as_mut()) {
+        pump(s);
+    }
+}
+
+/// Player 1's buttons from the keyboard; `stick` gets the left stick, x then y (up positive).
+///
+/// # Safety
+/// `stick` points to two writable i32.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn switch1_keyboard(stick: *mut i32) -> u64 {
+    let k = KEYS.load(Ordering::Relaxed);
+    let axis = |neg: u32, pos: u32| ((k >> pos & 1) as i32 - (k >> neg & 1) as i32) * 0x7fff;
+    // SAFETY: the caller's two i32.
+    unsafe {
+        *stick = axis(16, 18);
+        *stick.add(1) = axis(19, 17);
+    }
+    k
+}
+
+const LAYOUT_PITCH: u32 = 1;
+const LAYOUT_BLOCK_LINEAR: u32 = 3;
+const FORMAT_A8B8G8R8: u64 = 0x1_0053_2120;
+
+/// Shows one frame: `size` bytes of guest memory at `mem` holding a `width` x `height` surface
+/// with rows of `pitch` bytes, laid out as `layout` (an NvGraphicBuffer's layout field).
+///
+/// # Safety
+/// `mem` points to `size` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn switch1_display_frame(
+    mem: *const u8,
+    size: u64,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    layout: u32,
+    block_height_log2: u32,
+    format: u64,
+) {
+    if format != FORMAT_A8B8G8R8 {
+        fatal(format!("frames in color format {format:#x} are not supported"));
+    }
+    let (w, h, row) = (width as usize, height as usize, width as usize * 4);
+    let need = match layout {
+        LAYOUT_PITCH => pitch as usize * (h - 1) + row,
+        LAYOUT_BLOCK_LINEAR => surface::block_linear_size(pitch as usize, h, block_height_log2),
+        _ => fatal(format!("frames in layout {layout} are not supported")),
+    };
+    if (pitch as usize) < row || need as u64 > size {
+        fatal(format!("a {width}x{height} frame of pitch {pitch} does not fit its {size:#x} bytes"));
+    }
+    // SAFETY: the caller's memory, `size` >= `need` bytes.
+    let src = unsafe { std::slice::from_raw_parts(mem, need) };
+    let mut guard = display();
+    let d = guard.as_mut().unwrap();
+    d.pixels.resize(row * h, 0);
+    match layout {
+        LAYOUT_PITCH => {
+            for y in 0..h {
+                d.pixels[y * row..(y + 1) * row].copy_from_slice(&src[y * pitch as usize..][..row]);
+            }
+        }
+        _ => {
+            let mut wide = vec![0u8; pitch as usize * h];
+            surface::deswizzle(src, pitch as usize, h, block_height_log2, &mut wide);
+            for y in 0..h {
+                d.pixels[y * row..(y + 1) * row].copy_from_slice(&wide[y * pitch as usize..][..row]);
+            }
+        }
+    }
+    if let Some(dir) = &d.shots {
+        let second = d.started.elapsed().as_secs();
+        let hash = fnv(&d.pixels);
+        if d.last_shot.is_none_or(|(s, h)| s != second && h != hash) {
+            let p = dir.join(format!("frame-{second:05}.png"));
+            std::fs::write(&p, png::encode(&d.pixels, width, height))
+                .unwrap_or_else(|e| fatal(format!("{}: {e}", p.display())));
+            d.last_shot = Some((second, hash));
+        }
+    }
+    if let Some(s) = d.screen.as_mut() {
+        pump(s);
+        let size = s.size;
+        s.presenter.present(&d.pixels, w as u32, h as u32, size).unwrap_or_else(|e| fatal(e));
+    }
+}
+
+fn fnv(b: &[u8]) -> u64 {
+    b.chunks(8).fold(0xcbf2_9ce4_8422_2325, |h, c| {
+        let mut v = [0u8; 8];
+        v[..c.len()].copy_from_slice(c);
+        (h ^ u64::from_le_bytes(v)).wrapping_mul(0x100_0000_01b3)
+    })
+}

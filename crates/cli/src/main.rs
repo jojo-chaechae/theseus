@@ -29,7 +29,8 @@ build options:
 
 environment:
   THESEUS_RUNTIME   runtime source folder (default: the repository's runtime/)
-  THESEUS_RTLIB     the runtime's Rust half, libtheseus_rt.a (default: next to this executable)
+  THESEUS_RTLIB     the runtime's Rust half, libtheseus_rt.a or a platform pack's
+                    (libtheseus_switch1_rt.a; default: next to this executable)
 ";
 
 fn main() -> ExitCode {
@@ -424,19 +425,24 @@ fn runtime_dir() -> PathBuf {
     }
 }
 
-/// The runtime's Rust half (crates/rt), built by cargo next to the `theseus` executable.
-fn rtlib() -> Result<PathBuf, String> {
+/// The runtime's Rust half, built by cargo next to the `theseus` executable: crates/rt, or a
+/// platform pack's own library that contains it, with the system libraries that library needs.
+fn rtlib(pack: &str) -> Result<(PathBuf, &'static [&'static str]), String> {
+    let (name, libs): (_, &[&str]) = match pack {
+        "switch1" => ("libtheseus_switch1_rt.a", &["-lSDL3"]),
+        _ => ("libtheseus_rt.a", &[]),
+    };
     let p = match std::env::var_os("THESEUS_RTLIB") {
         Some(p) => PathBuf::from(p),
         None => {
             let exe = std::env::current_exe().map_err(|e| format!("locating the theseus executable: {e}"))?;
-            exe.with_file_name("libtheseus_rt.a")
+            exe.with_file_name(name)
         }
     };
     if !p.is_file() {
         return Err(format!("runtime library {} not found (build the workspace, or set THESEUS_RTLIB)", p.display()));
     }
-    Ok(p)
+    Ok((p, libs))
 }
 
 /// The source platform pack's runtime half for this image. Only one exists so far.
@@ -505,8 +511,9 @@ fn build(args: &[String]) -> Result<(), String> {
     cmd.arg("-I").arg(rt.join("include")).args(&objs);
     cmd.args(c_sources(&rt)?);
     cmd.args(c_sources(&plat)?);
-    cmd.arg(rtlib()?);
-    // What the Rust standard library in libtheseus_rt.a needs (rustc --print native-static-libs).
+    let (lib, libs) = rtlib(pack)?;
+    cmd.arg(lib).args(libs);
+    // What the Rust standard library in the runtime library needs (rustc --print native-static-libs).
     cmd.args(["-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl"]);
     cmd.arg("-o").arg(&out);
     let st = cmd.status().map_err(|e| format!("running the compiler: {e}"))?;

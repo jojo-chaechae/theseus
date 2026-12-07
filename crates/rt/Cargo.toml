@@ -7,9 +7,10 @@ publish.workspace = true
 
 # The runtime's Rust half, linked into every built program next to runtime/*.c. Its rt_* imports
 # are resolved only by that final link, so it has no test binary of its own; the difftests cover it.
+# Platform packs with Rust parts of their own link it as a crate into their own staticlib.
 [lib]
 name = "theseus_rt"
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "rlib"]
 test = false
 doctest = false
 

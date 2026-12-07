@@ -48,10 +48,11 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   The title's RomFS (update applied) and the shared fonts are extracted at build time. Anything
   else is fatal with the SVC's, service's or command's name. GPU command lists run for what the
   CPU reads back (semaphores, reports, inline uploads, linear copies), nothing is drawn, video is
-  not decoded, no frame is shown and no sound played. Lifted, the reference game runs past its
-  startup: it presents frames (about 20 a second, none drawn) and plays its intro movies
-  without a fatal error for at least five minutes. It sees player 1's controller and reacts to
-  scripted presses (`THESEUS_INPUT`); what it shows cannot be checked until frames are drawn.
+  not decoded and no sound played. Frames vi puts on screen are shown in a window through Vulkan
+  (or written as PNG screenshots), and the keyboard is player 1's controller. Lifted, the
+  reference game runs past its startup: it presents frames (about 20 a second, all black since
+  nothing is drawn) and plays its intro movies without a fatal error for at least five minutes.
+  It sees player 1's controller and reacts to scripted presses (`THESEUS_INPUT`).
 - Function discovery: entry, symbols, call targets to a fixed point; branches to other function
   starts are tail calls, fall-through into another function is a tail call.
 - Jump tables: a forward dataflow over each function's discovered code evaluates `br` targets for

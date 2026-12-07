@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "packs/source/switch1"]
+members = ["crates/*", "packs/source/switch1", "packs/source/switch1/rt"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +14,9 @@ theseus-a64 = { path = "crates/a64" }
 theseus-llvm = { path = "crates/llvm" }
 theseus-image = { path = "crates/image" }
 theseus-interp = { path = "crates/interp" }
+theseus-rt = { path = "crates/rt" }
+theseus-sdl = { path = "crates/sdl" }
+theseus-vulkan = { path = "crates/vulkan" }
 theseus-switch1 = { path = "packs/source/switch1" }
 
 [profile.release]

@@ -81,8 +81,9 @@ once in `gpu.c`: its command lists bind engines to subchannels and set their reg
 touches memory the CPU reads is done (semaphore releases and reports, inline uploads,
 pitch-linear copies); drawing is not. The video engines (`nvhost-nvdec`, `nvhost-vic`) are host1x
 channels whose submissions only move their syncpoints. `vi` serves a layer's buffer queue over
-binder parcels; a 60 Hz thread takes queued buffers and signals vsync. `hid` keeps the input
-shared memory with one Pro Controller. `audren:u` answers update requests and consumes voices'
+binder parcels; a 60 Hz thread takes queued buffers, hands the one it puts on screen to the
+display (`rt/`, Rust: a window through SDL3, Vulkan) and signals vsync. `hid` keeps the input
+shared memory with one Pro Controller, driven by the window's keyboard. `audren:u` answers update requests and consumes voices'
 wave buffers in real time; `audout:u` releases appended PCM buffers in real time. The title's
 RomFS is read from `romfs.bin` and save data lives in `save/<program id>/` next to the build.
 `THESEUS_TRACE_NV=1` prints every GPU driver ioctl, `THESEUS_TRACE_GPU=1` every command list
@@ -90,3 +91,16 @@ RomFS is read from `romfs.bin` and save data lives in `save/<program id>/` next 
 `THESEUS_INPUT` presses player 1's buttons on a schedule: space-separated `<seconds>:<buttons>`
 steps, buttons joined by `+` (`a b x y l r zl zr plus minus left up right down lstick rstick`),
 each held 100 ms from that many seconds after `hid` starts, e.g. `THESEUS_INPUT="40:a 45:plus"`.
+Keys: X Z S A for A B X Y, Q W 1 2 for L R ZL ZR, Return and Backspace for plus and minus, I J K L
+for the d-pad, the arrows for the left stick. `THESEUS_HEADLESS=1` opens no window;
+`THESEUS_SCREENSHOT=<dir>` writes the frame on screen as `frame-<second>.png` each second it
+changed.
+
+A queued buffer is an NvGraphicBuffer, 0x16c bytes the title passes once per slot with
+SetPreallocatedBuffer (transaction 14). As u32 words: 0 magic `GBFR`, 1 width, 2 height, 3 stride
+(pixels), 4 Android format (1: RGBA8888), 5 usage, 7 slot, 13 magic 0xdaffcaff; then one surface
+from word 23: width, height, color format (u64 at 25; 0x100532120 is A8B8G8R8), layout (27; 1
+pitch, 3 block linear), pitch in bytes (28), nvmap handle (29), offset in it (30), kind (31),
+block height log2 in GOBs (32), size in bytes (37). The reference title presents 1920x1080 frames
+in handheld mode too, two of them in one nvmap allocation at offsets 0 and 0x870000, the height
+padded to whole blocks (1152 rows).

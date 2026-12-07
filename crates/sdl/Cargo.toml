@@ -1,0 +1,13 @@
+[package]
+name = "theseus-sdl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A window with a Vulkan surface, and its events, through the system's SDL3 (libSDL3, zlib
+# license). Built programs that use it are linked with -lSDL3 by the builder.
+[lib]
+name = "sdl"
+test = false
+doctest = false
