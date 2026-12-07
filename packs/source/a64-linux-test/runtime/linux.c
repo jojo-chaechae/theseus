@@ -51,17 +51,18 @@ static uint64_t sys_clone(ThCtx *c) {
                  (unsigned long long)flags);
     LinuxThread *t = malloc(sizeof *t);
     if (!t) rt_fatal("out of memory in clone");
-    t->tid = __atomic_fetch_add(&next_tid, 1, __ATOMIC_RELAXED);
+    int32_t tid = __atomic_fetch_add(&next_tid, 1, __ATOMIC_RELAXED);
+    t->tid = tid;
     t->clear_ctid = flags & L_CLONE_CHILD_CLEARTID ? c->x[4] : 0;
-    if (flags & L_CLONE_PARENT_SETTID) *(int32_t *)c->x[2] = t->tid;
-    if (flags & L_CLONE_CHILD_SETTID) *(int32_t *)c->x[4] = t->tid;
+    if (flags & L_CLONE_PARENT_SETTID) *(int32_t *)c->x[2] = tid;
+    if (flags & L_CLONE_CHILD_SETTID) *(int32_t *)c->x[4] = tid;
     ThCtx child = *c;
     child.x[0] = 0;
     if (c->x[1]) child.sp = c->x[1];
     if (flags & L_CLONE_SETTLS) child.tpidr = c->x[3];
     child.pc = c->pc + 4;
     rt_thread_spawn(&child, t);
-    return (uint64_t)t->tid;
+    return (uint64_t)tid; // not t->tid: the child may already have exited and freed t
 }
 
 static _Noreturn void thread_exit(int code) {
