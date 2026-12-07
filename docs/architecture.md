@@ -234,14 +234,15 @@ good; the framework only has to keep them possible (no 64-bit-host or Vulkan-onl
 
 ## 9. Roadmap with exit criteria
 
-1. **Switch 1 → desktop + Android + iOS.** Reuse existing work (nxrecomp or Longshot's builder for lifting, NVN front
-   end, Ryujinx/Eden shader translation). Exit: one game playable on all four from one game pack, no target-specific
-   code in the game pack.
-2. **PS4 as a second source.** x86-64 front end, rewrite mode on x86 hosts, lift mode on ARM hosts, Orbis OS layer,
-   GNM front end, GCN shader front end. Exit: core, GIR, CIR and patch format unchanged except for additions; no
-   `if platform == switch` in the core.
-3. **PS4 as a target.** GNM back end, SPIR-V → GCN via Mesa/LLVM, fpkg packager. Exit: a Switch 1 game from phase 1
-   running on PS4 from the same game pack.
+The versioned plan is [roadmap.md](roadmap.md); the phases here are the order of the big steps.
+
+1. **Switch 1 → Linux and PS4.** Lift mode on both (both are x86-64 hosts). The PS4 needs its own GNM back end (PM4
+   command buffers, SPIR-V → GCN via Mesa or LLVM) and an fpkg packager. Exit: a Switch 1 game playable on `linux-x64`
+   and `ps4` from one game pack, no target-specific code in the game pack.
+2. **Switch 1 → Windows and Android**, then iOS/macOS by community testers. Exit: the same game pack on all of them.
+3. **Switch 2 and PS5 as further sources.** x86-64 front end, rewrite mode on x86 hosts, lift mode on ARM hosts, Orbis
+   OS layer (shared with a later PS4 source), AGC/PM4 front end, RDNA2 shader front end. Exit: core, GIR, CIR and
+   patch format unchanged except for additions; no `if platform == switch` in the core.
 4. **Replacement levels.** Typed views, bridge, verification harness, platform elimination report. Exit: one subsystem
    of one game at L3 with the OS-layer entry points it used dropped from the link.
 5. Then: more sources by demand (Xbox 360 and Wii U are the cheapest next ones), more targets by demand.

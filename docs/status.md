@@ -46,3 +46,9 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
 3. ~~Exclusives, acquire/release, LSE atomics; threads in the test pack~~ (done).
 4. SIMD and floating point (GIR vector and FP types with explicit FP mode).
 5. ABI-aware state sync: flags dead at calls and returns, AAPCS64 callee-saved registers trusted.
+
+## Then
+
+0.3.0, the `ps4` target for the CPU core (platform layer split, Orbis implementation, test programs
+passing on PS4 hardware), then 0.4.0, the `switch1` OS layer on `linux-x64` and `ps4`
+([roadmap.md](roadmap.md#milestones)).

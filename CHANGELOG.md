@@ -4,6 +4,11 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- Roadmap: `switch1` first and `ps4` (jailbroken PS4) added as a Tier 2 target, brought up right
+  after `linux-x64`: 0.3.0 `ps4` CPU core, 0.4.0 `switch1` OS layer, 0.5.0 `switch1` graphics, 0.6.0
+  `ps4` graphics, 0.7.0 first game; Windows and Android move to 0.8.0, `switch2` and `ps5` to 0.9.0
+  and 0.10.0.
+
 - Atomics: exclusives, load-acquire / store-release, LDAPR and LSE (CAS, CASP, SWP, LDADD..LDUMIN);
   GIR atomic load/store, read-modify-write and compare-and-exchange with memory orders.
 - Threads: `rt_thread_spawn` / `rt_thread_exit` in the core runtime; `clone`, `futex`,
