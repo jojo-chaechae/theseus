@@ -3,6 +3,7 @@
 // are accepted and dropped (see docs/dev/debt.md).
 #include "horizon.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -242,7 +243,9 @@ static void application_functions(SObj *self, Req *r) {
         out_u64(r, lang);
         return;
     }
-    case 22: // SetTerminateResult
+    case 22: // SetTerminateResult(result): reported, since a Break follows
+        fprintf(stderr, "theseus: switch1: the title set its terminate result to %#x\n", in_u32(r, 0));
+        return;
     case 66: // InitializeGamePlayRecording
     case 67: // SetGamePlayRecordingState
     case 90: // EnableApplicationCrashReport

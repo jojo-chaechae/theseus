@@ -1,12 +1,15 @@
 // "hid": controllers. Input reaches a title through a 0x40000-byte shared memory block of ring
 // buffers (LIFOs) the service appends to and the title's SDK reads. One Pro Controller is
-// connected as player 1; a sampling thread appends its state to the LIFO every 4 ms. It has no
-// input source yet: every button reads released, both sticks centered.
+// connected as player 1; a sampling thread appends its state to the LIFO every 4 ms. Its only
+// input source is a script (THESEUS_INPUT, see input_parse); otherwise every button reads
+// released. Both sticks stay centered.
 #define _GNU_SOURCE // nanosleep
 #include "horizon.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h> // strncasecmp
 #include <time.h>
 
 // Shared memory layout (nn::hid::detail::SharedMemoryFormat).
@@ -49,7 +52,65 @@ static struct {
     KObj *style_event[10];    // per npad: its style set changed
     uint64_t sampling;
     int hold_type, handheld_mode, vibration_permitted;
-} hid = {.lock = PTHREAD_MUTEX_INITIALIZER, .supported_styles = 0xffffffff, .hold_type = 1, .vibration_permitted = 1};
+    float vibration[2][4]; // player 1's left and right actuators: amplitude and frequency, low and high
+} hid = {.lock = PTHREAD_MUTEX_INITIALIZER, .supported_styles = 0xffffffff, .hold_type = 1, .vibration_permitted = 1,
+           .vibration = {{0, 160, 0, 320}, {0, 160, 0, 320}}};
+
+// Scripted input: THESEUS_INPUT is a list of presses "<seconds>:<button>[+<button>...]"
+// separated by spaces, each held for PRESS_MS from that many seconds after hid starts.
+// Buttons are named as on the controller (nn::hid::NpadButton bits).
+enum { PRESS_MS = 100, MAX_PRESSES = 256 };
+static struct {
+    uint64_t at_ms[MAX_PRESSES];
+    uint64_t buttons[MAX_PRESSES];
+    int n;
+    struct timespec start;
+} input;
+
+static uint64_t button_bit(const char *name, size_t len) {
+    static const char *const names[] = {"a", "b", "x", "y", "lstick", "rstick", "l", "r",
+                                        "zl", "zr", "plus", "minus", "left", "up", "right", "down"};
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (strlen(names[i]) == len && strncasecmp(names[i], name, len) == 0) return 1ull << i;
+    rt_fatal("switch1: hid: THESEUS_INPUT names a button \"%.*s\" that does not exist", (int)len, name);
+}
+
+static void input_parse(void) {
+    const char *s = getenv("THESEUS_INPUT");
+    clock_gettime(CLOCK_MONOTONIC, &input.start);
+    if (!s) return;
+    while (*s) {
+        if (*s == ' ') {
+            s++;
+            continue;
+        }
+        char *end;
+        double at = strtod(s, &end);
+        if (end == s || *end != ':' || at < 0) rt_fatal("switch1: hid: THESEUS_INPUT: expected <seconds>:<buttons> at \"%s\"", s);
+        if (input.n == MAX_PRESSES) rt_fatal("switch1: hid: THESEUS_INPUT has more than %d presses", MAX_PRESSES);
+        s = end + 1;
+        uint64_t buttons = 0;
+        for (;;) {
+            size_t len = strcspn(s, "+ ");
+            buttons |= button_bit(s, len);
+            s += len;
+            if (*s != '+') break;
+            s++;
+        }
+        input.at_ms[input.n] = (uint64_t)(at * 1000);
+        input.buttons[input.n++] = buttons;
+    }
+}
+
+static uint64_t input_buttons(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    uint64_t ms = (uint64_t)(t.tv_sec - input.start.tv_sec) * 1000 + (uint64_t)((t.tv_nsec - input.start.tv_nsec) / 1000000);
+    uint64_t b = 0;
+    for (int i = 0; i < input.n; i++)
+        if (ms >= input.at_ms[i] && ms < input.at_ms[i] + PRESS_MS) b |= input.buttons[i];
+    return b;
+}
 
 static void w32(uint64_t off, uint32_t v) { memcpy(hid.view + off, &v, 4); }
 static void w64(uint64_t off, uint64_t v) { memcpy(hid.view + off, &v, 8); }
@@ -125,6 +186,8 @@ static void *sampler(void *arg) {
             uint64_t s = ++hid.sampling;
             uint8_t st[GENERIC_STATE] = {0};
             memcpy(st, &s, 8);
+            uint64_t buttons = input_buttons();
+            memcpy(st + 8, &buttons, 8);
             uint32_t attributes = 1 | 2; // connected, wired
             memcpy(st + 0x20, &attributes, 4);
             lifo_push(OFF_NPAD + NP_LIFOS, st, GENERIC_STATE, s);
@@ -149,6 +212,7 @@ static void hid_init(void) {
         hid.shmem = shmem_new(SHMEM_SIZE, &view);
         hid.view = view;
         layout_init();
+        input_parse();
         pthread_t t;
         if (pthread_create(&t, NULL, sampler, NULL) != 0) rt_fatal("switch1: hid: cannot start the sampling thread");
         pthread_detach(t);
@@ -160,6 +224,34 @@ static void resource_handle(SObj *self, Req *r) {
     switch (r->cmd) {
     case 0: // GetSharedMemoryHandle
         out_copy_handle(r, handle_open(hid.shmem));
+        return;
+    }
+    unknown_cmd(self, r);
+}
+
+// Vibration. A device handle (VibrationDeviceHandle) is the npad style index (3: Pro
+// Controller), the npad id, the actuator (0 left, 1 right) and a pad byte. Values are kept so
+// GetActualVibrationValue reads them back; nothing vibrates.
+enum { STYLE_INDEX_FULLKEY = 3, VIBRATION_VALUE = 16 };
+
+static int vibration_actuator(uint32_t handle) {
+    uint32_t style = handle & 0xff, id = handle >> 8 & 0xff, actuator = handle >> 16 & 0xff;
+    if (style != STYLE_INDEX_FULLKEY || id != 0 || actuator > 1)
+        rt_fatal("switch1: hid: vibration device %#x is not player 1's Pro Controller", handle);
+    return (int)actuator;
+}
+
+static void set_vibration(uint32_t handle, const void *value) {
+    int a = vibration_actuator(handle);
+    pthread_mutex_lock(&hid.lock);
+    memcpy(hid.vibration[a], value, VIBRATION_VALUE);
+    pthread_mutex_unlock(&hid.lock);
+}
+
+static void vibration_list_handle(SObj *self, Req *r) {
+    switch (r->cmd) {
+    case 0: // ActivateVibrationDevice(handle)
+        vibration_actuator(in_u32(r, 0));
         return;
     }
     unknown_cmd(self, r);
@@ -213,7 +305,11 @@ static void hid_handle(SObj *self, Req *r) {
     case 106: { // AcquireNpadStyleSetUpdateEventHandle(npad id, aruid, unknown)
         int i = npad_index(in_u32(r, 0));
         pthread_mutex_lock(&klock);
-        if (!hid.style_event[i]) hid.style_event[i] = event_new("hid style set");
+        if (!hid.style_event[i]) {
+            hid.style_event[i] = event_new("hid style set");
+            // A controller connected before the title asked for the event: it is told now.
+            if (i == 0 && hid.connected) event_signal(hid.style_event[i]);
+        }
         KObj *e = hid.style_event[i];
         pthread_mutex_unlock(&klock);
         out_copy_handle(r, handle_open(e));
@@ -237,6 +333,38 @@ static void hid_handle(SObj *self, Req *r) {
         return;
     case 129: // GetNpadHandheldActivationMode
         out_u64(r, (uint64_t)hid.handheld_mode);
+        return;
+    case 200: { // GetVibrationDeviceInfo(handle) -> type (1: linear resonant actuator), position
+        int a = vibration_actuator(in_u32(r, 0));
+        out_u32(r, 1);
+        out_u32(r, (uint32_t)a + 1); // left 1, right 2
+        return;
+    }
+    case 201: // SendVibrationValue(handle, value, -, aruid)
+        set_vibration(in_u32(r, 0), r->in + 4);
+        return;
+    case 202: { // GetActualVibrationValue(handle, -, aruid)
+        int a = vibration_actuator(in_u32(r, 0));
+        pthread_mutex_lock(&hid.lock);
+        memcpy(out_reserve(r, VIBRATION_VALUE), hid.vibration[a], VIBRATION_VALUE);
+        pthread_mutex_unlock(&hid.lock);
+        return;
+    }
+    case 203: // CreateActiveVibrationDeviceList
+        out_object(r, sobj_new("hid:IActiveVibrationDeviceList", vibration_list_handle, NULL));
+        return;
+    case 206: { // SendVibrationValues(aruid) A handles, A values
+        Buf h = buf_in(r, 0), v = buf_in(r, 1);
+        if (h.size / 4 != v.size / VIBRATION_VALUE)
+            rt_fatal("switch1: hid: %llu vibration handles for %llu values", (unsigned long long)(h.size / 4),
+                     (unsigned long long)(v.size / VIBRATION_VALUE));
+        for (uint64_t i = 0; i < h.size / 4; i++)
+            set_vibration(((const uint32_t *)h.addr)[i], (const uint8_t *)v.addr + i * VIBRATION_VALUE);
+        return;
+    }
+    case 211: // IsVibrationDeviceMounted(handle, -, aruid)
+        vibration_actuator(in_u32(r, 0));
+        out_u32(r, 1);
         return;
     case 204: // PermitVibration
         hid.vibration_permitted = r->in[0];

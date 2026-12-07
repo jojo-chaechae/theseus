@@ -14,6 +14,13 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   writes `romfs.bin` (the title's RomFS with the update's BKTR patch applied) and, with
   `--firmware <dir>`, `fonts.bin` (the shared fonts from the console's system archives) to the
   work folder. `THESEUS_TRACE_NV=1` prints every GPU driver ioctl.
+- `switch1` `hid`: scripted button presses (`THESEUS_INPUT="<seconds>:<button>[+<button>] ..."`),
+  vibration devices (info, values, the active device list, mounted), and the style set event is
+  signalled for a controller connected before the title asked for it, so titles see player 1.
+- `switch1` kernel: neighbouring memory regions with the same state, attributes and permissions
+  merge, so MapMemory accepts a thread stack that spans pieces split off by earlier maps.
+- `switch1`: a Break prints the result it carries and the guest's return addresses;
+  SetTerminateResult is reported.
 - `switch1` GPU command processor (`gpu.c`): a channel submission's GPFIFO entries and command
   lists run at once: subchannel binding, channel semaphores, 3D/compute report semaphores, inline
   uploads and pitch-linear copies; no drawing. `nvhost-nvdec` and `nvhost-vic` channels (not

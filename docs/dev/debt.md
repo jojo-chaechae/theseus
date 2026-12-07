@@ -168,8 +168,9 @@ AnyPS5's `TechnicalDebt.md`.
 - `vi`: no frame is shown. Queued buffers are taken in order at 60 Hz without waiting on their
   fences; one display at 1280x720; no producer listeners; closing a layer leaves it allocated
   ([srv_vi.c](../../packs/source/switch1/runtime/srv_vi.c)). [silent-stub]
-- `hid`: one Pro Controller as player 1 with no input source: every button reads released, both
-  sticks centered, the six-axis sensor at rest; vibration is accepted and dropped
+- `hid`: one Pro Controller as player 1 whose only input source is a press script
+  (`THESEUS_INPUT`); without one every button reads released. Both sticks stay centered, the
+  six-axis sensor at rest; vibration values are kept and nothing vibrates
   ([srv_hid.c](../../packs/source/switch1/runtime/srv_hid.c)). [silent-stub]
 - `audout:u`: nothing is played; appended buffers are released at the output rate. Volume is
   stored only ([srv_audout.c](../../packs/source/switch1/runtime/srv_audout.c)). [silent-stub]

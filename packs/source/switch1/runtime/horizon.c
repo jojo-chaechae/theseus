@@ -102,8 +102,19 @@ static void region_set(uint64_t addr, uint64_t size, uint32_t state, uint32_t at
             tmp[k] = tmp[k - 1];
             tmp[k - 1] = t;
         }
-    memcpy(regions, tmp, (size_t)n * sizeof(Region));
-    nregions = n;
+    // Neighbours with the same state, attributes and permissions are one region, as on the
+    // console: a range that spans pieces split off earlier must query as a whole.
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        Region *p = m ? &tmp[m - 1] : NULL;
+        if (p && p->addr + p->size == tmp[i].addr && p->state == tmp[i].state && p->attr == tmp[i].attr &&
+            p->perm == tmp[i].perm)
+            p->size += tmp[i].size;
+        else
+            tmp[m++] = tmp[i];
+    }
+    memcpy(regions, tmp, (size_t)m * sizeof(Region));
+    nregions = m;
 }
 
 static void region_add(uint64_t addr, uint64_t size, uint32_t state, uint32_t perm) {
@@ -381,6 +392,20 @@ static void svc_get_info(ThCtx *c, uint32_t imm) {
     c->x[1] = v;
 }
 
+// The guest's return addresses at a Break, by its frame pointer chain (frames live in the stack
+// region), for finding which code gave up.
+static void break_frames(const ThCtx *c) {
+    fprintf(stderr, "theseus: switch1: Break from %#llx, called from:\n", (unsigned long long)c->x[30]);
+    uint64_t fp = c->x[29];
+    for (int i = 0; i < 32 && fp >= STACK_BASE && fp + 16 <= STACK_BASE + STACK_SIZE && !(fp & 7); i++) {
+        const uint64_t *f = (const uint64_t *)fp;
+        if (!f[1]) break;
+        fprintf(stderr, "  %#llx\n", (unsigned long long)f[1]);
+        if (f[0] <= fp) break; // frames go up the stack
+        fp = f[0];
+    }
+}
+
 void plat_svc(ThCtx *c, uint32_t imm) {
     switch (imm) {
     case 0x01: svc_set_heap_size(c); return;
@@ -417,7 +442,11 @@ void plat_svc(ThCtx *c, uint32_t imm) {
     case 0x22: svc_send_sync_request(c, c->x[0], (uint32_t)c->x[2]); return;
     case 0x24: c->x[0] = RC_SUCCESS, c->x[1] = 0x51; return; // GetProcessId: one process
     case 0x25: svc_thread_query(c, 2); return;
-    case 0x26: // Break(reason, info, size)
+    case 0x26: // Break(reason, info, size): a 4-byte info is the result that ended the title
+        break_frames(c);
+        if (c->x[2] == 4 && c->x[1])
+            rt_fatal("switch1: the title called Break (reason %#llx, result %#x, pc %#llx)", (unsigned long long)c->x[0],
+                     *(const uint32_t *)c->x[1], (unsigned long long)c->pc);
         rt_fatal("switch1: the title called Break (reason %#llx, info %#llx+%#llx, pc %#llx)",
                  (unsigned long long)c->x[0], (unsigned long long)c->x[1], (unsigned long long)c->x[2],
                  (unsigned long long)c->pc);

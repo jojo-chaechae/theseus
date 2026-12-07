@@ -87,3 +87,6 @@ wave buffers in real time; `audout:u` releases appended PCM buffers in real time
 RomFS is read from `romfs.bin` and save data lives in `save/<program id>/` next to the build.
 `THESEUS_TRACE_NV=1` prints every GPU driver ioctl, `THESEUS_TRACE_GPU=1` every command list
 (`=2` every method), `THESEUS_TRACE_VI=1` every buffer queue transaction.
+`THESEUS_INPUT` presses player 1's buttons on a schedule: space-separated `<seconds>:<buttons>`
+steps, buttons joined by `+` (`a b x y l r zl zr plus minus left up right down lstick rstick`),
+each held 100 ms from that many seconds after `hid` starts, e.g. `THESEUS_INPUT="40:a 45:plus"`.
