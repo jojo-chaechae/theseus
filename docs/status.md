@@ -15,18 +15,25 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
 - Jump tables: a forward dataflow over each function's discovered code evaluates `br` targets for
   every index under the compare-and-branch bound, reading the tables from the image; the lifted
   `br` becomes a GIR `switch` over the found blocks that falls back to `rt_lookup`.
+- Runtime fallback: `rt_lookup` misses go to `rt_interp_enter` (`crates/rt`), which lifts the
+  code at that address with the same front end at run time, caches the GIR and runs it in the GIR
+  interpreter (`crates/interp`); calls and tail calls move freely between lifted and interpreted
+  code. Each miss is appended to `<exe>.misses`, which `theseus build --roots` takes as extra
+  discovery roots. `--interp-only` builds a program that interprets everything.
 - Code generation: guest registers and flags in allocas promoted to SSA by LLVM, synced with the
   context at entry, calls, SVCs and exits; guest address = host address; a sorted function table
   for indirect calls (`rt_lookup`).
 - Runtime: maps the original image's segments at their own addresses, guest stack, traps with the
   guest pc.
-- Source pack `a64-linux-test` and `tools/difftest.py`: 4 test programs x 5 optimization levels,
-  20/20 matching qemu-aarch64 (stdout and exit code), built with jump tables enabled.
+- Source pack `a64-linux-test` and `tools/difftest.py`: 5 test programs x 5 optimization levels x
+  3 build modes (lifted with no misses allowed; interpreter only; symbols stripped, then rebuilt
+  from the miss log with no misses left), 75/75 matching qemu-aarch64 (stdout and exit code).
+  Jump tables enabled.
 
 ## Next: 0.2.0 (AArch64 front end complete for user code)
 
 1. ~~Jump tables~~ (done).
-2. Runtime fallback for code discovery missed: a GIR interpreter, misses logged for the next build.
+2. ~~Runtime fallback for code discovery missed~~ (done).
 3. Exclusives, acquire/release, LSE atomics; threads in the test pack (`clone`, futex).
 4. SIMD and floating point (GIR vector and FP types with explicit FP mode).
 5. ABI-aware state sync: flags dead at calls and returns, AAPCS64 callee-saved registers trusted.

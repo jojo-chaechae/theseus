@@ -4,6 +4,14 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- Runtime fallback: code the build did not find is lifted at run time and run in the new GIR
+  interpreter (`crates/interp`, `crates/rt`); misses are logged to `<exe>.misses` and fed back
+  with `theseus build --roots`. `--interp-only` interprets everything. Runtime ABI 2: the context
+  layout moved to `gir::abi`, the builder emits `theseus_miss_log`, `rt_sysread`/`rt_syswrite`
+  handle TPIDR, and programs link `libtheseus_rt.a`.
+- Difftests run every program lifted, interpreter-only and stripped (misses, then a rebuild from
+  the miss log), in parallel; new `t_indirect` test.
+
 - Jump tables: `br` targets resolved by dataflow over the function's code; GIR `switch`
   terminator; difftests build with jump tables (new `t_switch` test).
 - Target tiers: linux-x64 and windows-x64 (Tier 1), android-arm64 (Tier 2); macOS, iOS, linux-arm64,

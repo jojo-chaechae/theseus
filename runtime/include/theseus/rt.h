@@ -1,17 +1,17 @@
 // The runtime ABI shared by lifted code, the core runtime and source platform packs.
-// The context layout is mirrored in crates/llvm/src/lib.rs (loc_off, OFF_TPIDR*).
+// The context layout is mirrored in crates/gir/src/abi.rs (Ctx, loc_off).
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 
 // Bumped on any change to ThCtx, the rt_* entry points or the symbols the builder emits;
-// must equal llvm::ABI_VERSION.
-#define THESEUS_ABI_VERSION 1
+// must equal gir::abi::ABI_VERSION.
+#define THESEUS_ABI_VERSION 2
 
 typedef struct ThCtx {
     uint64_t x[31];   // 0
     uint64_t sp;      // 248
-    uint64_t pc;      // 256: last known guest pc (svc, trap)
+    uint64_t pc;      // 256: last known guest pc (svc, trap); the target for rt_interp_enter
     uint8_t n, z, c, v; // 264..267
     uint32_t pad0;    // 268
     uint64_t tpidr;   // 272: TPIDR_EL0
@@ -31,6 +31,11 @@ void rt_svc(ThCtx *c, uint32_t imm, uint64_t pc);
 uint64_t rt_sysread(ThCtx *c, uint32_t reg);
 void rt_syswrite(ThCtx *c, uint32_t reg, uint64_t v);
 _Noreturn void rt_trap(ThCtx *c, uint64_t pc, const char *why);
+
+// The interpreter fallback (crates/rt). rt_lookup returns rt_interp_enter, with the target in
+// c->pc, for addresses that have no lifted code.
+void rt_interp_init(const char *image_path, const char *miss_log, const void *fn_table, uint64_t count);
+void rt_interp_enter(ThCtx *c);
 
 // Core helpers for platform packs.
 _Noreturn void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

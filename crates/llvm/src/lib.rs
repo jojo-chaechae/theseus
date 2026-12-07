@@ -7,33 +7,19 @@
 //!
 //! The context layout must match `runtime/include/theseus/rt.h`.
 
+use gir::abi::{OFF_TPIDR, OFF_TPIDRRO, SYS_TPIDR_EL0, SYS_TPIDRRO_EL0, loc_off};
 use gir::{BinOp, Cast, Function, Loc, Op, Pred, Term, Ty, UnOp, Val};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
-/// The runtime ABI this emitter targets; must equal THESEUS_ABI_VERSION in rt.h.
-pub const ABI_VERSION: u32 = 1;
+/// The runtime ABI this emitter targets.
+pub use gir::abi::ABI_VERSION;
 
 pub struct ModuleMeta {
     pub entry: u64,
     pub image_path: String,
-}
-
-/// System registers the runtime keeps in the context (front-end encoding, AArch64 for now).
-const SYS_TPIDR_EL0: u32 = 0x5e82;
-const SYS_TPIDRRO_EL0: u32 = 0x5e83;
-const OFF_TPIDR: u64 = 272;
-const OFF_TPIDRRO: u64 = 280;
-
-fn loc_off(l: Loc) -> u64 {
-    match l {
-        Loc::X(n) => 8 * n as u64,
-        Loc::Sp => 248,
-        Loc::N => 264,
-        Loc::Z => 265,
-        Loc::C => 266,
-        Loc::V => 267,
-    }
+    /// Where the runtime appends the addresses it had to interpret (empty: no log).
+    pub miss_log: String,
 }
 
 fn loc_name(l: Loc) -> String {
@@ -121,6 +107,8 @@ pub fn emit_module(funcs: &[Function], meta: &ModuleMeta) -> String {
     writeln!(o, "@theseus_abi_version = hidden constant i32 {ABI_VERSION}").unwrap();
     let (n, text) = cstr(&meta.image_path);
     writeln!(o, "@theseus_image_path = hidden constant [{n} x i8] c\"{text}\"").unwrap();
+    let (n, text) = cstr(&meta.miss_log);
+    writeln!(o, "@theseus_miss_log = hidden constant [{n} x i8] c\"{text}\"").unwrap();
     m.out
 }
 

@@ -1,0 +1,324 @@
+//! A GIR interpreter: runs a lifted function directly, with the same semantics the LLVM back end
+//! gives it. The runtime uses it for guest code that discovery missed at build time; the
+//! differential tests also run whole programs through it.
+//!
+//! Everything outside the function (guest state, memory, calls, supervisor calls, system
+//! registers, traps) goes through a [`Host`].
+
+use gir::{BinOp, Cast, Function, Loc, Op, Pred, Term, Ty, UnOp};
+
+pub trait Host {
+    /// A guest location; flags are 0 or 1.
+    fn get(&mut self, l: Loc) -> u64;
+    fn set(&mut self, l: Loc, v: u64);
+    /// Little-endian load of `size` (1 to 16) bytes at a guest address.
+    fn load(&mut self, addr: u64, size: u32) -> u128;
+    fn store(&mut self, addr: u64, size: u32, v: u128);
+    fn fence(&mut self);
+    /// Call the guest function at `target` and return when it returns.
+    fn call(&mut self, target: u64);
+    fn svc(&mut self, imm: u32, pc: u64);
+    fn sys_read(&mut self, reg: u32) -> u64;
+    fn sys_write(&mut self, reg: u32, v: u64);
+    fn trap(&mut self, pc: u64, why: &str) -> !;
+}
+
+/// How a function left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    Return,
+    /// Continue at this guest address as a tail call: the caller of this function is the caller
+    /// of the target.
+    Tail(u64),
+}
+
+fn sext(v: u128, ty: Ty) -> i128 {
+    let s = 128 - ty.bits();
+    ((v << s) as i128) >> s
+}
+
+fn fshr(a: u128, b: u128, c: u128, ty: Ty) -> u128 {
+    let w = ty.bits();
+    let s = (c % w as u128) as u32;
+    if s == 0 { b } else { ((b >> s) | (a << (w - s))) & ty.mask() }
+}
+
+fn bin(op: BinOp, a: u128, b: u128, ty: Ty) -> u128 {
+    let w = ty.bits();
+    let shift = |b: u128| -> u32 {
+        assert!(b < w as u128, "GIR shift by {b} at width {w}: the front end must mask shift amounts");
+        b as u32
+    };
+    let r = match op {
+        BinOp::Add => a.wrapping_add(b),
+        BinOp::Sub => a.wrapping_sub(b),
+        BinOp::Mul => a.wrapping_mul(b),
+        BinOp::And => a & b,
+        BinOp::Or => a | b,
+        BinOp::Xor => a ^ b,
+        BinOp::Shl => a << shift(b),
+        BinOp::Lshr => a >> shift(b),
+        BinOp::Ashr => (sext(a, ty) >> shift(b)) as u128,
+        BinOp::UDiv => a.checked_div(b).unwrap_or(0),
+        BinOp::SDiv => {
+            let (sa, sb) = (sext(a, ty), sext(b, ty));
+            if sb == 0 {
+                0
+            } else if sb == -1 {
+                // MIN / -1 = MIN, which is what wrapping negation gives at every width.
+                (sa as u128).wrapping_neg()
+            } else {
+                (sa / sb) as u128
+            }
+        }
+    };
+    r & ty.mask()
+}
+
+fn un(op: UnOp, a: u128, ty: Ty) -> u128 {
+    let pad = 128 - ty.bits();
+    match op {
+        UnOp::Not => !a & ty.mask(),
+        UnOp::Clz => (a.leading_zeros() - pad) as u128,
+        UnOp::Rbit => a.reverse_bits() >> pad,
+        UnOp::Bswap => {
+            assert!(ty.bits().is_multiple_of(8), "bswap of {ty}");
+            a.swap_bytes() >> pad
+        }
+        UnOp::Popcnt => a.count_ones() as u128,
+    }
+}
+
+fn cmp(p: Pred, a: u128, b: u128, ty: Ty) -> bool {
+    let (sa, sb) = (sext(a, ty), sext(b, ty));
+    match p {
+        Pred::Eq => a == b,
+        Pred::Ne => a != b,
+        Pred::Ult => a < b,
+        Pred::Ule => a <= b,
+        Pred::Ugt => a > b,
+        Pred::Uge => a >= b,
+        Pred::Slt => sa < sb,
+        Pred::Sle => sa <= sb,
+        Pred::Sgt => sa > sb,
+        Pred::Sge => sa >= sb,
+    }
+}
+
+/// Run `f` from its entry block until it returns or tail-calls.
+pub fn run(f: &Function, h: &mut dyn Host) -> Exit {
+    let mut v = vec![0u128; f.vals.len()];
+    let mut blk = 0usize;
+    loop {
+        let b = &f.blocks[blk];
+        for inst in &b.insts {
+            let r = match &inst.op {
+                Op::Const(k) => *k,
+                Op::Get(l) => h.get(*l) as u128,
+                Op::Set(l, x) => {
+                    h.set(*l, v[x.0 as usize] as u64);
+                    continue;
+                }
+                Op::Bin(op, a, b) => bin(*op, v[a.0 as usize], v[b.0 as usize], f.ty(*a)),
+                Op::Un(op, a) => un(*op, v[a.0 as usize], f.ty(*a)),
+                Op::Cmp(p, a, b) => cmp(*p, v[a.0 as usize], v[b.0 as usize], f.ty(*a)) as u128,
+                Op::Select(c, a, b) => {
+                    if v[c.0 as usize] & 1 == 1 {
+                        v[a.0 as usize]
+                    } else {
+                        v[b.0 as usize]
+                    }
+                }
+                Op::Cast(k, x) => {
+                    let to = f.ty(inst.dst.expect("cast without a result"));
+                    let x_ = v[x.0 as usize];
+                    match k {
+                        Cast::Zext => x_,
+                        Cast::Sext => sext(x_, f.ty(*x)) as u128 & to.mask(),
+                        Cast::Trunc => x_ & to.mask(),
+                    }
+                }
+                Op::Fshr(a, b, c) => fshr(v[a.0 as usize], v[b.0 as usize], v[c.0 as usize], f.ty(*a)),
+                Op::Load(a) => {
+                    let ty = f.ty(inst.dst.expect("load without a result"));
+                    h.load(v[a.0 as usize] as u64, ty.bits().div_ceil(8))
+                }
+                Op::Store(a, x) => {
+                    let ty = f.ty(*x);
+                    h.store(v[a.0 as usize] as u64, ty.bits().div_ceil(8), v[x.0 as usize]);
+                    continue;
+                }
+                Op::Fence => {
+                    h.fence();
+                    continue;
+                }
+                Op::Call(t) => {
+                    h.call(*t);
+                    continue;
+                }
+                Op::CallIndirect(t) => {
+                    h.call(v[t.0 as usize] as u64);
+                    continue;
+                }
+                Op::Svc { imm, pc } => {
+                    h.svc(*imm, *pc);
+                    continue;
+                }
+                Op::SysRead(r) => h.sys_read(*r) as u128,
+                Op::SysWrite(r, x) => {
+                    h.sys_write(*r, v[x.0 as usize] as u64);
+                    continue;
+                }
+            };
+            if let Some(d) = inst.dst {
+                v[d.0 as usize] = r;
+            }
+        }
+        blk = match &b.term {
+            Term::Open => panic!("unterminated block in {}", f.name),
+            Term::Br(t) => t.0 as usize,
+            Term::CondBr(c, t, e) => {
+                if v[c.0 as usize] & 1 == 1 {
+                    t.0 as usize
+                } else {
+                    e.0 as usize
+                }
+            }
+            Term::Ret => return Exit::Return,
+            Term::TailCall(a) => return Exit::Tail(*a),
+            Term::TailIndirect(x) => return Exit::Tail(v[x.0 as usize] as u64),
+            Term::Switch(x, cases) => {
+                let a = v[x.0 as usize] as u64;
+                match cases.iter().find(|(k, _)| *k == a) {
+                    Some((_, t)) => t.0 as usize,
+                    None => return Exit::Tail(a),
+                }
+            }
+            Term::Trap { pc, why } => h.trap(*pc, why),
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gir::abi::Ctx;
+    use gir::{Builder, Term};
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct Mock {
+        ctx: Ctx,
+        mem: BTreeMap<u64, u8>,
+        calls: Vec<u64>,
+    }
+
+    impl Host for Mock {
+        fn get(&mut self, l: Loc) -> u64 {
+            self.ctx.get(l)
+        }
+        fn set(&mut self, l: Loc, v: u64) {
+            self.ctx.set(l, v)
+        }
+        fn load(&mut self, addr: u64, size: u32) -> u128 {
+            (0..size as u64).map(|i| (*self.mem.get(&(addr + i)).unwrap_or(&0) as u128) << (8 * i)).sum()
+        }
+        fn store(&mut self, addr: u64, size: u32, v: u128) {
+            for i in 0..size as u64 {
+                self.mem.insert(addr + i, (v >> (8 * i)) as u8);
+            }
+        }
+        fn fence(&mut self) {}
+        fn call(&mut self, target: u64) {
+            self.calls.push(target);
+        }
+        fn svc(&mut self, _: u32, _: u64) {}
+        fn sys_read(&mut self, _: u32) -> u64 {
+            0
+        }
+        fn sys_write(&mut self, _: u32, _: u64) {}
+        fn trap(&mut self, pc: u64, why: &str) -> ! {
+            panic!("trap at {pc:#x}: {why}")
+        }
+    }
+
+    #[test]
+    fn arithmetic_edges() {
+        let t32 = Ty::I32;
+        assert_eq!(bin(BinOp::SDiv, 0x8000_0000, 0xffff_ffff, t32), 0x8000_0000);
+        assert_eq!(bin(BinOp::SDiv, 7, 0, t32), 0);
+        assert_eq!(bin(BinOp::SDiv, (-7i32) as u32 as u128, 2, t32), (-3i32) as u32 as u128);
+        assert_eq!(bin(BinOp::UDiv, 7, 0, t32), 0);
+        assert_eq!(bin(BinOp::Ashr, 0x8000_0000, 31, t32), 0xffff_ffff);
+        assert_eq!(bin(BinOp::Sub, 0, 1, Ty::I64), u64::MAX as u128);
+        assert_eq!(bin(BinOp::SDiv, 1u128 << 127, u128::MAX, Ty::I128), 1u128 << 127);
+        assert_eq!(un(UnOp::Clz, 0, t32), 32);
+        assert_eq!(un(UnOp::Clz, 1, Ty::I64), 63);
+        assert_eq!(un(UnOp::Rbit, 1, t32), 0x8000_0000);
+        assert_eq!(un(UnOp::Bswap, 0x1122_3344, t32), 0x4433_2211);
+        assert_eq!(fshr(0x1, 0x0, 4, t32), 0x1000_0000);
+        assert_eq!(fshr(0xdead, 0xbeef, 32, t32), 0xbeef);
+        assert!(cmp(Pred::Slt, 0xff, 0x01, Ty::I8));
+        assert!(!cmp(Pred::Ult, 0xff, 0x01, Ty::I8));
+    }
+
+    /// x0 = sum of 1..=x0 with a loop, store it at x1, call 0x1000, return.
+    #[test]
+    fn loop_memory_and_calls() {
+        let mut b = Builder::new(Function::new(0x100, "t"));
+        let entry = b.f.add_block(0x100);
+        let head = b.f.add_block(0x104);
+        let body = b.f.add_block(0x108);
+        let done = b.f.add_block(0x10c);
+        b.switch_to(entry);
+        let z = b.konst(Ty::I64, 0);
+        b.set(Loc::X(2), z);
+        b.terminate(Term::Br(head));
+        b.switch_to(head);
+        let n = b.get(Loc::X(0));
+        let c = b.cmp_k(Pred::Eq, n, 0);
+        b.terminate(Term::CondBr(c, done, body));
+        b.switch_to(body);
+        let n = b.get(Loc::X(0));
+        let s = b.get(Loc::X(2));
+        let s = b.add(s, n);
+        b.set(Loc::X(2), s);
+        let n = b.bin_k(BinOp::Sub, n, 1);
+        b.set(Loc::X(0), n);
+        b.terminate(Term::Br(head));
+        b.switch_to(done);
+        let p = b.get(Loc::X(1));
+        let s = b.get(Loc::X(2));
+        let s32 = b.trunc(s, Ty::I32);
+        b.store(p, s32);
+        b.call(0x1000);
+        b.terminate(Term::Ret);
+        let f = b.finish();
+
+        let mut h = Mock::default();
+        h.ctx.x[0] = 10;
+        h.ctx.x[1] = 0x5000;
+        assert_eq!(run(&f, &mut h), Exit::Return);
+        assert_eq!(h.load(0x5000, 4), 55);
+        assert_eq!(h.load(0x5004, 4), 0);
+        assert_eq!(h.calls, vec![0x1000]);
+    }
+
+    #[test]
+    fn switch_falls_back_to_tail() {
+        let mut b = Builder::new(Function::new(0x200, "s"));
+        let entry = b.f.add_block(0x200);
+        let case = b.f.add_block(0x210);
+        b.switch_to(entry);
+        let x = b.get(Loc::X(0));
+        b.terminate(Term::Switch(x, vec![(0x210, case)]));
+        b.switch_to(case);
+        b.terminate(Term::Ret);
+        let f = b.finish();
+        let mut h = Mock::default();
+        h.ctx.x[0] = 0x210;
+        assert_eq!(run(&f, &mut h), Exit::Return);
+        h.ctx.x[0] = 0x9999;
+        assert_eq!(run(&f, &mut h), Exit::Tail(0x9999));
+    }
+}

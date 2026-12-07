@@ -13,6 +13,7 @@ theseus-gir = { path = "crates/gir" }
 theseus-a64 = { path = "crates/a64" }
 theseus-llvm = { path = "crates/llvm" }
 theseus-image = { path = "crates/image" }
+theseus-interp = { path = "crates/interp" }
 
 [profile.release]
 debug = 1

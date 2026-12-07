@@ -29,8 +29,25 @@ name = "theseus-image"
 version = "0.1.0"
 
 [[package]]
+name = "theseus-interp"
+version = "0.1.0"
+dependencies = [
+ "theseus-gir",
+]
+
+[[package]]
 name = "theseus-llvm"
 version = "0.1.0"
 dependencies = [
  "theseus-gir",
+]
+
+[[package]]
+name = "theseus-rt"
+version = "0.1.0"
+dependencies = [
+ "theseus-a64",
+ "theseus-gir",
+ "theseus-image",
+ "theseus-interp",
 ]

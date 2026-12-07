@@ -7,6 +7,8 @@
 //! context only where something else can observe it). Guest memory is explicit loads and stores at
 //! guest addresses, which are host addresses.
 
+pub mod abi;
+
 use std::collections::BTreeSet;
 use std::fmt;
 

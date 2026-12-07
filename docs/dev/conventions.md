@@ -49,7 +49,8 @@ Project-wide rules for code, tests, docs and commits. [AGENTS.md](../../AGENTS.m
 - C11 with GNU extensions, compiled by clang. Four-space indentation, `snake_case`, `th_`/`rt_`
   prefixes for runtime symbols, `plat_` for the source pack hooks.
 - The context layout and every `rt_*` entry point are part of the runtime ABI: a change bumps
-  `THESEUS_ABI_VERSION` in `rt.h` and `llvm::ABI_VERSION` together.
+  `THESEUS_ABI_VERSION` in `rt.h` and `gir::abi::ABI_VERSION` together; the context layout is
+  mirrored in `crates/gir/src/abi.rs` (`Ctx`, checked by its unit test).
 
 ## Docs
 

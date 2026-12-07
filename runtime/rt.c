@@ -24,6 +24,7 @@ extern const uint64_t theseus_fn_count;
 extern const uint64_t theseus_entry;
 extern const char theseus_image_path[];
 extern const uint32_t theseus_abi_version;
+extern const char theseus_miss_log[];
 
 _Noreturn void rt_fatal(const char *fmt, ...) {
     va_list ap;
@@ -44,8 +45,9 @@ ThGuestFn rt_lookup(ThCtx *c, uint64_t addr) {
         if (a < addr) lo = mid + 1;
         else hi = mid;
     }
-    rt_fatal("no lifted code at %#llx (called with lr %#llx)", (unsigned long long)addr,
-             (unsigned long long)c->x[30]);
+    // Code the build did not find: interpret it (and log it for the next build).
+    c->pc = addr;
+    return rt_interp_enter;
 }
 
 void rt_svc(ThCtx *c, uint32_t imm, uint64_t pc) {
@@ -57,6 +59,10 @@ uint64_t rt_sysread(ThCtx *c, uint32_t reg) {
     uint64_t v;
     if (plat_sysread(c, reg, &v)) return v;
     switch (reg) {
+    case TH_SYS_TPIDR_EL0:
+        return c->tpidr;
+    case TH_SYS_TPIDRRO_EL0:
+        return c->tpidrro;
     case TH_SYS_FPCR:
     case TH_SYS_FPSR:
         return 0;
@@ -79,6 +85,9 @@ uint64_t rt_sysread(ThCtx *c, uint32_t reg) {
 void rt_syswrite(ThCtx *c, uint32_t reg, uint64_t v) {
     if (plat_syswrite(c, reg, v)) return;
     switch (reg) {
+    case TH_SYS_TPIDR_EL0:
+        c->tpidr = v;
+        return;
     case TH_SYS_FPCR:
     case TH_SYS_FPSR:
         return;
@@ -182,6 +191,9 @@ int main(int argc, char **argv) {
     const char *path = getenv("THESEUS_IMAGE");
     if (!path) path = theseus_image_path;
     load_image(path);
+    const char *miss_log = getenv("THESEUS_MISS_LOG");
+    if (!miss_log) miss_log = theseus_miss_log;
+    rt_interp_init(path, miss_log, theseus_fn_table, theseus_fn_count);
 
     static ThCtx ctx;
     size_t stack_size = 8u << 20;

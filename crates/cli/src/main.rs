@@ -8,13 +8,20 @@ theseus: static recompilation framework
 
 usage:
   theseus disasm <image> [--func <hex addr>]   decoded instructions per function
-  theseus lift   <image> [--gir] [-o <file>]   GIR (--gir) or LLVM IR
+  theseus lift   <image> [--gir] [-o <file>] [--roots <file>]   GIR (--gir) or LLVM IR
   theseus build  <image> -o <exe> [--work <dir>] [--cc <clang>] [--opt <level>]
-  theseus stats  <image>                       functions, instructions, unsupported words
+                 [--roots <file>] [--interp-only]
+  theseus stats  <image> [--roots <file>]      functions, instructions, unsupported words
   theseus --version
+
+build options:
+  --roots <file>   extra function starts, one hex address per line ('#' starts a comment);
+                   the <exe>.misses log a built program writes is in this format
+  --interp-only    lift nothing: every guest function runs in the runtime's interpreter
 
 environment:
   THESEUS_RUNTIME   runtime source folder (default: the repository's runtime/)
+  THESEUS_RTLIB     the runtime's Rust half, libtheseus_rt.a (default: next to this executable)
 ";
 
 fn main() -> ExitCode {
@@ -89,6 +96,20 @@ fn parse_hex(s: &str) -> Result<u64, String> {
     u64::from_str_radix(s.trim_start_matches("0x"), 16).map_err(|e| format!("{s}: {e}"))
 }
 
+/// Extra discovery roots from `--roots <file>`, deduplicated.
+fn roots(a: &Args) -> Result<Vec<u64>, String> {
+    let Some(p) = a.value("--roots") else { return Ok(Vec::new()) };
+    let text = std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
+    let mut v = std::collections::BTreeSet::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap().trim();
+        if !line.is_empty() {
+            v.insert(parse_hex(line).map_err(|e| format!("{p}:{}: {e}", i + 1))?);
+        }
+    }
+    Ok(v.into_iter().collect())
+}
+
 fn disasm(args: &[String]) -> Result<(), String> {
     let a = Args::parse(args, &["--func"]);
     let (_, img) = load(&a)?;
@@ -113,13 +134,15 @@ fn disasm(args: &[String]) -> Result<(), String> {
 }
 
 fn lift(args: &[String]) -> Result<(), String> {
-    let a = Args::parse(args, &["-o"]);
+    let a = Args::parse(args, &["-o", "--roots"]);
     let (path, img) = load(&a)?;
-    let funcs = a64::lift_program(&img);
+    let funcs = a64::lift_program(&img, &roots(&a)?);
     let text = if a.flag("--gir") {
         funcs.iter().map(|f| f.to_string()).collect::<Vec<_>>().join("\n")
     } else {
-        llvm::emit_module(&funcs, &llvm::ModuleMeta { entry: img.entry, image_path: path.display().to_string() })
+        let meta =
+            llvm::ModuleMeta { entry: img.entry, image_path: path.display().to_string(), miss_log: String::new() };
+        llvm::emit_module(&funcs, &meta)
     };
     match a.value("-o") {
         Some(o) => std::fs::write(o, text).map_err(|e| format!("{o}: {e}")),
@@ -130,8 +153,8 @@ fn lift(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn unsupported(img: &image::Image) -> (usize, usize, Vec<(u64, u32)>) {
-    let starts = a64::discover(img, &[]);
+fn unsupported(img: &image::Image, extra: &[u64]) -> (usize, usize, Vec<(u64, u32)>) {
+    let starts = a64::discover(img, extra);
     let mut seen = std::collections::BTreeMap::new();
     for &f in &starts {
         for (pc, k) in a64::traverse(img, f, &starts).insns {
@@ -147,9 +170,9 @@ fn unsupported(img: &image::Image) -> (usize, usize, Vec<(u64, u32)>) {
 }
 
 fn stats(args: &[String]) -> Result<(), String> {
-    let a = Args::parse(args, &[]);
+    let a = Args::parse(args, &["--roots"]);
     let (_, img) = load(&a)?;
-    let (nf, ni, unknown) = unsupported(&img);
+    let (nf, ni, unknown) = unsupported(&img, &roots(&a)?);
     println!("{nf} functions, {ni} instructions, {} unsupported", unknown.len());
     for (pc, w) in unknown.iter().take(50) {
         println!("  {pc:#x}: {w:08x}");
@@ -162,6 +185,21 @@ fn runtime_dir() -> PathBuf {
         Some(p) => PathBuf::from(p),
         None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime"),
     }
+}
+
+/// The runtime's Rust half (crates/rt), built by cargo next to the `theseus` executable.
+fn rtlib() -> Result<PathBuf, String> {
+    let p = match std::env::var_os("THESEUS_RTLIB") {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let exe = std::env::current_exe().map_err(|e| format!("locating the theseus executable: {e}"))?;
+            exe.with_file_name("libtheseus_rt.a")
+        }
+    };
+    if !p.is_file() {
+        return Err(format!("runtime library {} not found (build the workspace, or set THESEUS_RTLIB)", p.display()));
+    }
+    Ok(p)
 }
 
 /// The source platform pack's runtime half for this image. Only one exists so far.
@@ -180,7 +218,7 @@ fn c_sources(dir: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn build(args: &[String]) -> Result<(), String> {
-    let a = Args::parse(args, &["-o", "--work", "--cc", "--opt"]);
+    let a = Args::parse(args, &["-o", "--work", "--cc", "--opt", "--roots"]);
     let (path, img) = load(&a)?;
     let out = PathBuf::from(a.value("-o").ok_or("build needs -o <exe>")?);
     let work = match a.value("--work") {
@@ -189,12 +227,24 @@ fn build(args: &[String]) -> Result<(), String> {
     };
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
 
-    let (_, _, unknown) = unsupported(&img);
-    if !unknown.is_empty() {
-        eprintln!("theseus: warning: {} unsupported instructions (they trap if reached)", unknown.len());
-    }
-    let funcs = a64::lift_program(&img);
-    let ll = llvm::emit_module(&funcs, &llvm::ModuleMeta { entry: img.entry, image_path: path.display().to_string() });
+    let extra = roots(&a)?;
+    let interp_only = a.flag("--interp-only");
+    let funcs = if interp_only {
+        Vec::new()
+    } else {
+        let (_, _, unknown) = unsupported(&img, &extra);
+        if !unknown.is_empty() {
+            eprintln!("theseus: warning: {} unsupported instructions (they trap if reached)", unknown.len());
+        }
+        a64::lift_program(&img, &extra)
+    };
+    let out_abs = std::path::absolute(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let meta = llvm::ModuleMeta {
+        entry: img.entry,
+        image_path: path.display().to_string(),
+        miss_log: format!("{}.misses", out_abs.display()),
+    };
+    let ll = llvm::emit_module(&funcs, &meta);
     let ll_path = work.join("lifted.ll");
     std::fs::write(&ll_path, ll).map_err(|e| format!("{}: {e}", ll_path.display()))?;
 
@@ -209,6 +259,9 @@ fn build(args: &[String]) -> Result<(), String> {
         .arg(&ll_path);
     cmd.args(c_sources(&rt)?);
     cmd.args(c_sources(&plat)?);
+    cmd.arg(rtlib()?);
+    // What the Rust standard library in libtheseus_rt.a needs (rustc --print native-static-libs).
+    cmd.args(["-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl"]);
     cmd.arg("-o").arg(&out);
     let st = cmd.status().map_err(|e| format!("running the compiler: {e}"))?;
     if !st.success() {

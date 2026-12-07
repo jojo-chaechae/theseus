@@ -33,8 +33,8 @@ pub fn function_name(img: &image::Image, addr: u64) -> String {
     }
 }
 
-/// Lift every discovered function.
-pub fn lift_program(img: &image::Image) -> Vec<gir::Function> {
-    let starts = discover(img, &[]);
+/// Lift every function discovered from the image's own roots plus `extra`.
+pub fn lift_program(img: &image::Image, extra: &[u64]) -> Vec<gir::Function> {
+    let starts = discover(img, extra);
     starts.iter().map(|&a| lift_function(img, a, &function_name(img, a), &starts)).collect()
 }

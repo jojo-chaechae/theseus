@@ -52,8 +52,13 @@ AnyPS5's `TechnicalDebt.md`.
   ([rt.c](../../runtime/rt.c)). [portability]
 - One guest thread: the context is a static in `main`; nothing is thread-safe
   ([rt.c](../../runtime/rt.c)). [correctness]
-- No fallback for code discovery missed: a lookup miss is fatal ([rt.c](../../runtime/rt.c)
-  `rt_lookup`). [correctness]
+- The interpreter fallback lifts from the image file, not from guest memory: code written or
+  patched at run time is not seen ([rt/lib.rs](../../crates/rt/src/lib.rs)). [correctness]
+- The interpreter fallback always uses the AArch64 front end; the runtime has no notion of the
+  source ISA yet ([rt/lib.rs](../../crates/rt/src/lib.rs)). [portability]
+- The GIR interpreter walks the IR directly and allocates the value array per call; nothing is
+  compiled or JIT-ed at run time, so heavily missed code runs slowly
+  ([interp/lib.rs](../../crates/interp/src/lib.rs)). [perf]
 - Guest segments are mapped read-write regardless of their ELF flags; guest code is never
   executed, but guest writes to read-only data are not caught ([rt.c](../../runtime/rt.c)). [correctness]
 - `FPCR`/`FPSR` reads return 0 and writes are ignored; `CTR_EL0` and `DCZID_EL0` return fixed
@@ -68,8 +73,13 @@ AnyPS5's `TechnicalDebt.md`.
 
 ## Builder
 
-- The builder finds the runtime and the pack's runtime through `CARGO_MANIFEST_DIR`: it only works
-  from a source checkout, not as an installed tool ([main.rs](../../crates/cli/src/main.rs)). [builder]
+- The builder finds the runtime and the pack's runtime through `CARGO_MANIFEST_DIR`, and
+  `libtheseus_rt.a` next to its own executable: it only works from a source checkout, not as an
+  installed tool ([main.rs](../../crates/cli/src/main.rs)). [builder]
+- The native libraries the Rust runtime needs are a fixed Linux list in the builder, not taken from
+  the target ([main.rs](../../crates/cli/src/main.rs)). [builder] [portability]
+- The miss log path is the absolute `<exe>.misses` at build time; a moved executable writes to the
+  old place, or warns and logs nothing if it cannot (`THESEUS_MISS_LOG` overrides). [builder]
 - Discovery traverses every function to a fixed point, then the lift traverses each again, and
   `build` runs discovery a third time for the unsupported-instruction count. [builder] [perf]
 - Only ELF64 AArch64 images are read; the source platform pack is chosen implicitly

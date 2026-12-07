@@ -23,6 +23,8 @@ Contributing: [CONTRIBUTING.md](CONTRIBUTING.md); rules: [docs/dev/conventions.m
 | `crates/gir` | Guest IR: SSA over guest state and guest memory |
 | `crates/a64` | AArch64 front end: decoder, function discovery, lift to GIR |
 | `crates/llvm` | GIR to LLVM IR |
+| `crates/interp` | GIR interpreter (the runtime fallback, and a second reference for the back end) |
+| `crates/rt` | The runtime's Rust half: lifts and interprets code the build missed, writes the miss log |
 | `crates/image` | Executable images (ELF64 so far) |
 | `crates/cli` | `theseus`, the builder |
 | `runtime/` | Core runtime (C): guest image mapping, function lookup, traps, the runtime ABI (`include/theseus/rt.h`) |

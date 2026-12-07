@@ -85,7 +85,7 @@ Each has its own number, bumped independently, and checked where two parts meet:
 | Number | Where | Checked |
 |---|---|---|
 | Release version | `Cargo.toml` workspace version, `theseus --version`, git tag | Builds print it; game folders record it |
-| Runtime ABI | `THESEUS_ABI_VERSION` in `runtime/include/theseus/rt.h`, `llvm::ABI_VERSION` | The runtime refuses lifted code of another ABI at start |
+| Runtime ABI | `THESEUS_ABI_VERSION` in `runtime/include/theseus/rt.h`, `gir::abi::ABI_VERSION` | The runtime refuses lifted code of another ABI at start |
 | GIR format | when GIR gets a serialized form (caches) | Cache keys include it |
 | Game pack format | `format = N` in each game pack | The builder refuses unknown formats |
 | Pack versions | each source/target pack's own version | Recorded in the build stamp |

@@ -1,0 +1,20 @@
+[package]
+name = "theseus-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The runtime's Rust half, linked into every built program next to runtime/*.c. Its rt_* imports
+# are resolved only by that final link, so it has no test binary of its own; the difftests cover it.
+[lib]
+name = "theseus_rt"
+crate-type = ["staticlib"]
+test = false
+doctest = false
+
+[dependencies]
+theseus-gir.workspace = true
+theseus-a64.workspace = true
+theseus-image.workspace = true
+theseus-interp.workspace = true
