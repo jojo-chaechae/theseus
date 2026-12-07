@@ -156,12 +156,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "theseus-switch1-gpu"
+version = "0.1.0"
+
+[[package]]
 name = "theseus-switch1-rt"
 version = "0.1.0"
 dependencies = [
  "theseus-rt",
  "theseus-sdl",
- "theseus-switch1",
+ "theseus-switch1-gpu",
  "theseus-vulkan",
 ]
 

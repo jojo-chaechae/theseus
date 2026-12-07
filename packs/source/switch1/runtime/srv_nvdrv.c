@@ -569,7 +569,7 @@ static uint32_t as_ioctl(uint32_t group, uint32_t nr, uint8_t *a, uint32_t size,
 }
 
 // ---- nvhost-gpu: command channels ------------------------------------------------------------
-// A submission's command lists run at once (gpu.c), and its fence is reached when it returns.
+// A submission's command lists run at once (rt/src/gpu.rs), and its fence is reached when it returns.
 
 typedef struct {
     uint32_t syncpt;

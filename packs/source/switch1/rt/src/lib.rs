@@ -15,8 +15,9 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-use switch1::surface;
+use switch1_gpu::surface;
 
+mod gpu;
 mod png;
 
 unsafe extern "C" {

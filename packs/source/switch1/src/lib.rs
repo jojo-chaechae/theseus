@@ -12,7 +12,6 @@ pub mod nca;
 pub mod nso;
 pub mod pfs0;
 pub mod romfs;
-pub mod surface;
 pub mod title;
 
 use std::fmt;

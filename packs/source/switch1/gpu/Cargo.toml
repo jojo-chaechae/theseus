@@ -1,0 +1,11 @@
+[package]
+name = "theseus-switch1-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The console's GPU as data: surface layouts, the macro engine. No host GPU and no runtime here, so
+# it is tested on its own; the runtime (rt/) drives it.
+[lib]
+name = "switch1_gpu"

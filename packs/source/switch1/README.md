@@ -72,14 +72,16 @@ them).
 Files: `horizon.c` (settings, address space, process start, memory and info SVCs, dispatch),
 `kernel.c` (handles, threads, synchronization, events), `ipc.c`, `sm.c` (the service list) and
 `srv_<service>.c`: `lm`, `apm`, `am` (`appletOE`), `aoc`, `pctl`, `nvdrv`, `vi`, `hid`, `audio`
-(`audren:u`), `audout`, `mm` (`mm:u`), `time`, `fs` (`fsp-srv`), `acc`, `set`, `pl`; `gpu.c` runs
-GPU command lists.
+(`audren:u`), `audout`, `mm` (`mm:u`), `time`, `fs` (`fsp-srv`), `acc`, `set`, `pl`. The Rust
+half is `rt/`: the GPU's command processor (`gpu.rs`) and the display. `gpu/` holds the GPU as
+data, without a host GPU: surface layouts and the macro engine.
 
 GPU work goes through `nvdrv`: nvmap handles, the GPU address space (`nvhost-as-gpu`, with a page
 table from GPU addresses to guest memory), syncpoints and channels. A channel submission runs at
-once in `gpu.c`: its command lists bind engines to subchannels and set their registers, and what
-touches memory the CPU reads is done (semaphore releases and reports, inline uploads,
-pitch-linear copies); drawing is not. The video engines (`nvhost-nvdec`, `nvhost-vic`) are host1x
+once in `rt/src/gpu.rs`: its command lists bind engines to subchannels and set their registers,
+3D macros run (NVN draws through them), and what touches memory the CPU reads is done (semaphore
+releases and reports, inline uploads, pitch-linear copies); drawing is not. Firmware call 4
+(3D method 0x8c4), which macros wait on, sets scratch register 0 (0xd00) to 1 when done. The video engines (`nvhost-nvdec`, `nvhost-vic`) are host1x
 channels whose submissions only move their syncpoints. `vi` serves a layer's buffer queue over
 binder parcels; a 60 Hz thread takes queued buffers, hands the one it puts on screen to the
 display (`rt/`, Rust: a window through SDL3, Vulkan) and signals vsync. `hid` keeps the input

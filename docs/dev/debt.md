@@ -156,11 +156,12 @@ AnyPS5's `TechnicalDebt.md`.
   is kept but unused; the GPU is always a GM20B
   ([srv_nvdrv.c](../../packs/source/switch1/runtime/srv_nvdrv.c)). [silent-stub]
 - GPU: only what the CPU reads back runs: channel semaphores, 3D/compute report semaphores
-  (counters report 0), inline-to-memory uploads to pitch-linear memory and pitch-linear copies.
-  Draws, clears, compute dispatches, 2D blits and every other engine method only set registers;
-  copies with a block-linear side are dropped; syncpoint methods in command lists are ignored (the
-  submission's fence flags count); an acquire that memory does not satisfy yet is fatal
-  ([gpu.c](../../packs/source/switch1/runtime/gpu.c)). [silent-stub]
+  (counters report 0), inline-to-memory uploads to pitch-linear memory, pitch-linear copies and
+  3D macros. Draws, clears, compute dispatches, 2D blits and every other engine method only set
+  registers; firmware call 4 only sets scratch register 0; copies with a block-linear side are
+  dropped; syncpoint methods in command lists are ignored (the submission's fence flags count);
+  an acquire that memory does not satisfy yet is fatal
+  ([gpu.rs](../../packs/source/switch1/rt/src/gpu.rs)). [silent-stub]
 - `nvhost-nvdec` and `nvhost-vic`: command buffers are not run (no video decoding or composition):
   output frames keep what they held, the syncpoints move at once; buffer pinning hands out 32-bit
   addresses that are never reused ([srv_nvdrv.c](../../packs/source/switch1/runtime/srv_nvdrv.c)).

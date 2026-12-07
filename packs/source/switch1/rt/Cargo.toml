@@ -15,6 +15,6 @@ doctest = false
 
 [dependencies]
 theseus-rt.workspace = true
-theseus-switch1.workspace = true
+theseus-switch1-gpu.workspace = true
 theseus-sdl.workspace = true
 theseus-vulkan.workspace = true

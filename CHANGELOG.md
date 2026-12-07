@@ -17,6 +17,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 - `switch1` `hid`: scripted button presses (`THESEUS_INPUT="<seconds>:<button>[+<button>] ..."`),
   vibration devices (info, values, the active device list, mounted), and the style set event is
   signalled for a controller connected before the title asked for it, so titles see player 1.
+- `switch1` GPU command processor in Rust (`rt/src/gpu.rs`, replacing `gpu.c`) with the 3D
+  engine's macro processor (`gpu/src/mme.rs`): macro uploads and calls run, so the draws NVN
+  issues through macros reach the 3D engine's registers. Firmware call 4 completes.
 - `switch1` display: the frame vi puts on screen is shown in a window (SDL3) through Vulkan,
   deswizzled from block-linear or pitch-linear memory and scaled to fit; the keyboard stands in
   for player 1 (X/Z/S/A for A/B/X/Y, Q/W/1/2 for L/R/ZL/ZR, Return/Backspace for plus/minus,

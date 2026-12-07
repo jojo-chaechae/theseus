@@ -31,7 +31,7 @@ Contributing: [CONTRIBUTING.md](CONTRIBUTING.md); rules: [docs/dev/conventions.m
 | `crates/sdl` | A window with a Vulkan surface and its keyboard, through the system's SDL3 |
 | `crates/cli` | `theseus`, the builder |
 | `runtime/` | Core runtime (C): guest image mapping, function lookup, traps, the runtime ABI (`include/theseus/rt.h`) |
-| `packs/source/switch1/` | Switch 1 source pack: NSP/NCA/NSO loader (`theseus-switch1`), OS runtime (`runtime/`, C), display (`rt/`, Rust) |
+| `packs/source/switch1/` | Switch 1 source pack: NSP/NCA/NSO loader (`theseus-switch1`), OS runtime (`runtime/`, C), GPU as data (`gpu/`), GPU command processor and display (`rt/`) |
 | `packs/source/a64-linux-test/` | Test source platform: static AArch64 Linux programs, a few syscalls; its runtime half and the differential test programs |
 | `tools/difftest.py` | Runs every test program under qemu-aarch64 and as a Theseus build, and compares |
 
