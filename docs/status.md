@@ -19,13 +19,15 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   (`rt_thread_spawn`, `rt_thread_exit`); the test pack implements `clone` (threads),
   `set_tid_address`, `futex`, `gettid`, `sched_yield`. A cloned thread's first instruction starts
   in the interpreter and is logged like any other miss.
-- Scalar floating point and Advanced SIMD (ARMv8.0 without FP16 arithmetic and crypto): FP
+- Scalar floating point and Advanced SIMD (ARMv8.0 without FP16 arithmetic): FP
   arithmetic, fused multiply-add, min/max (FMIN/FMAX and the NM forms with Arm NaN rules), compares
   into NZCV, conditional compare and select, every rounding and conversion form (fixed point,
   binary16), the reciprocal and reciprocal square root estimates (bit-exact) and steps; integer
   vector arithmetic, saturating, halving, rounding, long/wide/narrow, pairwise and across-lanes
   forms, shifts by immediate and register, by-element forms, permutes, TBL/TBX, lane moves,
   immediates, and every SIMD&FP load and store (LD1-LD4/ST1-ST4, lane and replicate forms).
+  CRC32/CRC32C, the AES, SHA-1 and SHA-256 instructions and PMULL/PMUL through GIR helper calls the
+  runtime computes; DC/IC cache maintenance as no-ops.
   GIR has F16/F32/F64 and vector types (lane-wise casts, FP ops, shuffles, inserts, extracts) with
   one FP mode: round to nearest even, subnormals kept, quiet NaN results with unspecified payload.
   The runtime refuses FPCR writes that would change the mode (only DN and FZ16 pass). Runtime
@@ -35,7 +37,8 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   update's ExeFS over the base's; modules laid out as Horizon's loader does, dynamic relocations
   applied, relocated code pointers as discovery roots. `theseus title` lists a title's modules and
   build IDs; `stats`, `disasm` and `lift` take an NSP. On a reference game, discovery reaches 84% of
-  the executable words and the decoder knows all of them but 61 (crypto, CRC32, DC/IC).
+  the executable words, every instruction it reaches decodes (what does not is data after calls
+  that never return), and the whole program lifts to LLVM IR in about 30 s.
 - Function discovery: entry, symbols, call targets to a fixed point; branches to other function
   starts are tail calls, fall-through into another function is a tail call.
 - Jump tables: a forward dataflow over each function's discovered code evaluates `br` targets for
@@ -53,10 +56,10 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   the lifted test programs 10-30% smaller; `--full-sync` turns it off.
 - Runtime: maps the original image's segments at their own addresses, guest stack, traps with the
   guest pc.
-- Source pack `a64-linux-test` and `tools/difftest.py`: 9 test programs (2 of them also built with
+- Source pack `a64-linux-test` and `tools/difftest.py`: 10 test programs (2 of them also built with
   LSE, armv8.1-a) x 5 optimization levels x 3 build modes (lifted with no misses allowed; interpreter
-  only; symbols stripped, then rebuilt from the miss log with no misses left), 165/165 matching
-  qemu-aarch64 (stdout and exit code). Jump tables and SIMD enabled (`t_float`, `t_simd`).
+  only; symbols stripped, then rebuilt from the miss log with no misses left), 180/180 matching
+  qemu-aarch64 (stdout and exit code). Jump tables and SIMD enabled (`t_float`, `t_simd`, `t_crypto`).
 
 ## Next: 0.2.0 (AArch64 front end complete for user code)
 
@@ -72,7 +75,7 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
 The order to the 0.7.0 goal. The loader above is the first piece of 0.4.0, done early to measure
 the front end on real code.
 
-1. Front end gaps the reference game uses: CRC32/CRC32C, AES/SHA/PMULL, DC/IC.
+1. ~~Front end gaps the reference game uses: CRC32/CRC32C, AES/SHA/PMULL, DC/IC~~ (done).
 2. 0.3.0: the `ps4` target for the CPU core.
 3. 0.4.0: the rest of the `switch1` OS layer.
 

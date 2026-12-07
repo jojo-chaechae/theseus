@@ -262,6 +262,11 @@ impl Host for RtHost {
     fn sys_write(&mut self, reg: u32, v: u64) {
         unsafe { rt_syswrite(self.c, reg, v) }
     }
+    fn helper(&mut self, id: u32, args: &[u128]) -> u128 {
+        let mut a = [0u128; 3];
+        a[..args.len()].copy_from_slice(args);
+        helper(self.c, id, &a)
+    }
     fn trap(&mut self, pc: u64, why: &str) -> ! {
         let w = CString::new(why.replace('\0', "?")).unwrap();
         unsafe { rt_trap(self.c, pc, w.as_ptr()) }
@@ -292,6 +297,26 @@ pub unsafe extern "C" fn rt_interp_enter(c: *mut Ctx) {
             }
         }
     }
+}
+
+fn helper(c: *mut Ctx, id: u32, args: &[u128; 3]) -> u128 {
+    match a64::helpers::call(id, args) {
+        Some(r) => r,
+        None => {
+            let w = CString::new(format!("unknown front-end helper {id:#x}")).unwrap();
+            unsafe { rt_trap(c, (*c).pc, w.as_ptr()) }
+        }
+    }
+}
+
+/// `gir::Op::Helper` for lifted code: `p[1..4]` are the operands, the result goes to `p[0]`.
+///
+/// # Safety
+/// `c` is the running guest context, `p` points to four 16-byte aligned 128-bit values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_helper(c: *mut Ctx, id: u32, p: *mut [u128; 4]) {
+    let p = unsafe { &mut *p };
+    p[0] = helper(c, id, &[p[1], p[2], p[3]]);
 }
 
 // Arm's FRECPE / FRSQRTE for lifted code (the LLVM back end calls these a lane at a time).

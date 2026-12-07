@@ -18,11 +18,16 @@ AnyPS5's `TechnicalDebt.md`.
 
 ## CPU front end (AArch64)
 
-- DC/IC cache maintenance, SYS instructions and the RCpc unscaled forms (LDAPUR, STLUR) decode as
-  unknown and trap when reached ([decode.rs](../../crates/a64/src/decode.rs)). [correctness]
-- Not decoded (trap when reached): CRC32/CRC32C, FP16 arithmetic, crypto (AES, SHA, PMULL), PMUL, FRECPX,
-  FCVTXN, URECPE/URSQRTE, SUQADD/USQADD, and the ARMv8.1+ SIMD extensions (SQRDMLAH, dot product,
-  complex, BF16, FRINT32/64, FJCVTZS) ([simd.rs](../../crates/a64/src/simd.rs)). [correctness]
+- DC ZVA (DCZID_EL0 reports it prohibited), SYS instructions other than DC/IC cache maintenance,
+  and the RCpc unscaled forms (LDAPUR, STLUR) decode as unknown and trap when reached
+  ([decode.rs](../../crates/a64/src/decode.rs)). [correctness]
+- Not decoded (trap when reached): FP16 arithmetic, SHA-512, SHA-3, SM3/SM4, FRECPX, FCVTXN,
+  URECPE/URSQRTE, SUQADD/USQADD, and the ARMv8.1+ SIMD extensions (SQRDMLAH, dot product, complex,
+  BF16, FRINT32/64, FJCVTZS) ([simd.rs](../../crates/a64/src/simd.rs)). [correctness]
+- CRC32, AES, SHA-1/SHA-256 and polynomial multiplies are runtime calls (`rt_helper`) computed in
+  portable Rust, an instruction at a time; x86 hosts could use SSE4.2 `crc32`, AES-NI and
+  PCLMULQDQ inline ([helpers.rs](../../crates/a64/src/helpers.rs)). [perf]
+- IC IVAU does not invalidate lifted code (see the runtime's code-at-run-time entry). [correctness]
 - FPSR is stored and read back, but no instruction sets its exception flags or QC: saturation and
   FP exceptions are never recorded ([lift_simd.rs](../../crates/a64/src/lift_simd.rs)). [silent-stub]
 - NaN payloads are unspecified in GIR (results are some quiet NaN); guest code that inspects the

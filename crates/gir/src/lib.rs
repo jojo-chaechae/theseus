@@ -448,6 +448,10 @@ pub enum Op {
     /// Read / write a system register (front-end specific encoding).
     SysRead(u32),
     SysWrite(u32, Val),
+    /// A pure function of up to three operands of at most 128 bits, computed by the runtime on
+    /// behalf of the front end (front-end specific numbering): instructions with no GIR
+    /// expression worth having, such as AES rounds or CRC32.
+    Helper(u32, Vec<Val>),
 }
 
 #[derive(Clone, Debug)]
@@ -831,6 +835,15 @@ impl Builder {
         self.push(None, Op::Svc { imm, pc });
     }
 
+    pub fn helper(&mut self, id: u32, args: &[Val], ty: Ty) -> Val {
+        assert!(args.len() <= 3, "helper {id:#x}: more than three operands");
+        for &a in args {
+            assert!(self.ty(a).bits() <= 128, "helper {id:#x}: operand wider than 128 bits");
+        }
+        assert!(ty.bits() <= 128 && ty != Ty::I1, "helper {id:#x} returning {ty}");
+        self.emit(ty, Op::Helper(id, args.to_vec()))
+    }
+
     pub fn sys_read(&mut self, reg: u32) -> Val {
         self.emit(Ty::I64, Op::SysRead(reg))
     }
@@ -881,6 +894,10 @@ impl fmt::Display for Function {
                     Op::Svc { imm, pc } => write!(f, "svc {imm:#x} @{pc:#x}")?,
                     Op::SysRead(r) => write!(f, "sysread {r:#x}")?,
                     Op::SysWrite(r, v) => write!(f, "syswrite {r:#x}, {v}")?,
+                    Op::Helper(id, args) => {
+                        let a: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                        write!(f, "helper {id:#x}({})", a.join(", "))?
+                    }
                 }
                 writeln!(f)?;
             }

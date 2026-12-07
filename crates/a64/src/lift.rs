@@ -536,7 +536,14 @@ impl Lifter<'_> {
             Kind::Ret { .. } => self.b.terminate(Term::Ret),
             Kind::Svc { imm } => self.b.svc(imm, pc),
             Kind::Brk { imm } => self.b.terminate(Term::Trap { pc, why: format!("brk #{imm:#x}") }),
-            Kind::Hint | Kind::Prfm => {}
+            Kind::Hint | Kind::Prfm | Kind::CacheMaint => {}
+            Kind::Crc32 { c, sz, rd, rn, rm } => {
+                let acc = self.read(rn, false);
+                let data = self.read(rm, sz == 3);
+                let base = if c { crate::helpers::CRC32C } else { crate::helpers::CRC32 };
+                let r = self.b.helper(base + sz, &[acc, data], Ty::I32);
+                self.write(rd, r);
+            }
             Kind::Barrier => self.b.fence(),
             Kind::Mrs { rt, sysreg } => {
                 let v = if sysreg == sysreg::NZCV {

@@ -360,7 +360,13 @@ impl State {
                     self.store(a2, v2, size);
                 }
             }
-            Kind::BCond { .. } | Kind::Cbz { .. } | Kind::Tbz { .. } | Kind::Hint | Kind::Prfm | Kind::Barrier => {}
+            Kind::BCond { .. }
+            | Kind::Cbz { .. }
+            | Kind::Tbz { .. }
+            | Kind::Hint
+            | Kind::Prfm
+            | Kind::Barrier
+            | Kind::CacheMaint => {}
             Kind::B { link: true, .. } | Kind::Br { link: true, .. } | Kind::Svc { .. } => {
                 for r in (0..=18).chain([30]) {
                     self.clobber(Reg::X(r));
@@ -424,7 +430,8 @@ fn dests(k_: &Kind) -> Vec<Reg> {
         | Kind::CondSel { rd, .. }
         | Kind::Dp1 { rd, .. }
         | Kind::Dp2 { rd, .. }
-        | Kind::Dp3 { rd, .. } => vec![rd],
+        | Kind::Dp3 { rd, .. }
+        | Kind::Crc32 { rd, .. } => vec![rd],
         Kind::Mrs { rt, .. } | Kind::LoadAcq { rt, .. } | Kind::Atomic { rt, .. } => vec![rt],
         Kind::LoadEx { rt, rt2, .. } => [Some(rt), rt2].into_iter().flatten().collect(),
         Kind::StoreEx { rs, .. } | Kind::Cas { pair: false, rs, .. } => vec![rs],

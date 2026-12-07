@@ -121,6 +121,7 @@ pub fn emit_module(funcs: &[Function], meta: &ModuleMeta) -> String {
     o.push_str("declare void @rt_svc(ptr, i32, i64)\n");
     o.push_str("declare i64 @rt_sysread(ptr, i32)\n");
     o.push_str("declare void @rt_syswrite(ptr, i32, i64)\n");
+    o.push_str("declare void @rt_helper(ptr, i32, ptr)\n");
     o.push_str("declare void @rt_trap(ptr, i64, ptr) noreturn\n");
     for d in &m.decls {
         writeln!(o, "{d}").unwrap();
@@ -313,6 +314,48 @@ impl<'a> FnEmit<'a> {
         }
     }
 
+    /// A value of at most 128 bits as i128, zero-extended.
+    fn widen_i128(&mut self, v: Val, ty: Ty) -> String {
+        let sv = self.v(v);
+        if ty == Ty::I128 {
+            return sv;
+        }
+        let it = Ty::from_bits(ty.bits());
+        let x = if ty == it {
+            sv
+        } else {
+            let t = self.t();
+            self.line(format!("{t} = bitcast {ty} {sv} to {it}"));
+            t
+        };
+        if it == Ty::I128 {
+            return x;
+        }
+        let t = self.t();
+        self.line(format!("{t} = zext {it} {x} to i128"));
+        t
+    }
+
+    /// `d` = the low bits of the i128 `r` as `ty`.
+    fn narrow_i128(&mut self, d: &str, r: &str, ty: Ty) {
+        let it = Ty::from_bits(ty.bits());
+        let x = if it == Ty::I128 {
+            r.to_string()
+        } else if it == ty {
+            self.line(format!("{d} = trunc i128 {r} to {it}"));
+            return;
+        } else {
+            let t = self.t();
+            self.line(format!("{t} = trunc i128 {r} to {it}"));
+            t
+        };
+        if it == ty {
+            self.line(format!("{d} = add i128 {x}, 0"));
+        } else {
+            self.line(format!("{d} = bitcast {it} {x} to {ty}"));
+        }
+    }
+
     fn spill(&mut self, at: Sync) {
         for l in self.synced(at) {
             let n = loc_name(l);
@@ -373,6 +416,9 @@ impl<'a> FnEmit<'a> {
             let n = loc_name(l);
             self.line(format!("%l.{n} = alloca {}", l.ty()));
             self.line(format!("%p.{n} = getelementptr inbounds i8, ptr %c, i64 {}", loc_off(l)));
+        }
+        if f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i.op, Op::Helper(..)))) {
+            self.line("%helper = alloca [4 x i128], align 16");
         }
         self.reload(Sync::All);
         self.line("br label %b0");
@@ -716,6 +762,21 @@ impl<'a> FnEmit<'a> {
                 }
                 _ => self.line(format!("{d} = call i64 @rt_sysread(ptr %c, i32 {r})")),
             },
+            Op::Helper(id, args) => {
+                // Operands in slots 1..=3 as i128, the result in slot 0.
+                for (i, &a) in args.iter().enumerate() {
+                    let ty = self.ty(a);
+                    let x = self.widen_i128(a, ty);
+                    let p = self.t();
+                    self.line(format!("{p} = getelementptr inbounds [4 x i128], ptr %helper, i64 0, i64 {}", i + 1));
+                    self.line(format!("store i128 {x}, ptr {p}, align 16"));
+                }
+                self.line(format!("call void @rt_helper(ptr %c, i32 {id}, ptr %helper)"));
+                let r = self.t();
+                self.line(format!("{r} = load i128, ptr %helper, align 16"));
+                let ty = self.ty(dst.unwrap());
+                self.narrow_i128(&d, &r, ty);
+            }
             Op::SysWrite(r, v) => {
                 let val = self.v(*v);
                 if *r == SYS_FPSR {

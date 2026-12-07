@@ -630,6 +630,25 @@ impl Lifter<'_> {
 
             Simd::V3 { sh, op, rd, rn, rm } => self.v3(sh, op, rd, rn, rm),
             Simd::V2 { sh, op, rd, rn } => self.v2(sh, op, rd, rn),
+            Simd::Crypto { id, rd, rn, rm } => {
+                use crate::helpers::*;
+                let q = |l: &mut Self, r: u8| l.vread(r, Ty::I128);
+                let args = match id {
+                    AESMC | AESIMC | SHA1H => vec![q(self, rn)],
+                    AESE | AESD | SHA1SU1 | SHA256SU0 => vec![q(self, rd), q(self, rn)],
+                    _ => vec![q(self, rd), q(self, rn), q(self, rm)],
+                };
+                let r = self.b.helper(id, &args, Ty::I128);
+                self.vwrite(rd, r);
+            }
+            Simd::VD { q, es, op: VD::Pmull, rd, rn, rm } => {
+                let d = Ty::Vec(Elem::I64, 2);
+                let (a, b) = (self.vread(rn, d), self.vread(rm, d));
+                let (a, b) = (self.b.extract(a, q as u32), self.b.extract(b, q as u32));
+                let id = if es == 3 { crate::helpers::PMULL64 } else { crate::helpers::PMULL8 };
+                let r = self.b.helper(id, &[a, b], Ty::I128);
+                self.vwrite(rd, r);
+            }
             Simd::VD { q, es, op, rd, rn, rm } => {
                 let e = int_elem(8 << es);
                 let b = self.vhalf(rm, e, q);
@@ -823,6 +842,12 @@ impl Lifter<'_> {
             V3::Add => self.b.add(a, b),
             V3::Sub => self.b.sub(a, b),
             V3::Mul => self.b.mul(a, b),
+            V3::Pmul => {
+                let it = Ty::from_bits(ty.bits());
+                let (x, y) = (self.b.bitcast(a, it), self.b.bitcast(b, it));
+                let r = self.b.helper(crate::helpers::PMUL8, &[x, y], it);
+                self.b.bitcast(r, ty)
+            }
             V3::Mla | V3::Mls => {
                 let d = self.vread(rd, ty);
                 let p = self.b.mul(a, b);

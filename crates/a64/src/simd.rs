@@ -126,6 +126,7 @@ pub enum V3 {
     Uqshl,
     Sqrshl,
     Uqrshl,
+    Pmul,
     Addp,
     Smaxp,
     Sminp,
@@ -212,6 +213,8 @@ pub enum V2 {
 /// Three registers, wide or long (`es` is the narrow element size; Q uses the upper halves).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VD {
+    /// Polynomial multiply long: 8-bit lanes, or one 64-bit lane (`es` 3).
+    Pmull,
     Saddl,
     Uaddl,
     Saddw,
@@ -324,6 +327,13 @@ pub enum Perm {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Simd {
+    /// AES, SHA-1 and SHA-256 instructions: a [`crate::helpers`] id and the registers.
+    Crypto {
+        id: u32,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
     /// LDR / STR of a SIMD&FP register (`size` 1..16 bytes).
     Load {
         rt: u8,
@@ -636,6 +646,9 @@ pub fn fp_imm(imm8: u32, es: u8) -> u64 {
 
 /// Data processing, scalar FP and Advanced SIMD (bits 28:25 = x111).
 pub fn decode_dp(w: u32) -> Kind {
+    if let Some(k) = crypto(w) {
+        return k;
+    }
     if w & 0x5e00_0000 == 0x1e00_0000 {
         return fp(w);
     }
@@ -987,6 +1000,7 @@ fn three_same(w: u32, scalar: bool) -> Kind {
             (0b10110, false) => V3::Sqdmulh,
             (0b10110, true) => V3::Sqrdmulh,
             (0b10111, false) => V3::Addp,
+            (0b10011, true) if size == 0 => V3::Pmul,
             _ => return Kind::Unknown,
         };
         let logic = opcode == 0b00011;
@@ -1053,8 +1067,47 @@ fn three_same(w: u32, scalar: bool) -> Kind {
     s(Simd::V3 { sh, op, rd, rn, rm })
 }
 
+fn crypto(w: u32) -> Option<Kind> {
+    use crate::helpers::*;
+    let (rd, rn, rm) = (bits(w, 4, 0) as u8, bits(w, 9, 5) as u8, bits(w, 20, 16) as u8);
+    let id = if w & 0xffff_0c00 == 0x4e28_0800 {
+        match bits(w, 16, 12) {
+            0b00100 => AESE,
+            0b00101 => AESD,
+            0b00110 => AESMC,
+            0b00111 => AESIMC,
+            _ => return Some(Kind::Unknown),
+        }
+    } else if w & 0xffe0_8c00 == 0x5e00_0000 {
+        match bits(w, 14, 12) {
+            0 => SHA1C,
+            1 => SHA1P,
+            2 => SHA1M,
+            3 => SHA1SU0,
+            4 => SHA256H,
+            5 => SHA256H2,
+            6 => SHA256SU1,
+            _ => return Some(Kind::Unknown),
+        }
+    } else if w & 0xffff_0c00 == 0x5e28_0800 {
+        match bits(w, 16, 12) {
+            0 => SHA1H,
+            1 => SHA1SU1,
+            2 => SHA256SU0,
+            _ => return Some(Kind::Unknown),
+        }
+    } else {
+        return None;
+    };
+    Some(s(Simd::Crypto { id, rd, rn, rm }))
+}
+
 fn three_diff(w: u32) -> Kind {
     let (q, u, size) = (bit(w, 30), bit(w, 29), bits(w, 23, 22));
+    if bits(w, 15, 12) == 14 && !u && (size == 0 || size == 3) {
+        let (rd, rn, rm) = (bits(w, 4, 0) as u8, bits(w, 9, 5) as u8, bits(w, 20, 16) as u8);
+        return s(Simd::VD { q, es: size as u8, op: VD::Pmull, rd, rn, rm });
+    }
     if size == 3 {
         return Kind::Unknown;
     }

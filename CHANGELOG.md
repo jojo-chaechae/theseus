@@ -4,6 +4,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- CRC32/CRC32C, AES, SHA-1, SHA-256, PMULL/PMULL2 and PMUL through a new GIR op, `helper`: pure
+  functions the runtime computes for the front end (`rt_helper`, `Host::helper`); DC/IC cache
+  maintenance decoded as no-ops; difftest `t_crypto`.
+
 - `switch1` source pack loader: NSP, NCA3 decryption, ExeFS, NSO, updates, module layout, dynamic
   relocations and relocated code pointers as discovery roots. `theseus title`; `stats --all` and
   code coverage in `stats`; `--keys` and `--update` for NSPs.

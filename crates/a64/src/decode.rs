@@ -244,6 +244,17 @@ pub enum Kind {
     },
     Hint,
     Barrier,
+    /// DC CVAC/CVAU/CIVAC/CVAP/CVADP and IC IVAU: cache maintenance, which needs nothing on a
+    /// host that never executes guest memory.
+    CacheMaint,
+    /// CRC32{B,H,W,X} and CRC32C{..}: `sz` is log2 of the data size in bytes.
+    Crc32 {
+        c: bool,
+        sz: u32,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
     Mrs {
         rt: Reg,
         sysreg: u32,
@@ -618,6 +629,9 @@ fn branch_sys(pc: u64, w: u32) -> Kind {
     if w & 0xffff_f01f == 0xd503_301f {
         return Kind::Barrier;
     }
+    if matches!(w & 0xffff_ffe0, 0xd50b_7a20 | 0xd50b_7b20 | 0xd50b_7c20 | 0xd50b_7d20 | 0xd50b_7e20 | 0xd50b_7520) {
+        return Kind::CacheMaint;
+    }
     if w & 0xfff0_0000 == 0xd530_0000 {
         return Kind::Mrs { rt: rz(bits(w, 4, 0)), sysreg: bits(w, 19, 5) };
     }
@@ -722,6 +736,13 @@ fn dp_reg(w: u32) -> Kind {
     if w & 0x5fe0_0000 == 0x1ac0_0000 {
         if bit(w, 29) {
             return Kind::Unknown;
+        }
+        if bits(w, 15, 13) == 0b010 {
+            let sz = bits(w, 11, 10);
+            if sf != (sz == 3) {
+                return Kind::Unknown;
+            }
+            return Kind::Crc32 { c: bit(w, 12), sz, rd, rn: rz(rn), rm };
         }
         let op = match bits(w, 15, 10) {
             2 => Dp2Op::UDiv,

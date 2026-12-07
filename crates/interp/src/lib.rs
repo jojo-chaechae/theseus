@@ -30,6 +30,8 @@ pub trait Host {
     fn svc(&mut self, imm: u32, pc: u64);
     fn sys_read(&mut self, reg: u32) -> u64;
     fn sys_write(&mut self, reg: u32, v: u64);
+    /// The front end's helper `id` (see [`gir::Op::Helper`]); operands zero-extended.
+    fn helper(&mut self, id: u32, args: &[u128]) -> u128;
     fn trap(&mut self, pc: u64, why: &str) -> !;
 }
 
@@ -310,6 +312,10 @@ pub fn run(f: &Function, h: &mut dyn Host) -> Exit {
                     continue;
                 }
                 Op::SysRead(r) => h.sys_read(*r) as u128,
+                Op::Helper(id, args) => {
+                    let a: Vec<u128> = args.iter().map(|x| v[x.0 as usize]).collect();
+                    h.helper(*id, &a) & f.ty(inst.dst.unwrap()).mask()
+                }
                 Op::SysWrite(r, x) => {
                     h.sys_write(*r, v[x.0 as usize] as u64);
                     continue;
@@ -392,6 +398,9 @@ mod tests {
             }
         }
         fn fence(&mut self) {}
+        fn helper(&mut self, id: u32, _: &[u128]) -> u128 {
+            panic!("helper {id:#x} in a test without helpers")
+        }
         fn call(&mut self, target: u64) {
             self.calls.push(target);
         }

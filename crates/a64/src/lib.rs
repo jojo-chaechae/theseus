@@ -1,6 +1,7 @@
 //! The AArch64 CPU front end: decoder, function discovery and the lift to GIR.
 
 pub mod decode;
+pub mod helpers;
 pub mod jumptab;
 pub mod lift;
 pub mod simd;
