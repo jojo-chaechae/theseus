@@ -162,6 +162,84 @@ impl Image {
         Ok(Image { machine, entry, segments, symbols })
     }
 
+    /// A minimal ELF64 executable holding this image: one PT_LOAD per segment and the symbols in
+    /// a symbol table, for loaders that take ELF (the core runtime, the interpreter fallback).
+    pub fn write_elf(&self) -> Vec<u8> {
+        let ph = 64;
+        let mut data_off = ph + 56 * self.segments.len();
+        let mut o = vec![0u8; data_off];
+        let mut phdrs = Vec::new();
+        for s in &self.segments {
+            data_off = data_off.next_multiple_of(16);
+            o.resize(data_off, 0);
+            o.extend_from_slice(&s.data);
+            phdrs.push((data_off as u64, s));
+            data_off = o.len();
+        }
+        // Symbol table: a null symbol, then one per symbol (section index ABS).
+        let mut strtab = vec![0u8];
+        let mut symtab = vec![0u8; 24];
+        for sym in &self.symbols {
+            let name = strtab.len() as u32;
+            strtab.extend_from_slice(sym.name.as_bytes());
+            strtab.push(0);
+            symtab.extend(name.to_le_bytes());
+            symtab.push(if sym.is_func { 0x12 } else { 0x11 }); // GLOBAL, FUNC / OBJECT
+            symtab.push(0);
+            symtab.extend(0xfff1u16.to_le_bytes());
+            symtab.extend(sym.addr.to_le_bytes());
+            symtab.extend(sym.size.to_le_bytes());
+        }
+        let sym_off = o.len().next_multiple_of(8);
+        o.resize(sym_off, 0);
+        o.extend_from_slice(&symtab);
+        let str_off = o.len();
+        o.extend_from_slice(&strtab);
+        let sh_off = o.len().next_multiple_of(8);
+        o.resize(sh_off, 0);
+        let sh = |ty: u32, off: usize, size: usize, link: u32, entsize: u64| {
+            let mut h = vec![0u8; 64];
+            h[4..8].copy_from_slice(&ty.to_le_bytes());
+            h[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+            h[32..40].copy_from_slice(&(size as u64).to_le_bytes());
+            h[40..44].copy_from_slice(&link.to_le_bytes());
+            h[56..64].copy_from_slice(&entsize.to_le_bytes());
+            h
+        };
+        let shdrs = [sh(0, 0, 0, 0, 0), sh(2, sym_off, symtab.len(), 2, 24), sh(3, str_off, strtab.len(), 0, 0)];
+        for h in shdrs {
+            o.extend(h);
+        }
+        // ELF header.
+        o[0..4].copy_from_slice(b"\x7fELF");
+        o[4] = 2; // ELFCLASS64
+        o[5] = 1; // little-endian
+        o[6] = 1; // version
+        o[0x10..0x12].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        o[0x12..0x14].copy_from_slice(&self.machine.to_le_bytes());
+        o[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        o[0x18..0x20].copy_from_slice(&self.entry.to_le_bytes());
+        o[0x20..0x28].copy_from_slice(&(ph as u64).to_le_bytes());
+        o[0x28..0x30].copy_from_slice(&(sh_off as u64).to_le_bytes());
+        o[0x34..0x36].copy_from_slice(&64u16.to_le_bytes());
+        o[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        o[0x38..0x3a].copy_from_slice(&(self.segments.len() as u16).to_le_bytes());
+        o[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+        o[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes());
+        for (i, (off, s)) in phdrs.iter().enumerate() {
+            let p = ph + i * 56;
+            o[p..p + 4].copy_from_slice(&1u32.to_le_bytes());
+            o[p + 4..p + 8].copy_from_slice(&s.flags.to_le_bytes());
+            o[p + 8..p + 16].copy_from_slice(&off.to_le_bytes());
+            o[p + 16..p + 24].copy_from_slice(&s.vaddr.to_le_bytes());
+            o[p + 24..p + 32].copy_from_slice(&s.vaddr.to_le_bytes());
+            o[p + 32..p + 40].copy_from_slice(&(s.data.len() as u64).to_le_bytes());
+            o[p + 40..p + 48].copy_from_slice(&s.memsz.to_le_bytes());
+            o[p + 48..p + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        }
+        o
+    }
+
     pub fn segment(&self, addr: u64) -> Option<&Segment> {
         self.segments.iter().find(|s| s.contains(addr))
     }
@@ -196,5 +274,34 @@ impl Image {
     /// Function symbols that point into executable segments.
     pub fn function_symbols(&self) -> impl Iterator<Item = &Symbol> {
         self.symbols.iter().filter(|s| s.is_func && self.is_exec(s.addr))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elf_round_trip() {
+        let img = Image {
+            machine: EM_AARCH64,
+            entry: 0x1000,
+            segments: vec![
+                Segment { vaddr: 0x1000, memsz: 0x1000, data: vec![1, 2, 3, 4], flags: PF_R | PF_X },
+                Segment { vaddr: 0x3000, memsz: 0x2000, data: vec![9; 10], flags: PF_R | PF_W },
+            ],
+            symbols: vec![
+                Symbol { name: "start".into(), addr: 0x1000, size: 4, is_func: true },
+                Symbol { name: String::new(), addr: 0x1004, size: 0, is_func: true },
+            ],
+        };
+        let back = Image::parse_elf(&img.write_elf()).unwrap();
+        assert_eq!(back.entry, 0x1000);
+        assert_eq!(back.segments.len(), 2);
+        assert_eq!(back.segments[1].data, vec![9; 10]);
+        assert_eq!(back.segments[1].memsz, 0x2000);
+        assert_eq!(back.read_u32(0x1000), Some(0x04030201));
+        assert_eq!(back.function_symbols().count(), 2);
+        assert_eq!(back.symbols[0].name, "start");
     }
 }

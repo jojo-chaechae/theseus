@@ -6,7 +6,7 @@ use crate::Loc;
 use std::mem::offset_of;
 
 /// The runtime ABI version; must equal `THESEUS_ABI_VERSION` in rt.h.
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
 #[repr(C)]
 #[derive(Clone, Debug, Default)]

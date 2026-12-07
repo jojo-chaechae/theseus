@@ -4,6 +4,20 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` OS layer, first steps on `linux-x64`: Horizon's process start from the NPDM (39-bit
+  address space, main thread stack, priority and core, thread local regions), a handle table, and
+  the memory and thread SVCs (SetHeapSize, QueryMemory, ExitProcess, CreateThread, StartThread,
+  ExitThread, SleepThread, thread priority / core mask / id, GetCurrentProcessorNumber,
+  CloseHandle, GetSystemTick, GetInfo, GetProcessId, Break, OutputDebugString). The pack runs the
+  title unrelocated: rtld relocates at run time. Runtime ABI 5: `theseus_platform_config` (a blob
+  from the source pack) and `rt_image_segment`; `build` writes the guest image it runs to
+  `<work>/guest.elf`.
+- Returns that do not go back to their call site: GIR `ret` carries its target and calls their
+  return address; a callee that returns elsewhere unwinds the host frames to the caller that
+  expects that address, or to the outermost loop, which dispatches there. Callers write
+  callee-saved registers to the context before calls again (setjmp reads them). Difftest
+  `t_unwind`.
+
 - CRC32/CRC32C, AES, SHA-1, SHA-256, PMULL/PMULL2 and PMUL through a new GIR op, `helper`: pure
   functions the runtime computes for the front end (`rt_helper`, `Host::helper`); DC/IC cache
   maintenance decoded as no-ops; difftest `t_crypto`.

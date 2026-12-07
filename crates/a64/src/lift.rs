@@ -500,7 +500,7 @@ impl Lifter<'_> {
             Kind::B { target, link: true } => {
                 let ret = self.k(Ty::I64, (pc + 4) as u128);
                 self.b.set(Loc::X(30), ret);
-                self.b.call(target);
+                self.b.call(target, pc + 4);
             }
             Kind::BCond { cond, target } => {
                 let c = self.cond(cond);
@@ -531,9 +531,12 @@ impl Lifter<'_> {
                 let t = self.read(rn, true);
                 let ret = self.k(Ty::I64, (pc + 4) as u128);
                 self.b.set(Loc::X(30), ret);
-                self.b.call_indirect(t);
+                self.b.call_indirect(t, pc + 4);
             }
-            Kind::Ret { .. } => self.b.terminate(Term::Ret),
+            Kind::Ret { rn } => {
+                let t = self.read(rn, true);
+                self.b.terminate(Term::Ret(t));
+            }
             Kind::Svc { imm } => self.b.svc(imm, pc),
             Kind::Brk { imm } => self.b.terminate(Term::Trap { pc, why: format!("brk #{imm:#x}") }),
             Kind::Hint | Kind::Prfm | Kind::CacheMaint => {}

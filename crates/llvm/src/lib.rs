@@ -9,7 +9,7 @@
 //! The context layout must match `runtime/include/theseus/rt.h`.
 
 use gir::abi::{
-    OFF_FPCR, OFF_FPSR, OFF_TPIDR, OFF_TPIDRRO, SYS_FPCR, SYS_FPSR, SYS_TPIDR_EL0, SYS_TPIDRRO_EL0, loc_off,
+    OFF_FPCR, OFF_FPSR, OFF_PC, OFF_TPIDR, OFF_TPIDRRO, SYS_FPCR, SYS_FPSR, SYS_TPIDR_EL0, SYS_TPIDRRO_EL0, loc_off,
 };
 use gir::{
     BinOp, Cast, Elem, FBinOp, FPred, FUnOp, Function, Loc, Op, Ord, Pred, RmwOp, RoundMode, SyncPolicy, Term, Ty,
@@ -28,6 +28,8 @@ pub struct ModuleMeta {
     pub miss_log: String,
     /// What the source ABI lets calls and returns leave unsynced.
     pub sync: SyncPolicy,
+    /// The source platform pack's settings, opaque here (`theseus_platform_config`).
+    pub platform_config: Vec<u8>,
 }
 
 fn loc_name(l: Loc) -> String {
@@ -153,6 +155,12 @@ pub fn emit_module(funcs: &[Function], meta: &ModuleMeta) -> String {
     writeln!(o, "@theseus_image_path = hidden constant [{n} x i8] c\"{text}\"").unwrap();
     let (n, text) = cstr(&meta.miss_log);
     writeln!(o, "@theseus_miss_log = hidden constant [{n} x i8] c\"{text}\"").unwrap();
+    let cfg = &meta.platform_config;
+    let bytes: String = cfg.iter().map(|b| format!("\\{b:02X}")).collect();
+    writeln!(o, "@theseus_platform_config = hidden constant [{} x i8] c\"{bytes}\"", cfg.len()).unwrap();
+    writeln!(o, "@theseus_platform_config_size = hidden constant i64 {}", cfg.len()).unwrap();
+    // Calls almost always return where they were made from.
+    o.push_str("\n!0 = !{!\"branch_weights\", i32 2000, i32 1}\n");
     m.out
 }
 
@@ -728,17 +736,19 @@ impl<'a> FnEmit<'a> {
                 self.line(format!("{d} = extractvalue {{ {ty}, i1 }} {pair}, 0"));
             }
             Op::Fence => self.line("fence seq_cst"),
-            Op::Call(t) => {
+            Op::Call(t, r) => {
                 self.spill(Sync::BeforeCall);
                 self.call_target(*t, false);
+                self.check_return(*r);
                 self.reload(Sync::AfterCall);
             }
-            Op::CallIndirect(v) => {
+            Op::CallIndirect(v, r) => {
                 self.spill(Sync::BeforeCall);
                 let fp = self.t();
                 let s = format!("{fp} = call ptr @rt_lookup(ptr %c, i64 {})", self.v(*v));
                 self.line(s);
                 self.line(format!("call void {fp}(ptr %c)"));
+                self.check_return(*r);
                 self.reload(Sync::AfterCall);
             }
             Op::Svc { imm, pc } => {
@@ -795,6 +805,19 @@ impl<'a> FnEmit<'a> {
         }
     }
 
+    /// After a call: if the callee returned anywhere but `ret`, leave without writing guest
+    /// state back (see `gir::Op::Call`).
+    fn check_return(&mut self, ret: u64) {
+        let (p, pc, ok) = (self.t(), self.t(), self.t());
+        self.tmp += 1;
+        let n = self.tmp;
+        self.line(format!("{p} = getelementptr inbounds i8, ptr %c, i64 {OFF_PC}"));
+        self.line(format!("{pc} = load i64, ptr {p}, align 8"));
+        self.line(format!("{ok} = icmp eq i64 {pc}, {}", ret as i64));
+        self.line(format!("br i1 {ok}, label %rk{n}, label %ru{n}, !prof !0"));
+        self.m.out.push_str(&format!("ru{n}:\n  ret void\nrk{n}:\n"));
+    }
+
     fn tail_indirect(&mut self, v: Val) {
         self.spill(Sync::All);
         let fp = self.t();
@@ -812,8 +835,12 @@ impl<'a> FnEmit<'a> {
                 let s = format!("br i1 {}, label %b{}, label %b{}", self.v(*c), a.0, b.0);
                 self.line(s);
             }
-            Term::Ret => {
+            Term::Ret(v) => {
                 self.spill(Sync::Return);
+                let p = self.t();
+                self.line(format!("{p} = getelementptr inbounds i8, ptr %c, i64 {OFF_PC}"));
+                let s = format!("store i64 {}, ptr {p}, align 8", self.v(*v));
+                self.line(s);
                 self.line("ret void");
             }
             Term::TailCall(a) => {
@@ -859,22 +886,34 @@ mod tests {
         let one = b.konst(Ty::I64, 1);
         let y = b.add(x, one);
         b.set(Loc::X(0), y);
-        b.call(0x2000);
+        b.call(0x2000, 0x1004);
         let r = b.get(Loc::X(0));
         b.set(Loc::X(19), r);
         let t = b.konst(Ty::I1, 1);
         b.set(Loc::Z, t);
-        b.terminate(Term::Ret);
+        let lr = b.get(Loc::X(30));
+        b.terminate(Term::Ret(lr));
         b.finish()
     }
 
     /// The body between the call and the next block or return, and before the call.
     fn around_call(sync: SyncPolicy) -> (String, String) {
-        let meta = ModuleMeta { entry: 0x1000, image_path: String::new(), miss_log: String::new(), sync };
+        let meta = ModuleMeta {
+            entry: 0x1000,
+            image_path: String::new(),
+            miss_log: String::new(),
+            sync,
+            platform_config: Vec::new(),
+        };
         let text = emit_module(&[sample()], &meta);
         let body = text.split("b0:").nth(1).unwrap();
         let (before, after) = body.split_once("@rt_lookup(ptr %c, i64 8192)").unwrap();
-        (before.to_string(), after.split("ret void").next().unwrap().to_string())
+        // The call checks where the callee returned to and unwinds, untouched, if not 0x1004.
+        let (check, after) = after.split_once("\nrk").unwrap();
+        assert!(check.contains("icmp eq i64") && check.contains(", 4100") && check.ends_with("ret void"));
+        let ret = after.split("ret void").next().unwrap();
+        assert!(ret.contains("i64 256"), "the return records its target in pc");
+        (before.to_string(), ret.to_string())
     }
 
     #[test]

@@ -250,8 +250,11 @@ impl Host for RtHost {
     fn fence(&mut self) {
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
-    fn call(&mut self, target: u64) {
-        unsafe { rt_lookup(self.c, target)(self.c) }
+    fn call(&mut self, target: u64, ret: u64) -> bool {
+        unsafe {
+            rt_lookup(self.c, target)(self.c);
+            (*self.c).pc == ret
+        }
     }
     fn svc(&mut self, imm: u32, pc: u64) {
         unsafe { rt_svc(self.c, imm, pc) }
@@ -286,7 +289,11 @@ pub unsafe extern "C" fn rt_interp_enter(c: *mut Ctx) {
     loop {
         let f = lifted(target);
         match interp::run(&f, &mut h) {
-            Exit::Return => return,
+            Exit::Return(a) => {
+                unsafe { (*c).pc = a };
+                return;
+            }
+            Exit::Unwind => return,
             Exit::Tail(a) => {
                 let next = unsafe { rt_lookup(c, a) };
                 if next as usize == rt_interp_enter as usize {

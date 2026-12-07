@@ -6,7 +6,7 @@
 
 // Bumped on any change to ThCtx, the rt_* entry points or the symbols the builder emits;
 // must equal gir::abi::ABI_VERSION.
-#define THESEUS_ABI_VERSION 4
+#define THESEUS_ABI_VERSION 5
 
 typedef struct ThCtx {
     uint64_t x[31];   // 0
@@ -50,6 +50,14 @@ void rt_interp_enter(ThCtx *c);
 
 // Core helpers for platform packs.
 _Noreturn void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+// The guest image's loaded segments (ELF p_flags: 1 X, 2 W, 4 R); returns 0 past the last.
+int rt_image_segment(int i, uint64_t *vaddr, uint64_t *memsz, uint32_t *flags);
+
+// The source platform pack's build-time settings, opaque to the core (the builder writes what
+// the pack's loader produced, for example a title's process metadata).
+extern const uint8_t theseus_platform_config[];
+extern const uint64_t theseus_platform_config_size;
 
 // Guest threads. Each runs on its own host thread with its own copy of the context.
 // rt_thread_spawn starts one at init->pc (through rt_lookup, so code the build did not find is

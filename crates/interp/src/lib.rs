@@ -25,8 +25,9 @@ pub trait Host {
     /// Atomically store `new` if memory holds `expected`; returns what memory held.
     fn cmpxchg(&mut self, addr: u64, size: u32, expected: u128, new: u128, ord: Ord) -> u128;
     fn fence(&mut self);
-    /// Call the guest function at `target` and return when it returns.
-    fn call(&mut self, target: u64);
+    /// Call the guest function at `target` and return when it returns; false if it returned
+    /// somewhere other than `ret` (see [`gir::Op::Call`]).
+    fn call(&mut self, target: u64, ret: u64) -> bool;
     fn svc(&mut self, imm: u32, pc: u64);
     fn sys_read(&mut self, reg: u32) -> u64;
     fn sys_write(&mut self, reg: u32, v: u64);
@@ -38,7 +39,11 @@ pub trait Host {
 /// How a function left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
-    Return,
+    /// Return to this guest address.
+    Return(u64),
+    /// A callee returned somewhere other than where this function's call expected: leave
+    /// without touching guest state (the host's `pc` already says where the guest went).
+    Unwind,
     /// Continue at this guest address as a tail call: the caller of this function is the caller
     /// of the target.
     Tail(u64),
@@ -299,12 +304,16 @@ pub fn run(f: &Function, h: &mut dyn Host) -> Exit {
                     h.fence();
                     continue;
                 }
-                Op::Call(t) => {
-                    h.call(*t);
+                Op::Call(t, r) => {
+                    if !h.call(*t, *r) {
+                        return Exit::Unwind;
+                    }
                     continue;
                 }
-                Op::CallIndirect(t) => {
-                    h.call(v[t.0 as usize] as u64);
+                Op::CallIndirect(t, r) => {
+                    if !h.call(v[t.0 as usize] as u64, *r) {
+                        return Exit::Unwind;
+                    }
                     continue;
                 }
                 Op::Svc { imm, pc } => {
@@ -335,7 +344,7 @@ pub fn run(f: &Function, h: &mut dyn Host) -> Exit {
                     e.0 as usize
                 }
             }
-            Term::Ret => return Exit::Return,
+            Term::Ret(x) => return Exit::Return(v[x.0 as usize] as u64),
             Term::TailCall(a) => return Exit::Tail(*a),
             Term::TailIndirect(x) => return Exit::Tail(v[x.0 as usize] as u64),
             Term::Switch(x, cases) => {
@@ -362,6 +371,8 @@ mod tests {
         ctx: Ctx,
         mem: BTreeMap<u64, u8>,
         calls: Vec<u64>,
+        /// A call expecting this return address finds the callee returned elsewhere.
+        bad_ret: u64,
     }
 
     impl Host for Mock {
@@ -401,8 +412,9 @@ mod tests {
         fn helper(&mut self, id: u32, _: &[u128]) -> u128 {
             panic!("helper {id:#x} in a test without helpers")
         }
-        fn call(&mut self, target: u64) {
+        fn call(&mut self, target: u64, ret: u64) -> bool {
             self.calls.push(target);
+            ret != self.bad_ret
         }
         fn svc(&mut self, _: u32, _: u64) {}
         fn sys_read(&mut self, _: u32) -> u64 {
@@ -467,17 +479,35 @@ mod tests {
         let s = b.get(Loc::X(2));
         let s32 = b.trunc(s, Ty::I32);
         b.store(p, s32);
-        b.call(0x1000);
-        b.terminate(Term::Ret);
+        b.call(0x1000, 0x2000);
+        let lr = b.get(Loc::X(30));
+        b.terminate(Term::Ret(lr));
         let f = b.finish();
 
         let mut h = Mock::default();
         h.ctx.x[0] = 10;
         h.ctx.x[1] = 0x5000;
-        assert_eq!(run(&f, &mut h), Exit::Return);
+        h.ctx.x[30] = 0x7777;
+        assert_eq!(run(&f, &mut h), Exit::Return(0x7777));
         assert_eq!(h.load(0x5000, 4), 55);
         assert_eq!(h.load(0x5004, 4), 0);
         assert_eq!(h.calls, vec![0x1000]);
+    }
+
+    #[test]
+    fn call_returning_elsewhere_unwinds() {
+        let mut b = Builder::new(Function::new(0x300, "u"));
+        let entry = b.f.add_block(0x300);
+        b.switch_to(entry);
+        b.call(0x1000, 0x304);
+        let one = b.konst(Ty::I64, 1);
+        b.set(Loc::X(0), one);
+        let lr = b.get(Loc::X(30));
+        b.terminate(Term::Ret(lr));
+        let f = b.finish();
+        let mut h = Mock { bad_ret: 0x304, ..Mock::default() };
+        assert_eq!(run(&f, &mut h), Exit::Unwind);
+        assert_eq!(h.ctx.x[0], 0, "nothing after the call ran");
     }
 
     #[test]
@@ -489,11 +519,11 @@ mod tests {
         let x = b.get(Loc::X(0));
         b.terminate(Term::Switch(x, vec![(0x210, case)]));
         b.switch_to(case);
-        b.terminate(Term::Ret);
+        b.terminate(Term::Ret(x));
         let f = b.finish();
         let mut h = Mock::default();
         h.ctx.x[0] = 0x210;
-        assert_eq!(run(&f, &mut h), Exit::Return);
+        assert_eq!(run(&f, &mut h), Exit::Return(0x210));
         h.ctx.x[0] = 0x9999;
         assert_eq!(run(&f, &mut h), Exit::Tail(0x9999));
     }

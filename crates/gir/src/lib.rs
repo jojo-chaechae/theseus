@@ -437,9 +437,13 @@ pub enum Op {
     /// the store happened if it equals the expected value.
     Cmpxchg(Val, Val, Val, Ord),
     Fence,
-    /// Call the guest function at this address. All guest state is visible to the callee.
-    Call(u64),
-    CallIndirect(Val),
+    /// Call the guest function at this address; the second operand is the return address the
+    /// call set up. All guest state is visible to the callee. If the callee returns anywhere
+    /// else (a hand-made return address, a longjmp), this function leaves at once without
+    /// writing guest state back: the context's `pc` holds where the guest went, and a caller
+    /// further up whose own return address matches carries on (the outermost one dispatches).
+    Call(u64, u64),
+    CallIndirect(Val, u64),
     /// A supervisor call, handled by the source platform pack. All guest state is visible.
     Svc {
         imm: u32,
@@ -466,7 +470,9 @@ pub enum Term {
     Open,
     Br(BlockId),
     CondBr(Val, BlockId, BlockId),
-    Ret,
+    /// Return to the address in the value; the runtime keeps it in the context's `pc` so the
+    /// caller can check it (see [`Op::Call`]).
+    Ret(Val),
     TailCall(u64),
     TailIndirect(Val),
     /// An indirect branch with known in-function targets (a resolved jump table): go to the case
@@ -822,13 +828,13 @@ impl Builder {
         self.push(None, Op::Fence);
     }
 
-    pub fn call(&mut self, target: u64) {
-        self.push(None, Op::Call(target));
+    pub fn call(&mut self, target: u64, ret: u64) {
+        self.push(None, Op::Call(target, ret));
     }
 
-    pub fn call_indirect(&mut self, target: Val) {
+    pub fn call_indirect(&mut self, target: Val, ret: u64) {
         assert_eq!(self.ty(target), Ty::I64);
-        self.push(None, Op::CallIndirect(target));
+        self.push(None, Op::CallIndirect(target, ret));
     }
 
     pub fn svc(&mut self, imm: u32, pc: u64) {
@@ -889,8 +895,8 @@ impl fmt::Display for Function {
                     Op::Rmw(op, a, v, o) => write!(f, "rmw.{op:?}.{o:?} {a}, {v}")?,
                     Op::Cmpxchg(a, e, n, o) => write!(f, "cmpxchg.{o:?} {a}, {e}, {n}")?,
                     Op::Fence => write!(f, "fence")?,
-                    Op::Call(t) => write!(f, "call {t:#x}")?,
-                    Op::CallIndirect(v) => write!(f, "call_indirect {v}")?,
+                    Op::Call(t, r) => write!(f, "call {t:#x} ret {r:#x}")?,
+                    Op::CallIndirect(v, r) => write!(f, "call_indirect {v} ret {r:#x}")?,
                     Op::Svc { imm, pc } => write!(f, "svc {imm:#x} @{pc:#x}")?,
                     Op::SysRead(r) => write!(f, "sysread {r:#x}")?,
                     Op::SysWrite(r, v) => write!(f, "syswrite {r:#x}, {v}")?,
@@ -905,7 +911,7 @@ impl fmt::Display for Function {
                 Term::Open => writeln!(f, "    <open>")?,
                 Term::Br(t) => writeln!(f, "    br {t}")?,
                 Term::CondBr(c, t, e) => writeln!(f, "    br {c}, {t}, {e}")?,
-                Term::Ret => writeln!(f, "    ret")?,
+                Term::Ret(v) => writeln!(f, "    ret {v}")?,
                 Term::TailCall(t) => writeln!(f, "    tailcall {t:#x}")?,
                 Term::TailIndirect(v) => writeln!(f, "    tailcall_indirect {v}")?,
                 Term::Switch(v, cases) => {

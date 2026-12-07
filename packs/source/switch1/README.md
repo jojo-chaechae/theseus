@@ -1,8 +1,8 @@
 # switch1 source pack
 
-Nintendo Switch 1 titles. So far the loader (`src/`, crate `theseus-switch1`): it reads a title's
-code from its NSP in place and lays the modules out as Horizon's loader does. The OS layer
-(kernel, services, `nn::`) comes in 0.4.0.
+Nintendo Switch 1 titles. The loader (`src/`, crate `theseus-switch1`) reads a title's code from
+its NSP in place and lays the modules out as Horizon's loader does; the OS layer (`runtime/`)
+runs it. The OS layer is being built in 0.4.0: so far process start, memory and threads.
 
 ## Formats
 
@@ -32,3 +32,21 @@ as a function start: vtables and function pointer tables are how most game code 
 
 `theseus` reads `~/.switch/prod.keys` unless `--keys` names another file. Keys are never printed
 or written anywhere.
+
+## Runtime
+
+The build hands the pack a 32-byte platform config (`theseus_platform_config`, all little-endian):
+`"TSW1"`, version 1 (u32), program ID (u64), main thread stack size (u32), main thread priority,
+ideal core, address space type and 64-bit flag (u8 each), system resource size (u32), zero (u32).
+The image the executable maps is unrelocated (`Title::runtime_image`): rtld relocates it at run
+time, as on the console.
+
+The address space is fixed: code from `0x8000000`, alias region `0x1000000000` (64 GiB), heap
+`0x2000000000` (6 GiB), stacks `0x2200000000` (2 GiB, the main stack at its base), thread local
+regions from `0x2300000000`, up to 2^39. The process starts with x0 = 0, x1 = the main thread's
+handle, TPIDRRO_EL0 = its 0x200-byte thread local region.
+
+Handles are `serial << 15 | index`; `0xffff8000` and `0xffff8001` are the current thread and
+process. Guest threads are host threads (`rt_thread_spawn`). Implemented SVCs are listed in
+[docs/dev/debt.md](../../../docs/dev/debt.md) and the CHANGELOG; any other SVC stops the program
+with its name.

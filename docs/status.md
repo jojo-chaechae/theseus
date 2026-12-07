@@ -39,6 +39,11 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   build IDs; `stats`, `disasm` and `lift` take an NSP. On a reference game, discovery reaches 84% of
   the executable words, every instruction it reaches decodes (what does not is data after calls
   that never return), and the whole program lifts to LLVM IR in about 30 s.
+- `switch1` OS layer (started, `linux-x64` only): the title runs unrelocated from Horizon's process
+  start (NPDM address space, main thread stack, priority and core, TLS), rtld relocates it at run
+  time; a handle table and the memory, thread, tick and info SVCs; everything else is fatal with
+  the SVC's name. Built interpreter-only, the reference game gets through rtld and the SDK's
+  thread setup to its first IPC (ConnectToNamedPort).
 - Function discovery: entry, symbols, call targets to a fixed point; branches to other function
   starts are tail calls, fall-through into another function is a tail call.
 - Jump tables: a forward dataflow over each function's discovered code evaluates `br` targets for
@@ -53,12 +58,15 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   context at entry, calls, SVCs and exits; guest address = host address; a sorted function table
   for indirect calls (`rt_lookup`). Calls and returns follow the source ABI's sync policy (AAPCS64:
   callee-saved registers kept in SSA across calls, flags dead at calls and returns), which makes
-  the lifted test programs 10-30% smaller; `--full-sync` turns it off.
+  the lifted test programs 10-30% smaller; `--full-sync` turns it off. A return records its target
+  in the context's `pc`; a call that comes back anywhere else leaves its function untouched, up to
+  the caller expecting that address or the outermost loop, which dispatches there (hand-made return
+  addresses, longjmp).
 - Runtime: maps the original image's segments at their own addresses, guest stack, traps with the
   guest pc.
-- Source pack `a64-linux-test` and `tools/difftest.py`: 10 test programs (2 of them also built with
+- Source pack `a64-linux-test` and `tools/difftest.py`: 11 test programs (2 of them also built with
   LSE, armv8.1-a) x 5 optimization levels x 3 build modes (lifted with no misses allowed; interpreter
-  only; symbols stripped, then rebuilt from the miss log with no misses left), 180/180 matching
+  only; symbols stripped, then rebuilt from the miss log with no misses left), 195/195 matching
   qemu-aarch64 (stdout and exit code). Jump tables and SIMD enabled (`t_float`, `t_simd`, `t_crypto`).
 
 ## Next: 0.2.0 (AArch64 front end complete for user code)
@@ -77,7 +85,8 @@ the front end on real code.
 
 1. ~~Front end gaps the reference game uses: CRC32/CRC32C, AES/SHA/PMULL, DC/IC~~ (done).
 2. 0.3.0: the `ps4` target for the CPU core.
-3. 0.4.0: the rest of the `switch1` OS layer.
+3. 0.4.0: the rest of the `switch1` OS layer (in progress on `linux-x64`: process start, memory and
+   threads done; next synchronization, then IPC and services).
 
 ## Then
 

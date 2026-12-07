@@ -60,11 +60,16 @@ AnyPS5's `TechnicalDebt.md`.
 
 ## GIR and code generation
 
-- Calls trust AAPCS64 ([a64/lib.rs](../../crates/a64/src/lib.rs) `aapcs64_sync`): X19-X28, V8-V15
-  and NZCV are not written to the context before a BL/BLR, X19-X29, SP, V8-V15 and NZCV are not
-  reloaded after it, and NZCV is not written back at a return. Code that breaks the ABI (flags or
-  callee-saved registers passed into or out of a call, BL used to read the PC, setjmp/getcontext
-  reading the callers' callee-saved registers) needs `theseus build --full-sync`. [correctness]
+- Calls trust AAPCS64 ([a64/lib.rs](../../crates/a64/src/lib.rs) `aapcs64_sync`): NZCV is not
+  written to the context before a BL/BLR, X19-X29, SP, V8-V15 and NZCV are not reloaded after it,
+  and NZCV is not written back at a return. Code that breaks the ABI (flags passed into or out of
+  a call, a callee that changes its caller's callee-saved registers and returns normally) needs
+  `theseus build --full-sync`. [correctness]
+- Every call loads and compares the context's `pc` after the callee returns, and every return
+  stores it ([llvm/lib.rs](../../crates/llvm/src/lib.rs) `check_return`). [perf]
+- After a longjmp, or any return no host frame expects, the code the guest lands in runs from the
+  outermost loop: it was not discovered as a function start, so it is interpreted, and the host
+  frames it skipped are gone (the guest's own stack is intact). [perf]
 - Within the ABI, every location a function uses is still synced at SVCs, tail calls, traps and
   returns, and caller-saved registers around calls even when dead
   ([llvm/lib.rs](../../crates/llvm/src/lib.rs)). [perf]
@@ -109,9 +114,22 @@ AnyPS5's `TechnicalDebt.md`.
 - Only NSP with NCA3 and common tickets: XCI, NSZ/NCZ, NCA0/NCA2 and personalized tickets are
   refused; only CTR and unencrypted sections, no RomFS or BKTR (update RomFS) yet
   ([nca.rs](../../packs/source/switch1/src/nca.rs)). [correctness]
-- Modules are always placed at `CODE_BASE` (no ASLR), and the NPDM is not parsed yet: address
-  space type, main thread priority and stack size are ignored
-  ([title.rs](../../packs/source/switch1/src/title.rs)). [correctness]
+- Modules are always placed at `CODE_BASE`, and the alias, heap, stack and TLS regions at fixed
+  addresses (no ASLR); only 64-bit titles with a 39-bit address space are accepted
+  ([title.rs](../../packs/source/switch1/src/title.rs),
+  [horizon.c](../../packs/source/switch1/runtime/horizon.c)). [correctness]
+- Thread priorities and core masks are stored and reported but not honored: the host schedules
+  every guest thread. GetCurrentProcessorNumber returns the thread's ideal core. [correctness]
+- GetInfo answers are approximations: total and used memory, the core and priority masks, the
+  entropy values (from the tick, not random) ([horizon.c](../../packs/source/switch1/runtime/horizon.c)
+  `svc_get_info`). [correctness]
+- ExitThread on the main thread ends the process; a closed thread handle whose thread is still
+  running stays allocated until the process ends. [correctness]
+- The core runtime allocates an 8 MiB main stack this pack does not use (the title's stack comes
+  from the NPDM). [perf]
+- `build` writes the decrypted, unrelocated game code to `<exe>.work/guest.elf` and the
+  executable reads it at run time: a local build artifact that must never be shared or
+  committed. [builder]
 - Every relocated pointer into code becomes a function start; a pointer into the middle of a
   function splits it (still correct, as a tail call with a full sync). [perf]
 - Discovery decodes past calls that never return, into padding and data (the `udf` and invalid

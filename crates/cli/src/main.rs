@@ -93,26 +93,43 @@ impl Args {
 /// Options every command that loads an image takes.
 const LOAD_OPTS: [&str; 2] = ["--keys", "--update"];
 
+/// The guest program a command works on.
+struct Guest {
+    path: PathBuf,
+    /// For analysis (discovery, lifting).
+    img: image::Image,
+    /// For running, when it differs from the file at `path` (written into the build).
+    run: Option<image::Image>,
+    /// The source platform pack whose runtime half the build links, and its settings.
+    pack: &'static str,
+    config: Vec<u8>,
+}
+
 fn load(a: &Args) -> Result<(PathBuf, image::Image), String> {
+    let g = load_guest(a)?;
+    Ok((g.path, g.img))
+}
+
+fn load_guest(a: &Args) -> Result<Guest, String> {
     let p = a.positional.first().ok_or("no image given")?;
     let path = std::fs::canonicalize(p).map_err(|e| format!("{p}: {e}"))?;
-    let img = if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("nsp")) {
-        load_switch1(a, &path)?
+    let (img, run, pack, config) = if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("nsp")) {
+        let t = load_switch1(a, &path)?;
+        (t.image(), Some(t.runtime_image()), "switch1", t.platform_config().map_err(|e| e.to_string())?)
     } else {
-        image::Image::load(&path).map_err(|e| e.to_string())?
+        (image::Image::load(&path).map_err(|e| e.to_string())?, None, "a64-linux-test", Vec::new())
     };
     if img.machine != image::EM_AARCH64 {
         return Err(format!("{}: only AArch64 images are supported so far", path.display()));
     }
-    Ok((path, img))
+    Ok(Guest { path, img, run, pack, config })
 }
 
 /// A Switch title from its NSP (and an update NSP), with the console keys.
-fn load_switch1(a: &Args, path: &Path) -> Result<image::Image, String> {
+fn load_switch1(a: &Args, path: &Path) -> Result<switch1::title::Title, String> {
     let keys = switch1::keys::Keys::load(&keys_path(a)?).map_err(|e| e.to_string())?;
     let update = a.value("--update").map(PathBuf::from);
-    let t = switch1::title::open(path, update.as_deref(), &keys).map_err(|e| e.to_string())?;
-    Ok(t.image())
+    switch1::title::open(path, update.as_deref(), &keys).map_err(|e| e.to_string())
 }
 
 fn title(args: &[String]) -> Result<(), String> {
@@ -127,6 +144,7 @@ fn title(args: &[String]) -> Result<(), String> {
         let id: String = m.build_id.iter().map(|b| format!("{b:02x}")).collect();
         println!("  {:<8} {base:#011x}  {:#9x} bytes  build {id}", m.name, m.size());
     }
+    println!("{:?}", t.meta().map_err(|e| e.to_string())?);
     Ok(())
 }
 
@@ -197,6 +215,7 @@ fn lift(args: &[String]) -> Result<(), String> {
             image_path: path.display().to_string(),
             miss_log: String::new(),
             sync: sync_policy(&a),
+            platform_config: Vec::new(),
         };
         llvm::emit_module(&funcs, &meta)
     };
@@ -265,8 +284,8 @@ fn rtlib() -> Result<PathBuf, String> {
 }
 
 /// The source platform pack's runtime half for this image. Only one exists so far.
-fn platform_runtime() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/source/a64-linux-test/runtime")
+fn platform_runtime(pack: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/source").join(pack).join("runtime")
 }
 
 fn c_sources(dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -281,7 +300,7 @@ fn c_sources(dir: &Path) -> Result<Vec<PathBuf>, String> {
 
 fn build(args: &[String]) -> Result<(), String> {
     let a = Args::parse(args, &["-o", "--work", "--cc", "--opt", "--roots", LOAD_OPTS[0], LOAD_OPTS[1]]);
-    let (path, img) = load(&a)?;
+    let Guest { path, img, run, pack, config } = load_guest(&a)?;
     let out = PathBuf::from(a.value("-o").ok_or("build needs -o <exe>")?);
     let work = match a.value("--work") {
         Some(w) => PathBuf::from(w),
@@ -301,18 +320,29 @@ fn build(args: &[String]) -> Result<(), String> {
         a64::lift_program(&img, &extra)
     };
     let out_abs = std::path::absolute(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    // A guest that is not a plain ELF file (a Switch title) is written into the build as one: the
+    // decrypted code the program runs. It stays in the build output, like the lifted code.
+    let image_path = match run {
+        Some(r) => {
+            let p = std::path::absolute(work.join("guest.elf")).map_err(|e| e.to_string())?;
+            std::fs::write(&p, r.write_elf()).map_err(|e| format!("{}: {e}", p.display()))?;
+            p
+        }
+        None => path,
+    };
     let meta = llvm::ModuleMeta {
         entry: img.entry,
-        image_path: path.display().to_string(),
+        image_path: image_path.display().to_string(),
         miss_log: format!("{}.misses", out_abs.display()),
         sync: sync_policy(&a),
+        platform_config: config,
     };
     let ll = llvm::emit_module(&funcs, &meta);
     let ll_path = work.join("lifted.ll");
     std::fs::write(&ll_path, ll).map_err(|e| format!("{}: {e}", ll_path.display()))?;
 
     let rt = runtime_dir();
-    let plat = platform_runtime();
+    let plat = platform_runtime(pack);
     let mut cmd = Command::new(a.value("--cc").unwrap_or("clang"));
     cmd.arg(format!("-{}", a.value("--opt").unwrap_or("O2"))).arg("-g").arg("-Wno-override-module");
     // 16-byte compare-and-exchange (CASP, STXP) inline instead of a libatomic call. The target is

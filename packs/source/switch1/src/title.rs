@@ -80,12 +80,75 @@ pub fn open(base: &Path, update: Option<&Path>, keys: &Keys) -> Result<Title> {
     Ok(Title { program_id, npdm, modules })
 }
 
+/// The parts of `main.npdm`'s META header the runtime needs.
+#[derive(Clone, Copy, Debug)]
+pub struct Meta {
+    pub is_64bit: bool,
+    /// 0: 32-bit, 1: 36-bit, 2: 32-bit without the reserved region, 3: 39-bit.
+    pub address_space: u8,
+    pub main_thread_priority: u8,
+    pub main_thread_core: u8,
+    pub main_thread_stack_size: u32,
+    pub system_resource_size: u32,
+}
+
+impl Meta {
+    pub fn parse(npdm: &[u8]) -> Result<Meta> {
+        if npdm.len() < 0x80 || &npdm[..4] != b"META" {
+            return err("main.npdm: no META header");
+        }
+        let flags = npdm[0xc];
+        Ok(Meta {
+            is_64bit: flags & 1 != 0,
+            address_space: (flags >> 1) & 7,
+            main_thread_priority: npdm[0xe],
+            main_thread_core: npdm[0xf],
+            main_thread_stack_size: u32le(npdm, 0x1c),
+            system_resource_size: u32le(npdm, 0x14),
+        })
+    }
+}
+
 impl Title {
+    pub fn meta(&self) -> Result<Meta> {
+        Meta::parse(&self.npdm)
+    }
+
+    /// The settings the pack's runtime reads from `theseus_platform_config` (layout in
+    /// `runtime/horizon.c`, `Config`).
+    pub fn platform_config(&self) -> Result<Vec<u8>> {
+        let m = self.meta()?;
+        if !m.is_64bit || m.address_space != 3 {
+            return err(format!(
+                "only 64-bit titles with the 39-bit address space are supported (npdm: 64-bit {}, address space {})",
+                m.is_64bit, m.address_space
+            ));
+        }
+        let mut v = b"TSW1".to_vec();
+        v.extend(1u32.to_le_bytes());
+        v.extend(self.program_id.to_le_bytes());
+        v.extend(m.main_thread_stack_size.to_le_bytes());
+        v.extend([m.main_thread_priority, m.main_thread_core, m.address_space, m.is_64bit as u8]);
+        v.extend(m.system_resource_size.to_le_bytes());
+        v.extend(0u32.to_le_bytes());
+        Ok(v)
+    }
+
     /// The loaded image: every module's segments with their dynamic relocations applied (as rtld
     /// does at run time), the first module's start as the entry, the dynamic symbols each module
     /// defines, and every relocated pointer into code as an unnamed function symbol (vtables and
     /// function pointer tables are how most game code is reached).
     pub fn image(&self) -> image::Image {
+        self.image_with(true)
+    }
+
+    /// The image to run: the same, with the segments as the loader leaves them (unrelocated);
+    /// the title's own rtld relocates them at run time, as on the console.
+    pub fn runtime_image(&self) -> image::Image {
+        self.image_with(false)
+    }
+
+    fn image_with(&self, relocated: bool) -> image::Image {
         use image::{PF_R, PF_W, PF_X};
         let mut mems: Vec<Vec<u8>> = self.modules.iter().map(|(_, m)| flat(m)).collect();
         let dyns: Vec<Dynamic> = self.modules.iter().zip(&mems).map(|(_, mem)| Dynamic::parse(mem)).collect();
@@ -111,6 +174,9 @@ impl Title {
         let named: std::collections::HashSet<u64> = symbols.iter().map(|s| s.addr).collect();
         for p in pointers.into_iter().filter(|p| !named.contains(p)) {
             symbols.push(image::Symbol { name: String::new(), addr: p, size: 0, is_func: true });
+        }
+        if !relocated {
+            mems = self.modules.iter().map(|(_, m)| flat(m)).collect();
         }
         let mut segments = Vec::new();
         for ((base, m), mem) in self.modules.iter().zip(&mems) {

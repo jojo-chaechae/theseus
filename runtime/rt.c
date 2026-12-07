@@ -134,9 +134,14 @@ static void *thread_main(void *arg) {
     ThThread *t = arg;
     th_self = t;
     if (setjmp(t->exit) == 0) {
-        uint64_t entry = t->ctx.pc;
-        rt_lookup(&t->ctx, entry)(&t->ctx);
-        rt_fatal("guest thread started at %#llx returned from its entry", (unsigned long long)entry);
+        // A return the host stack has no frame for (the guest returned or jumped above its
+        // entry) lands here with pc saying where to go on; 0 is the entry's own return.
+        uint64_t entry = t->ctx.pc, pc = entry;
+        for (;;) {
+            rt_lookup(&t->ctx, pc)(&t->ctx);
+            if (!(pc = t->ctx.pc))
+                rt_fatal("guest thread started at %#llx returned from its entry", (unsigned long long)entry);
+        }
     }
     free(t);
     return NULL;
@@ -184,6 +189,18 @@ static void map_range(uint64_t start, uint64_t end) {
                  (unsigned long long)end, strerror(errno));
 }
 
+static struct {
+    uint64_t vaddr, memsz;
+    uint32_t flags;
+} segs[64];
+static int nsegs;
+
+int rt_image_segment(int i, uint64_t *vaddr, uint64_t *memsz, uint32_t *flags) {
+    if (i < 0 || i >= nsegs) return 0;
+    *vaddr = segs[i].vaddr, *memsz = segs[i].memsz, *flags = segs[i].flags;
+    return 1;
+}
+
 static void load_image(const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) rt_fatal("image %s: %s", path, strerror(errno));
@@ -214,6 +231,10 @@ static void load_image(const char *path) {
         rd(b, len, p + 16, &vaddr, 8);
         rd(b, len, p + 40, &memsz, 8);
         if (nr == 64) rt_fatal("image: too many segments");
+        uint32_t flags;
+        rd(b, len, p + 4, &flags, 4);
+        segs[nsegs].vaddr = vaddr, segs[nsegs].memsz = memsz, segs[nsegs].flags = flags;
+        nsegs++;
         rs[nr][0] = vaddr & ~(page - 1);
         rs[nr][1] = (vaddr + memsz + page - 1) & ~(page - 1);
         nr++;
@@ -268,7 +289,8 @@ int main(int argc, char **argv) {
     size_t stack_size = 8u << 20;
     void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (stack == MAP_FAILED) rt_fatal("cannot allocate the guest stack");
+    ctx.x[30] = 0; // returning from the entry ends the program (see thread_main)
     plat_start(&ctx, (uint64_t)stack + stack_size);
-    rt_lookup(&ctx, theseus_entry)(&ctx);
+    for (uint64_t pc = theseus_entry; pc; pc = ctx.pc) rt_lookup(&ctx, pc)(&ctx);
     return (int)ctx.x[0];
 }
