@@ -33,6 +33,24 @@ pub fn deswizzle(src: &[u8], row_bytes: usize, height: usize, block_height_log2:
     }
 }
 
+/// Copies rows of `row_bytes`, one after another, into a block-linear surface; the inverse of
+/// [`deswizzle`]. Bytes of the surface past the end of a row (its last GOB's padding) are left as
+/// they are.
+pub fn swizzle(rows: &[u8], row_bytes: usize, height: usize, block_height_log2: u32, out: &mut [u8]) {
+    let gobs_per_row = row_bytes.div_ceil(64);
+    let block_rows = 8 << block_height_log2;
+    let block_bytes = 512 << block_height_log2;
+    for y in 0..height {
+        let row = (y / block_rows) * gobs_per_row * block_bytes + ((y % block_rows) / 8) * 512;
+        let src = &rows[y * row_bytes..(y + 1) * row_bytes];
+        for x in (0..row_bytes).step_by(16) {
+            let o = row + (x / 64) * block_bytes + gob_offset(x, y);
+            let n = 16.min(row_bytes - x);
+            out[o..o + n].copy_from_slice(&src[x..x + n]);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,5 +91,19 @@ mod tests {
                 assert_eq!(out[y * row + x], (x * 7 + y * 13) as u8, "{x},{y}");
             }
         }
+    }
+
+    #[test]
+    fn swizzle_inverts_deswizzle() {
+        let (row, h, bh) = (100, 37, 2); // rows that end inside a GOB, a partial last block
+        let size = block_linear_size(row, h, bh);
+        let rows: Vec<u8> = (0..row * h).map(|i| (i * 31 % 251) as u8).collect();
+        let mut surface = vec![0xeeu8; size];
+        swizzle(&rows, row, h, bh, &mut surface);
+        let mut back = vec![0u8; row * h];
+        deswizzle(&surface, row, h, bh, &mut back);
+        assert_eq!(back, rows);
+        // The padding at the end of each row's last GOB is untouched.
+        assert_eq!(surface[(512 << bh) + gob_offset(127, 0)], 0xee);
     }
 }

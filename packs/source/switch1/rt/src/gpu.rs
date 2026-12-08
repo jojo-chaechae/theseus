@@ -6,9 +6,11 @@
 //!
 //! The 3D engine's methods from 0xe00 call macros ([`switch1_gpu::mme`]); what a macro sends
 //! runs like any other method. What runs besides: semaphore releases and reports (the CPU polls
-//! them), inline-to-memory uploads and pitch-linear copies. Drawing, compute and every other
-//! engine method only set registers; the work they start is not done (docs/dev/debt.md).
+//! them), inline-to-memory uploads, pitch-linear copies and clears, which [`crate::render`] does
+//! on the host GPU. Drawing, compute and every other engine method only set registers; the work
+//! they start is not done (docs/dev/debt.md).
 
+use crate::render::{self, ColorClear, DepthClear, Layout, Renderer, Surface};
 use std::ffi::{CString, c_char, c_void};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -20,10 +22,30 @@ unsafe extern "C" {
     fn rt_fatal(fmt: *const c_char, ...) -> !;
 }
 
-fn fatal(m: String) -> ! {
+pub(crate) fn fatal(m: String) -> ! {
     let m = CString::new(m.replace('\0', "?")).unwrap();
     // SAFETY: a format and a C string.
     unsafe { rt_fatal(c"switch1: gpu: %s".as_ptr(), m.as_ptr()) }
+}
+
+/// The renderer, made on first use. Taken after [`STATE`] when both are.
+static RENDER: Mutex<Option<Renderer>> = Mutex::new(None);
+
+fn renderer() -> std::sync::MutexGuard<'static, Option<Renderer>> {
+    let mut r = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    if r.is_none() {
+        *r = Some(Renderer::new(crate::host_gpu()));
+    }
+    r
+}
+
+/// Writes what the GPU rendered into `size` bytes of guest memory at host address `host` back
+/// to it, for a reader outside the GPU.
+pub fn flush(host: usize, size: usize) {
+    let mut r = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = r.as_mut() {
+        r.flush(host, size);
+    }
 }
 
 const CLASS_2D: u32 = 0x902d;
@@ -93,7 +115,7 @@ fn va_of(hi: u32, lo: u32) -> u64 {
     ((hi & 0xff) as u64) << 32 | lo as u64
 }
 
-fn translate(va: u64, size: u64) -> *mut u8 {
+pub(crate) fn translate(va: u64, size: u64) -> *mut u8 {
     // SAFETY: nvdrv's page table lookup; an unmapped range stops the program.
     unsafe { gpu_translate(va, size) as *mut u8 }
 }
@@ -295,7 +317,89 @@ impl State {
                     self.issue_draw(sub, 1);
                 }
             }
-            _ => self.dump_draw(sub, "clear"),
+            _ => self.clear(sub, v),
+        }
+    }
+
+    /// Render target `i` (0x200 + 0x10 i: address, width, height, format, tile mode), if it is
+    /// one: RtControl's count (0x487) covers it and it has a format and an address.
+    fn color_target(&self, sub: usize, i: usize) -> Option<Surface> {
+        let r = &self.regs[sub];
+        let rt = &r[0x200 + i * 0x10..];
+        let (va, format, tile) = (va_of(rt[0], rt[1]), rt[4], rt[5]);
+        if i >= (r[0x487] & 0xf) as usize || format == 0 || va == 0 {
+            return None;
+        }
+        let Some((_, bpp, _)) = render::color_format(format) else {
+            fatal(format!("render target format {format:#x} is not implemented"))
+        };
+        // A pitch-linear target's width is its pitch in bytes.
+        let (width, layout) = if tile >> 12 & 1 != 0 {
+            (rt[2] / bpp, Layout::Pitch(rt[2]))
+        } else {
+            (rt[2], Layout::Block(tile >> 4 & 0xf))
+        };
+        if rt[6] & 0xffff > 1 || rt[8] != 0 {
+            fatal(format!("render target {i} has layers ({:#x}, base {}), which are not implemented", rt[6], rt[8]));
+        }
+        Some(Surface { va, width, height: rt[3], format, depth: false, layout })
+    }
+
+    /// The depth buffer (Zeta 0x3f8: address, format, tile mode; size 0x48a), if ZetaEnable
+    /// (0x54e) is set.
+    fn depth_target(&self, sub: usize) -> Option<Surface> {
+        let r = &self.regs[sub];
+        if r[0x54e] & 1 == 0 {
+            return None;
+        }
+        let (va, format, tile) = (va_of(r[0x3f8], r[0x3f9]), r[0x3fa], r[0x3fb]);
+        if tile >> 12 & 1 != 0 {
+            fatal("a pitch-linear depth buffer is not implemented".into());
+        }
+        Some(Surface {
+            va,
+            width: r[0x48a],
+            height: r[0x48b],
+            format,
+            depth: true,
+            layout: Layout::Block(tile >> 4 & 0xf),
+        })
+    }
+
+    /// ClearSurface (0x674): bit 0 depth, 1 stencil, 2-5 the color channels, 6-9 the render
+    /// target, 10-25 the layer. Values: ClearColor (0x360-0x363, floats), ClearDepth (0x364),
+    /// ClearStencil (0x368). With ClearControl's (0x43e) bit 8, only scissor 0 (0x380) is cleared.
+    fn clear(&mut self, sub: usize, v: u32) {
+        let r = &self.regs[sub];
+        if v >> 10 & 0xffff != 0 {
+            fatal(format!("a clear of layer {} is not implemented", v >> 10 & 0xffff));
+        }
+        let mut rect = [0, 0, u32::MAX, u32::MAX];
+        if r[0x43e] >> 8 & 1 != 0 && r[0x380] & 1 != 0 {
+            let (x0, x1, y0, y1) = (r[0x381] & 0xffff, r[0x381] >> 16, r[0x382] & 0xffff, r[0x382] >> 16);
+            rect = [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)];
+        }
+        let channels = v >> 2 & 0xf;
+        let color = (channels != 0).then(|| self.color_target(sub, (v >> 6 & 0xf) as usize)).flatten();
+        let depth = (v & 3 != 0).then(|| self.depth_target(sub)).flatten();
+        if self.trace != 0 {
+            eprintln!("[gpu] clear {v:#x}: {color:x?} {depth:x?} rect {rect:?}");
+        }
+        if color.is_some() && channels != 0xf {
+            fatal(format!("a clear of some color channels ({channels:#x}) is not implemented"));
+        }
+        let mut g = renderer();
+        let rd = g.as_mut().unwrap();
+        if let Some(target) = color {
+            rd.clear_color(ColorClear { target, values: [r[0x360], r[0x361], r[0x362], r[0x363]], rect });
+        }
+        if let Some(target) = depth {
+            rd.clear_depth(DepthClear {
+                target,
+                depth: (v & 1 != 0).then(|| f32::from_bits(r[0x364])),
+                stencil: (v & 2 != 0).then_some(r[0x368] & 0xff),
+                rect,
+            });
         }
     }
 
@@ -309,17 +413,14 @@ impl State {
 
     fn issue_draw(&mut self, sub: usize, instances: u32) {
         let _ = instances;
-        self.dump_draw(sub, if self.draw.indexed { "indexed" } else { "arrays" });
+        self.dump_draw(sub);
         self.draw.indexed = false;
     }
 
     /// With THESEUS_DUMP_SHADERS=<dir>, writes each new shader program a draw uses to
     /// `<dir>/<stage>-<hash>.bin`: its 0x50-byte header and code up to the end marker.
-    fn dump_draw(&mut self, sub: usize, what: &str) {
+    fn dump_draw(&mut self, sub: usize) {
         let Some(dir) = &self.dump else { return };
-        if what == "clear" {
-            return;
-        }
         let r = &self.regs[sub];
         let base = va_of(r[0x582], r[0x583]);
         for stage in 0..6 {
@@ -492,5 +593,8 @@ pub unsafe extern "C" fn gpu_submit(entries: *const u64, n: u32) {
         // SAFETY: the list is mapped guest memory; the guest does not change a submitted list.
         let list = unsafe { std::slice::from_raw_parts(translate(va, words as u64 * 4) as *const u32, words) };
         s.run_list(list);
+    }
+    if let Some(r) = RENDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        r.submit();
     }
 }

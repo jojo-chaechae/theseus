@@ -2,8 +2,9 @@
 //!
 //! vi's display thread (runtime/srv_vi.c) hands each frame it puts on screen to
 //! [`switch1_display_frame`] and calls [`switch1_display_poll`] on the ticks between. The first
-//! call opens a window and a Vulkan device for it; the thread that makes it is the only one that
-//! touches either. The keyboard stands in for player 1's controller ([`switch1_keyboard`]).
+//! call opens a window; the thread that makes it is the only one that touches it. The Vulkan
+//! device ([`host_gpu`]) is opened once, by the window or by the GPU's first rendering, and
+//! shared. The keyboard stands in for player 1's controller ([`switch1_keyboard`]).
 //!
 //! `THESEUS_HEADLESS=1` opens no window. `THESEUS_SCREENSHOT=<dir>` writes each second's frame to
 //! `<dir>/frame-<second>.png` when it differs from the last one written.
@@ -12,13 +13,14 @@ extern crate theseus_rt;
 
 use std::ffi::{CString, c_char};
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use switch1_gpu::surface;
 
 mod gpu;
 mod png;
+mod render;
 
 unsafe extern "C" {
     fn rt_fatal(fmt: *const c_char, ...) -> !;
@@ -28,6 +30,17 @@ fn fatal(m: String) -> ! {
     let m = CString::new(m.replace('\0', "?")).unwrap();
     // SAFETY: a format and a C string.
     unsafe { rt_fatal(c"switch1: display: %s".as_ptr(), m.as_ptr()) }
+}
+
+/// The host's Vulkan device.
+fn host_gpu() -> Arc<vulkan::Gpu> {
+    static GPU: OnceLock<Arc<vulkan::Gpu>> = OnceLock::new();
+    GPU.get_or_init(|| {
+        let g = vulkan::Gpu::new().unwrap_or_else(|e| fatal(e));
+        eprintln!("theseus: switch1: rendering on {}", g.name);
+        Arc::new(g)
+    })
+    .clone()
 }
 
 struct Screen {
@@ -62,11 +75,10 @@ fn display() -> std::sync::MutexGuard<'static, Option<Display>> {
 
 fn open_screen() -> Result<Screen, String> {
     let window = sdl::Window::new("theseus", 1280, 720)?;
-    let ext = window.vulkan_extensions()?;
-    let gpu = vulkan::Gpu::new(&ext, Some(&|instance| window.vulkan_surface(instance)))?;
-    eprintln!("theseus: switch1: display on {}", gpu.name);
+    let gpu = host_gpu();
+    let surface = window.vulkan_surface(gpu.raw_instance())?;
     let size = window.size();
-    let presenter = vulkan::Presenter::new(gpu, size.0, size.1)?;
+    let presenter = vulkan::Presenter::new(gpu, surface, size.0, size.1)?;
     Ok(Screen { window, presenter, size })
 }
 
@@ -179,6 +191,7 @@ pub unsafe extern "C" fn switch1_display_frame(
     if (pitch as usize) < row || need as u64 > size {
         fatal(format!("a {width}x{height} frame of pitch {pitch} does not fit its {size:#x} bytes"));
     }
+    gpu::flush(mem as usize, need);
     // SAFETY: the caller's memory, `size` >= `need` bytes.
     let src = unsafe { std::slice::from_raw_parts(mem, need) };
     let mut guard = display();

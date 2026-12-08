@@ -157,7 +157,8 @@ AnyPS5's `TechnicalDebt.md`.
   ([srv_nvdrv.c](../../packs/source/switch1/runtime/srv_nvdrv.c)). [silent-stub]
 - GPU: only what the CPU reads back runs: channel semaphores, 3D/compute report semaphores
   (counters report 0), inline-to-memory uploads to pitch-linear memory, pitch-linear copies and
-  3D macros. Draws are counted but not drawn; clears, compute dispatches, 2D blits and every
+  3D macros, and clears of whole color targets (a clear of some channels or of a layer is fatal).
+  Draws are counted but not drawn; compute dispatches, 2D blits and every
   other engine method only set registers; firmware call 4 only sets scratch register 0; copies with a block-linear side are
   dropped; syncpoint methods in command lists are ignored (the submission's fence flags count);
   an acquire that memory does not satisfy yet is fatal
@@ -172,6 +173,14 @@ AnyPS5's `TechnicalDebt.md`.
 - Shader translation is tested on hand-made programs and by `spirv-val` on dumped ones; no
   test runs a translated program against the hardware's results
   ([translate.rs](../../packs/source/switch1/gpu/src/shader/translate.rs)). [test-gap]
+- Render targets: a target's host image starts from guest memory and is not told of writes to that
+  memory afterwards (CPU, inline uploads, copies); guest memory gets the image back only when vi
+  shows it, and depth buffers never; a target overlapping another of a different size or format
+  replaces it. Layered and multisampled targets are fatal
+  ([render.rs](../../packs/source/switch1/rt/src/render.rs)). [correctness]
+- Rendering: targets stay in the GENERAL layout and every operation waits for all before it with
+  a full memory barrier; read-backs stall until the GPU is idle and swizzle on the CPU
+  ([render.rs](../../packs/source/switch1/rt/src/render.rs)). [perf]
 - `nvhost-nvdec` and `nvhost-vic`: command buffers are not run (no video decoding or composition):
   output frames keep what they held, the syncpoints move at once; buffer pinning hands out 32-bit
   addresses that are never reused ([srv_nvdrv.c](../../packs/source/switch1/runtime/srv_nvdrv.c)).

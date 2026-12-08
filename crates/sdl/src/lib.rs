@@ -28,7 +28,6 @@ unsafe extern "C" {
     fn SDL_Init(flags: u32) -> bool;
     fn SDL_GetError() -> *const c_char;
     fn SDL_CreateWindow(title: *const c_char, w: c_int, h: c_int, flags: u64) -> *mut SdlWindow;
-    fn SDL_Vulkan_GetInstanceExtensions(count: *mut u32) -> *const *const c_char;
     fn SDL_Vulkan_CreateSurface(w: *mut SdlWindow, instance: *mut c_void, alloc: *const c_void, out: *mut u64) -> bool;
     fn SDL_GetWindowSizeInPixels(w: *mut SdlWindow, width: *mut c_int, height: *mut c_int) -> bool;
     fn SDL_PollEvent(e: *mut SdlEvent) -> bool;
@@ -71,21 +70,10 @@ impl Window {
         }
     }
 
-    /// The Vulkan instance extensions a surface for this window needs.
-    pub fn vulkan_extensions(&self) -> Result<Vec<*const c_char>, String> {
-        let mut n = 0u32;
-        // SAFETY: SDL returns an array of n static strings, or null.
-        let p = unsafe { SDL_Vulkan_GetInstanceExtensions(&mut n) };
-        if p.is_null() {
-            return Err(error("SDL_Vulkan_GetInstanceExtensions"));
-        }
-        Ok((0..n as usize).map(|i| unsafe { *p.add(i) }).collect())
-    }
-
     /// Creates the window's surface on a Vulkan instance (raw handles).
     pub fn vulkan_surface(&self, instance: u64) -> Result<u64, String> {
         let mut s = 0u64;
-        // SAFETY: the instance is live and was created with vulkan_extensions().
+        // SAFETY: the instance is live and has the window system's surface extension.
         if !unsafe { SDL_Vulkan_CreateSurface(self.raw, instance as usize as *mut c_void, std::ptr::null(), &mut s) } {
             return Err(error("SDL_Vulkan_CreateSurface"));
         }

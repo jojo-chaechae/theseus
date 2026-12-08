@@ -80,7 +80,8 @@ GPU work goes through `nvdrv`: nvmap handles, the GPU address space (`nvhost-as-
 table from GPU addresses to guest memory), syncpoints and channels. A channel submission runs at
 once in `rt/src/gpu.rs`: its command lists bind engines to subchannels and set their registers,
 3D macros run (NVN draws through them), and what touches memory the CPU reads is done (semaphore
-releases and reports, inline uploads, pitch-linear copies); drawing is not. Firmware call 4
+releases and reports, inline uploads, pitch-linear copies), and clears run on the host GPU;
+drawing does not. Firmware call 4
 (3D method 0x8c4), which macros wait on, sets scratch register 0 (0xd00) to 1 when done. The video engines (`nvhost-nvdec`, `nvhost-vic`) are host1x
 channels whose submissions only move their syncpoints. `vi` serves a layer's buffer queue over
 binder parcels; a 60 Hz thread takes queued buffers, hands the one it puts on screen to the
@@ -103,6 +104,18 @@ instance to the draw before) and takes constant buffer uploads (0x8e4-0x8f3 writ
 0x8e1/0x8e2 plus the offset in 0x8e3, bounded by the size in 0x8e0); other draw methods are fatal.
 `THESEUS_DUMP_SHADERS=<dir>` writes each new program a draw uses as `<stage>-<hash>.bin` (stage 0
 VertexA ... 5 Fragment; local data, never committed).
+
+Rendering (`rt/src/render.rs`) happens on the host's Vulkan 1.3 device, picked by preference for
+a discrete GPU or by `THESEUS_GPU=<part of its name>`. A render target (0x200 + 0x10 per target:
+address, width, height, format, tile mode; a pitch-linear target's width is its pitch in bytes)
+or the depth buffer (0x3f8: address, format, tile mode; size 0x48a/0x48b; enabled by 0x54e)
+becomes a host image the first time it is used, keyed by where its memory is and loaded from it.
+ClearSurface (0x674: bit 0 depth, 1 stencil, 2-5 RGBA, 6-9 target, 10-25 layer) clears the image
+with ClearColor (0x360-0x363), ClearDepth (0x364) and ClearStencil (0x368), inside scissor 0 when
+ClearControl (0x43e) bit 8 says so. When vi shows a frame, an image the GPU rendered to over its
+memory is copied back and swizzled into it. The reference game renders its scene into a
+B10G11R11 float target with a Z24S8 depth buffer and changes the size of both as it goes
+(1024x576 to 1280x720).
 
 ## Shaders
 

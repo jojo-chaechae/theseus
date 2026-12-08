@@ -27,6 +27,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   tracks draws (instanced, indexed) and constant buffer uploads; `THESEUS_DUMP_SHADERS=<dir>`
   writes each new program a draw uses, and `cargo run -p theseus-switch1-gpu --example spv --
   <dir> <out>` translates them and runs `spirv-val`. Nothing is drawn yet.
+- `switch1` rendering: clears run on the host GPU (`rt/src/render.rs`) into images that stand for
+  render targets and depth buffers, made from guest memory on first use; a frame vi shows is
+  written back from its image first. `crates/vulkan` opens one Vulkan 1.3 device shared by
+  rendering and the window, also without a window; `THESEUS_GPU=<text>` picks a device by name.
 - `switch1` display: the frame vi puts on screen is shown in a window (SDL3) through Vulkan,
   deswizzled from block-linear or pitch-linear memory and scaled to fit; the keyboard stands in
   for player 1 (X/Z/S/A for A/B/X/Y, Q/W/1/2 for L/R/ZL/ZR, Return/Backspace for plus/minus,
