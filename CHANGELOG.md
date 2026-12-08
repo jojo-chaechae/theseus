@@ -20,6 +20,13 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 - `switch1` GPU command processor in Rust (`rt/src/gpu.rs`, replacing `gpu.c`) with the 3D
   engine's macro processor (`gpu/src/mme.rs`): macro uploads and calls run, so the draws NVN
   issues through macros reach the 3D engine's registers. Firmware call 4 completes.
+- `switch1` shaders: Maxwell programs translate to SPIR-V (`gpu/src/shader/`): the floating
+  point, integer, logic, conversion, predicate, attribute (ALD/AST/IPA), constant buffer (LDC) and
+  TEXS instructions, and control flow (BRA, BRX, SSY/SYNC, PBK/BRK, PCNT/CONT, EXIT, KIL) as a
+  loop over the program's blocks. Anything else is an error naming the instruction. The 3D engine
+  tracks draws (instanced, indexed) and constant buffer uploads; `THESEUS_DUMP_SHADERS=<dir>`
+  writes each new program a draw uses, and `cargo run -p theseus-switch1-gpu --example spv --
+  <dir> <out>` translates them and runs `spirv-val`. Nothing is drawn yet.
 - `switch1` display: the frame vi puts on screen is shown in a window (SDL3) through Vulkan,
   deswizzled from block-linear or pitch-linear memory and scaled to fit; the keyboard stands in
   for player 1 (X/Z/S/A for A/B/X/Y, Q/W/1/2 for L/R/ZL/ZR, Return/Backspace for plus/minus,

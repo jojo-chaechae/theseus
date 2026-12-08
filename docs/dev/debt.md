@@ -157,11 +157,21 @@ AnyPS5's `TechnicalDebt.md`.
   ([srv_nvdrv.c](../../packs/source/switch1/runtime/srv_nvdrv.c)). [silent-stub]
 - GPU: only what the CPU reads back runs: channel semaphores, 3D/compute report semaphores
   (counters report 0), inline-to-memory uploads to pitch-linear memory, pitch-linear copies and
-  3D macros. Draws, clears, compute dispatches, 2D blits and every other engine method only set
-  registers; firmware call 4 only sets scratch register 0; copies with a block-linear side are
+  3D macros. Draws are counted but not drawn; clears, compute dispatches, 2D blits and every
+  other engine method only set registers; firmware call 4 only sets scratch register 0; copies with a block-linear side are
   dropped; syncpoint methods in command lists are ignored (the submission's fence flags count);
   an acquire that memory does not satisfy yet is fatal
   ([gpu.rs](../../packs/source/switch1/rt/src/gpu.rs)). [silent-stub]
+- Shader translation: every float operation rounds to nearest whatever mode the instruction asks
+  for (RZ, RM, RP), FTZ flags are ignored (denormals are what the host GPU does), MUFU results
+  have the host's precision, and the SSY/PBK/PCNT stacks hold 16 entries each and wrap
+  ([translate.rs](../../packs/source/switch1/gpu/src/shader/translate.rs)). [correctness]
+- Shader translation: programs become a loop over a switch on the next block's address instead of
+  structured control flow; host compilers may not optimize them well
+  ([translate.rs](../../packs/source/switch1/gpu/src/shader/translate.rs)). [perf]
+- Shader translation is tested on hand-made programs and by `spirv-val` on dumped ones; no
+  test runs a translated program against the hardware's results
+  ([translate.rs](../../packs/source/switch1/gpu/src/shader/translate.rs)). [test-gap]
 - `nvhost-nvdec` and `nvhost-vic`: command buffers are not run (no video decoding or composition):
   output frames keep what they held, the syncpoints move at once; buffer pinning hands out 32-bit
   addresses that are never reused ([srv_nvdrv.c](../../packs/source/switch1/runtime/srv_nvdrv.c)).

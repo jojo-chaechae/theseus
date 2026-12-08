@@ -47,7 +47,34 @@ struct State {
     mme: Mme,
     /// A macro call collecting its parameters: the macro, its subchannel and the parameters.
     call: Option<(usize, usize, Vec<u32>)>,
+    draw: DrawState,
+    dump: Option<std::path::PathBuf>,
+    dumped: std::collections::HashSet<u64>,
     trace: u32,
+}
+
+#[derive(Default)]
+struct DrawState {
+    indexed: bool,
+    instanced: bool,
+    instances: u32,
+}
+
+/// A shader program: its header and code, up to the branch to itself that ends it (at most 1 MiB).
+fn read_program(va: u64) -> Vec<u8> {
+    const SELF_BRANCH: [u64; 2] = [0xe240_0fff_ff87_000f, 0xe240_0fff_ff07_000f];
+    let mut out = Vec::new();
+    while out.len() < 1 << 20 {
+        // SAFETY: mapped guest memory (an unmapped page stops the program).
+        let block = unsafe { std::slice::from_raw_parts(translate(va + out.len() as u64, 0x100), 0x100) };
+        for w in block.chunks(8) {
+            out.extend_from_slice(w);
+            if out.len() > 0x50 && SELF_BRANCH.contains(&u64::from_le_bytes(w.try_into().unwrap())) {
+                return out;
+            }
+        }
+    }
+    fatal(format!("a shader program at {va:#x} has no end within 1 MiB"))
 }
 
 // The state is only touched with the lock held (and nvdrv's, around submissions).
@@ -109,6 +136,9 @@ impl State {
             upload_sub: 0,
             mme: Mme::default(),
             call: None,
+            draw: DrawState::default(),
+            dump: std::env::var_os("THESEUS_DUMP_SHADERS").map(std::path::PathBuf::from),
+            dumped: Default::default(),
             trace,
         }
     }
@@ -230,6 +260,82 @@ impl State {
         }
     }
 
+    /// ConstantBufferData (0x8e4-0x8f3): a word written to the constant buffer selected by
+    /// ConstantBufferSize/Address (0x8e0-0x8e2) at ConstantBufferOffset (0x8e3), which moves on.
+    fn constant_upload(&mut self, sub: usize, v: u32) {
+        let r = &mut self.regs[sub];
+        let (size, offset) = (r[0x8e0], r[0x8e3]);
+        if offset + 4 > size {
+            fatal(format!("a constant buffer upload at {offset:#x} past its size {size:#x}"));
+        }
+        write_u32(va_of(r[0x8e1], r[0x8e2]) + offset as u64, v);
+        r[0x8e3] = offset + 4;
+    }
+
+    /// DrawBegin (0x586), DrawEnd (0x585), IndexBufferCount (0x5f8), ClearSurface (0x674).
+    /// A draw is indexed when IndexBufferCount was set since the last one; instanced draws set
+    /// DrawBegin's instance field to "subsequent" and are issued at the next "first".
+    fn draw_method(&mut self, sub: usize, m: u32, v: u32) {
+        match m {
+            0x5f8 => self.draw.indexed = true,
+            0x586 => match v >> 26 & 3 {
+                0 => {
+                    self.flush_instanced(sub);
+                    self.draw.instances = 1;
+                    self.draw.instanced = false;
+                }
+                1 => {
+                    self.draw.instances += 1;
+                    self.draw.instanced = true;
+                }
+                _ => {}
+            },
+            0x585 => {
+                if !self.draw.instanced {
+                    self.issue_draw(sub, 1);
+                }
+            }
+            _ => self.dump_draw(sub, "clear"),
+        }
+    }
+
+    fn flush_instanced(&mut self, sub: usize) {
+        if self.draw.instanced && self.draw.instances > 1 {
+            let n = self.draw.instances;
+            self.issue_draw(sub, n);
+        }
+        self.draw.instanced = false;
+    }
+
+    fn issue_draw(&mut self, sub: usize, instances: u32) {
+        let _ = instances;
+        self.dump_draw(sub, if self.draw.indexed { "indexed" } else { "arrays" });
+        self.draw.indexed = false;
+    }
+
+    /// With THESEUS_DUMP_SHADERS=<dir>, writes each new shader program a draw uses to
+    /// `<dir>/<stage>-<hash>.bin`: its 0x50-byte header and code up to the end marker.
+    fn dump_draw(&mut self, sub: usize, what: &str) {
+        let Some(dir) = &self.dump else { return };
+        if what == "clear" {
+            return;
+        }
+        let r = &self.regs[sub];
+        let base = va_of(r[0x582], r[0x583]);
+        for stage in 0..6 {
+            let p = &r[0x800 + stage * 0x10..];
+            if stage != 1 && p[0] & 1 == 0 {
+                continue;
+            }
+            let code = read_program(base + p[1] as u64);
+            let hash = code.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+            if self.dumped.insert(hash) {
+                let path = dir.join(format!("{stage}-{hash:016x}.bin"));
+                std::fs::write(&path, &code).unwrap_or_else(|e| fatal(format!("{}: {e}", path.display())));
+            }
+        }
+    }
+
     /// A method of the 3D engine from 0xe00: the even one starts a call of macro (m - 0xe00) / 2
     /// with its first parameter, the odd one adds parameters. The macro runs when the command
     /// list's method header that carried the last parameter ends.
@@ -275,6 +381,11 @@ impl State {
                 0x46 if cls == CLASS_3D => self.mme.load_code(v).unwrap_or_else(|e| fatal(e)),
                 0x47 if cls == CLASS_3D => self.mme.set_start_pointer(v),
                 0x48 if cls == CLASS_3D => self.mme.load_start(v).unwrap_or_else(|e| fatal(e)),
+                0x8e4..=0x8f3 if cls == CLASS_3D => self.constant_upload(sub, v),
+                0x585 | 0x586 | 0x5f8 | 0x674 if cls == CLASS_3D => self.draw_method(sub, m, v),
+                0x57a..=0x57c | 0x4c0 | 0x485 | 0x486 | 0x5f9..=0x5fe if cls == CLASS_3D => {
+                    fatal(format!("3D draw method {m:#x} is not implemented"))
+                }
                 // Firmware call 4: on the console a blob that sets registers by its parameters;
                 // here only its completion, scratch register 0 (0xd00) becoming 1, which macros
                 // wait for.

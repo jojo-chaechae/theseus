@@ -74,7 +74,7 @@ Files: `horizon.c` (settings, address space, process start, memory and info SVCs
 `srv_<service>.c`: `lm`, `apm`, `am` (`appletOE`), `aoc`, `pctl`, `nvdrv`, `vi`, `hid`, `audio`
 (`audren:u`), `audout`, `mm` (`mm:u`), `time`, `fs` (`fsp-srv`), `acc`, `set`, `pl`. The Rust
 half is `rt/`: the GPU's command processor (`gpu.rs`) and the display. `gpu/` holds the GPU as
-data, without a host GPU: surface layouts and the macro engine.
+data, without a host GPU: surface layouts, the macro engine and shader translation.
 
 GPU work goes through `nvdrv`: nvmap handles, the GPU address space (`nvhost-as-gpu`, with a page
 table from GPU addresses to guest memory), syncpoints and channels. A channel submission runs at
@@ -97,6 +97,33 @@ Keys: X Z S A for A B X Y, Q W 1 2 for L R ZL ZR, Return and Backspace for plus 
 for the d-pad, the arrows for the left stick. `THESEUS_HEADLESS=1` opens no window;
 `THESEUS_SCREENSHOT=<dir>` writes the frame on screen as `frame-<second>.png` each second it
 changed.
+
+The 3D engine counts draws (begin 0x586, end 0x585, indexed 0x5f8; an instanced begin adds an
+instance to the draw before) and takes constant buffer uploads (0x8e4-0x8f3 write at the address in
+0x8e1/0x8e2 plus the offset in 0x8e3, bounded by the size in 0x8e0); other draw methods are fatal.
+`THESEUS_DUMP_SHADERS=<dir>` writes each new program a draw uses as `<stage>-<hash>.bin` (stage 0
+VertexA ... 5 Fragment; local data, never committed).
+
+## Shaders
+
+A program lives at the address in 0x582/0x583 plus its stage's offset (0x801 + 0x10 * stage;
+0x800 bit 0 enables the stage, VertexB always runs). It is a 0x50-byte header (SPH) and 64-bit
+instructions; every fourth word, at each 32-byte boundary counted from the end of the header, holds
+scheduling controls. A program ends with a branch to itself. SPH word 0 bits 0-4: 1 vertex,
+2 pixel. Pixel programs: generic input `i`'s interpolation is byte 0x18 + i (2 bits per component:
+unused, constant, perspective, screen linear); the render targets written are the u32 at 0x48
+(4 bits each), sample mask and depth bits 0 and 1 of 0x4c. At EXIT the colors are in R0 on, four
+registers per enabled target (a disabled component still takes its register), then the sample
+mask and, in the register after it, depth.
+
+Branch targets are the branch's address + 8 + the signed 24-bit offset at bit 20; SSY, PBK and
+PCNT push regardless of their predicate field. Attributes are byte addresses: position 0x70,
+generic `i` at 0x80 + 16i, instance and vertex IDs 0x2f8/0x2fc. Texture handles are words in the
+bindless constant buffer (slot in 0x982): TIC index bits 0-19, TSC index bits 20-31.
+
+`gpu/src/shader/translate.rs` turns a program into SPIR-V 1.3 for Vulkan: constant buffers are
+storage buffers at bindings 0-17, textures combined image samplers from binding 18, generic
+attributes and render targets at their own locations.
 
 A queued buffer is an NvGraphicBuffer, 0x16c bytes the title passes once per slot with
 SetPreallocatedBuffer (transaction 14). As u32 words: 0 magic `GBFR`, 1 width, 2 height, 3 stride

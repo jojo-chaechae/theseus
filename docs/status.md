@@ -53,6 +53,10 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   reference game runs past its startup: it presents frames (about 20 a second, all black since
   nothing is drawn) and plays its intro movies without a fatal error for at least five minutes.
   It sees player 1's controller and reacts to scripted presses (`THESEUS_INPUT`).
+- `switch1` graphics (started): Maxwell shader programs translate to SPIR-V
+  ([gpu/src/shader](../packs/source/switch1/gpu/src/shader/mod.rs)); the 16 programs the reference
+  game's intro draws with all translate and pass `spirv-val`. The 3D engine tracks draws and
+  constant buffer uploads but runs no pipeline yet.
 - Function discovery: entry, symbols, call targets to a fixed point; branches to other function
   starts are tail calls, fall-through into another function is a tail call.
 - Jump tables: a forward dataflow over each function's discovered code evaluates `br` targets for

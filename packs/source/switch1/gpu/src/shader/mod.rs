@@ -1,0 +1,109 @@
+//! Maxwell shader programs and their translation to SPIR-V.
+//!
+//! A program is a 0x50-byte header (the SPH: stage, inputs and outputs) followed by 64-bit
+//! instructions in groups of four: the first word of each 32-byte group holds scheduling
+//! controls for the next three. Addresses in a program (branch targets) count bytes from the
+//! first word after the header. The translation runs the program as a loop over its basic blocks
+//! keyed by address ([`translate`]), so any branch, indirect ones included, has a target.
+
+pub mod spirv;
+mod translate;
+
+pub use translate::translate;
+
+macro_rules! ops {
+    ($($name:ident = $pat:literal,)*) => {
+        /// A Maxwell opcode, named after the instruction and its operand form.
+        #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Op { $($name,)* }
+        const TABLE: &[(Op, &str)] = &[$((Op::$name, $pat),)*];
+    };
+}
+include!("opcodes.rs");
+
+/// The opcode of an instruction: the most specific encoding its high 16 bits match.
+pub fn decode(insn: u64) -> Option<Op> {
+    static SORTED: std::sync::OnceLock<Vec<(u16, u16, Op)>> = std::sync::OnceLock::new();
+    let table = SORTED.get_or_init(|| {
+        let mut t: Vec<_> = TABLE
+            .iter()
+            .map(|&(op, pat)| {
+                let (mut mask, mut value) = (0u16, 0u16);
+                for (i, c) in pat.chars().filter(|&c| c != ' ').enumerate() {
+                    if c != '-' {
+                        mask |= 1 << (15 - i);
+                        value |= ((c == '1') as u16) << (15 - i);
+                    }
+                }
+                (mask, value, op)
+            })
+            .collect();
+        t.sort_by_key(|e| std::cmp::Reverse(e.0.count_ones()));
+        t
+    });
+    let hi = (insn >> 48) as u16;
+    table.iter().find(|e| hi & e.0 == e.1).map(|e| e.2)
+}
+
+/// The pipeline stage a program runs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Stage {
+    Vertex,
+    Fragment,
+}
+
+/// How a vertex attribute reaches the vertex shader: the numeric type of its format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AttribType {
+    #[default]
+    Float,
+    Sint,
+    Uint,
+}
+
+/// What the translation depends on beyond the program.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Options {
+    /// The descriptor set the program's constant buffers and textures are bound in.
+    pub descriptor_set: u32,
+    /// Vertex attributes' types (vertex programs).
+    pub attribs: [AttribType; 32],
+    /// The depth range is -1..1 (the console's OpenGL mode): positions are moved to 0..1.
+    pub depth_minus_one_to_one: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextureKind {
+    D1,
+    D2,
+    D2Array,
+    D3,
+    Cube,
+}
+
+/// A texture a program samples: its handle's byte offset in the bindless constant buffer, and
+/// how it is sampled. Bound at binding `CBUFS + index` in the program's set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Texture {
+    pub handle_offset: u32,
+    pub kind: TextureKind,
+    pub depth: bool,
+}
+
+/// Constant buffers are bound at bindings 0-17 of the program's set (storage buffers of
+/// 32-bit words), textures after them.
+pub const CBUFS: u32 = 18;
+
+/// A translated program.
+#[derive(Clone, Debug)]
+pub struct Shader {
+    pub spirv: Vec<u32>,
+    /// The constant buffers it reads (bit n: buffer n).
+    pub cbufs: u32,
+    pub textures: Vec<Texture>,
+    /// Generic attributes read (bit n: location n).
+    pub inputs: u32,
+    /// Vertex programs: generic attributes written; fragment programs: render targets written.
+    pub outputs: u32,
+}
