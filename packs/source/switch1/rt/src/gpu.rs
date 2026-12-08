@@ -6,11 +6,11 @@
 //!
 //! The 3D engine's methods from 0xe00 call macros ([`switch1_gpu::mme`]); what a macro sends
 //! runs like any other method. What runs besides: semaphore releases and reports (the CPU polls
-//! them), inline-to-memory uploads, pitch-linear copies and clears, which [`crate::render`] does
-//! on the host GPU. Drawing, compute and every other engine method only set registers; the work
-//! they start is not done (docs/dev/debt.md).
+//! them), inline-to-memory uploads, pitch-linear copies, and clears and draws, which
+//! [`crate::render`] does on the host GPU. Compute, 2D and every other engine method only set
+//! registers; the work they start is not done (docs/dev/debt.md).
 
-use crate::render::{self, ColorClear, DepthClear, Layout, Renderer, Surface};
+use crate::render::{self, ColorClear, DepthClear, Draw, Layout, Renderer, Surface};
 use std::ffi::{CString, c_char, c_void};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -19,6 +19,7 @@ use switch1_gpu::mme::{self, Mme};
 
 unsafe extern "C" {
     fn gpu_translate(va: u64, size: u64) -> *mut c_void;
+    fn gpu_mapped(va: u64, size: u64) -> u64;
     fn rt_fatal(fmt: *const c_char, ...) -> !;
 }
 
@@ -73,6 +74,12 @@ struct State {
     dump: Option<std::path::PathBuf>,
     dumped: std::collections::HashSet<u64>,
     trace: u32,
+    /// Constant buffers bound per stage (vertex, tessellation control and evaluation, geometry,
+    /// pixel), by slot:
+    /// address and size.
+    cbufs: [[(u64, u32); 18]; 5],
+    /// Guest memory the GPU wrote since the last draw: host address and size.
+    dirty: Vec<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -83,7 +90,7 @@ struct DrawState {
 }
 
 /// A shader program: its header and code, up to the branch to itself that ends it (at most 1 MiB).
-fn read_program(va: u64) -> Vec<u8> {
+pub(crate) fn read_program(va: u64) -> Vec<u8> {
     const SELF_BRANCH: [u64; 2] = [0xe240_0fff_ff87_000f, 0xe240_0fff_ff07_000f];
     let mut out = Vec::new();
     while out.len() < 1 << 20 {
@@ -118,6 +125,12 @@ fn va_of(hi: u32, lo: u32) -> u64 {
 pub(crate) fn translate(va: u64, size: u64) -> *mut u8 {
     // SAFETY: nvdrv's page table lookup; an unmapped range stops the program.
     unsafe { gpu_translate(va, size) as *mut u8 }
+}
+
+/// How much of `size` bytes at `va` is mapped, in one piece from `va`.
+pub(crate) fn mapped(va: u64, size: u64) -> u64 {
+    // SAFETY: nvdrv's page table lookup.
+    unsafe { gpu_mapped(va, size) }
 }
 
 fn read_u32(va: u64) -> u32 {
@@ -162,7 +175,32 @@ impl State {
             dump: std::env::var_os("THESEUS_DUMP_SHADERS").map(std::path::PathBuf::from),
             dumped: Default::default(),
             trace,
+            cbufs: [[(0, 0); 18]; 5],
+            dirty: vec![],
         }
+    }
+
+    /// The GPU wrote `len` bytes of guest memory at host address `host`.
+    fn wrote(&mut self, host: *mut u8, len: usize) {
+        let host = host as usize;
+        if let Some(last) = self.dirty.last_mut()
+            && last.0 + last.1 == host
+        {
+            last.1 += len;
+            return;
+        }
+        self.dirty.push((host, len));
+    }
+
+    /// BindGroups' ConstantBuffer (0x904 + 8 g, stage g): bit 0 valid, 4-8 the slot. The buffer
+    /// is the one ConstantBufferSize/Address (0x8e0-0x8e2) select.
+    fn bind_cbuf(&mut self, sub: usize, g: usize, v: u32) {
+        let r = &self.regs[sub];
+        let slot = (v >> 4 & 0x1f) as usize;
+        if slot >= 18 {
+            fatal(format!("constant buffer slot {slot}"));
+        }
+        self.cbufs[g][slot] = if v & 1 != 0 { (va_of(r[0x8e1], r[0x8e2]), r[0x8e0]) } else { (0, 0) };
     }
 
     fn host_method(&mut self, sub: usize, m: u32, v: u32) {
@@ -213,6 +251,7 @@ impl State {
         }
         let bytes = len as u64 * lines as u64;
         self.upload = if bytes != 0 { translate(dst, bytes) } else { std::ptr::null_mut() };
+        self.wrote(self.upload, bytes as usize);
         self.upload_left = bytes as u32;
         self.upload_sub = sub;
     }
@@ -263,17 +302,20 @@ impl State {
         let lines = if v >> 9 & 1 != 0 { r[0x107] } else { 1 };
         if v >> 7 & 1 != 0 && v >> 8 & 1 != 0 {
             let (src, dst) = (va_of(r[0x100], r[0x101]), va_of(r[0x102], r[0x103]));
+            let (pitch_in, pitch_out) = (r[0x104] as u64, r[0x105] as u64);
             for i in 0..lines as u64 {
                 if len != 0 {
-                    let s = translate(src + i * r[0x104] as u64, len);
-                    let d = translate(dst + i * r[0x105] as u64, len);
+                    let s = translate(src + i * pitch_in, len);
+                    let d = translate(dst + i * pitch_out, len);
                     // SAFETY: both ranges are mapped; they may overlap.
                     unsafe { std::ptr::copy(s, d, len as usize) };
+                    self.wrote(d, len as usize);
                 }
             }
         } else if self.trace != 0 {
             eprintln!("[gpu] copy with a block-linear side dropped ({v:#x})");
         }
+        let r = &self.regs[sub];
         let sva = va_of(r[0x90], r[0x91]);
         match v >> 3 & 3 {
             1 => write_u32(sva, r[0x92]),
@@ -290,8 +332,10 @@ impl State {
         if offset + 4 > size {
             fatal(format!("a constant buffer upload at {offset:#x} past its size {size:#x}"));
         }
-        write_u32(va_of(r[0x8e1], r[0x8e2]) + offset as u64, v);
+        let va = va_of(r[0x8e1], r[0x8e2]) + offset as u64;
         r[0x8e3] = offset + 4;
+        write_u32(va, v);
+        self.wrote(translate(va, 4), 4);
     }
 
     /// DrawBegin (0x586), DrawEnd (0x585), IndexBufferCount (0x5f8), ClearSurface (0x674).
@@ -411,10 +455,41 @@ impl State {
         self.draw.instanced = false;
     }
 
+    /// A draw: programs from ProgramRegion (0x582) plus each stage's offset (Pipeline 0x800 +
+    /// 0x10 stage: bit 0 enabled, then the offset); render targets by RtControl (0x487).
     fn issue_draw(&mut self, sub: usize, instances: u32) {
-        let _ = instances;
         self.dump_draw(sub);
-        self.draw.indexed = false;
+        let indexed = std::mem::take(&mut self.draw.indexed);
+        let r = &self.regs[sub];
+        for stage in [0, 2, 3, 4] {
+            if r[0x800 + stage * 0x10] & 1 != 0 {
+                fatal(format!("shader stage {stage} is not implemented"));
+            }
+        }
+        let base = va_of(r[0x582], r[0x583]);
+        let count = (r[0x487] & 0xf) as usize;
+        for i in 0..count {
+            if r[0x487] >> (4 + 3 * i) & 7 != i as u32 {
+                fatal(format!("render target map {:#x} is not implemented", r[0x487]));
+            }
+        }
+        let draw = Draw {
+            regs: r,
+            colors: (0..count).map(|i| self.color_target(sub, i)).collect(),
+            depth: self.depth_target(sub),
+            vertex: base + r[0x811] as u64,
+            fragment: (r[0x850] & 1 != 0).then(|| base + r[0x851] as u64),
+            cbufs: [self.cbufs[0], self.cbufs[4]],
+            indexed,
+            instances,
+            trace: self.trace != 0,
+        };
+        let mut g = renderer();
+        let rd = g.as_mut().unwrap();
+        for (host, len) in self.dirty.drain(..) {
+            rd.written(host, len);
+        }
+        rd.draw(&draw);
     }
 
     /// With THESEUS_DUMP_SHADERS=<dir>, writes each new shader program a draw uses to
@@ -491,6 +566,7 @@ impl State {
                 // here only its completion, scratch register 0 (0xd00) becoming 1, which macros
                 // wait for.
                 0x8c4 if cls == CLASS_3D => self.regs[sub][0xd00] = 1,
+                0x904..=0x924 if cls == CLASS_3D && m & 7 == 4 => self.bind_cbuf(sub, (m as usize - 0x900) / 8, v),
                 _ => {}
             },
             CLASS_DMA => {
@@ -594,6 +670,7 @@ pub unsafe extern "C" fn gpu_submit(entries: *const u64, n: u32) {
         let list = unsafe { std::slice::from_raw_parts(translate(va, words as u64 * 4) as *const u32, words) };
         s.run_list(list);
     }
+    s.dirty.clear();
     if let Some(r) = RENDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         r.submit();
     }

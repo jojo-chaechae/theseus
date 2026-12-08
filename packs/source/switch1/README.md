@@ -80,8 +80,8 @@ GPU work goes through `nvdrv`: nvmap handles, the GPU address space (`nvhost-as-
 table from GPU addresses to guest memory), syncpoints and channels. A channel submission runs at
 once in `rt/src/gpu.rs`: its command lists bind engines to subchannels and set their registers,
 3D macros run (NVN draws through them), and what touches memory the CPU reads is done (semaphore
-releases and reports, inline uploads, pitch-linear copies), and clears run on the host GPU;
-drawing does not. Firmware call 4
+releases and reports, inline uploads, pitch-linear copies), and clears and draws run on the host
+GPU. Firmware call 4
 (3D method 0x8c4), which macros wait on, sets scratch register 0 (0xd00) to 1 when done. The video engines (`nvhost-nvdec`, `nvhost-vic`) are host1x
 channels whose submissions only move their syncpoints. `vi` serves a layer's buffer queue over
 binder parcels; a 60 Hz thread takes queued buffers, hands the one it puts on screen to the
@@ -99,9 +99,13 @@ for the d-pad, the arrows for the left stick. `THESEUS_HEADLESS=1` opens no wind
 `THESEUS_SCREENSHOT=<dir>` writes the frame on screen as `frame-<second>.png` each second it
 changed.
 
-The 3D engine counts draws (begin 0x586, end 0x585, indexed 0x5f8; an instanced begin adds an
+The 3D engine issues draws (begin 0x586, end 0x585, indexed 0x5f8; an instanced begin adds an
 instance to the draw before) and takes constant buffer uploads (0x8e4-0x8f3 write at the address in
 0x8e1/0x8e2 plus the offset in 0x8e3, bounded by the size in 0x8e0); other draw methods are fatal.
+A stage's constant buffer slot is bound by BindGroups (0x904 + 8 per stage: vertex, two
+tessellation stages, geometry, pixel; bit 0 valid, bits 4-8 the slot) to the buffer 0x8e0-0x8e2
+select. NVN binds them with their largest size (64 KiB), past the end of the memory behind
+them.
 `THESEUS_DUMP_SHADERS=<dir>` writes each new program a draw uses as `<stage>-<hash>.bin` (stage 0
 VertexA ... 5 Fragment; local data, never committed).
 
@@ -116,6 +120,21 @@ ClearControl (0x43e) bit 8 says so. When vi shows a frame, an image the GPU rend
 memory is copied back and swizzled into it. The reference game renders its scene into a
 B10G11R11 float target with a Z24S8 depth buffer and changes the size of both as it goes
 (1024x576 to 1280x720).
+
+A draw (`rt/src/render.rs`, `rt/src/pipeline.rs`) runs VertexB (0x811) and, if 0x850 bit 0 is
+set, the pixel program (0x851) in a pipeline keyed by what Vulkan 1.3 cannot set while recording:
+the programs, vertex input (attributes 0x458 + i: stream bits 0-4, constant bit 6, offset 7-20,
+size 21-26, type 27-29, BGRA 31; streams 0x700 + 4 i: stride bits 0-11, enable bit 12, address,
+divisor; per instance by 0x620 + i; end 0x7c0 + 2 i, inclusive), topology class, polygon mode
+(0x36b/0x36c), attachment formats and blending (per target 0x780 + 8 i when 0x4b9 is set, else
+0x4cf; enabled by 0x4d8 + i; write masks 0x680 + i, or 0x680 for all with 0x3e4). The rest is
+dynamic: viewport 0 (0x280 scale and translate, with Eden's flip by the surface clip height
+0x3fe when WindowOrigin 0x4eb puts the origin at the lower left, and depth halved when 0x35f
+says -1..1), scissor 0 (0x380), culling (0x646-0x648), depth (0x4b3, 0x4ba, 0x4c3), stencil
+(front 0x4e0-0x4e7; back 0x565-0x569 and 0x3d5-0x3d7), depth bias (0x370-0x372 by topology,
+0x56f / 2, 0x55b, clamp 0x61f), blend constants (0x4c7), primitive restart (0x591/0x592).
+Indexed draws read IndexBuffer (0x5f2: address, 0x5f6 format u8/u16/u32, 0x5f7 first, 0x5f8
+count) with BaseVertex 0x50d; direct draws 0x35d first, 0x35e count; BaseInstance is 0x50e.
 
 ## Shaders
 

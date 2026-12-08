@@ -31,6 +31,12 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   render targets and depth buffers, made from guest memory on first use; a frame vi shows is
   written back from its image first. `crates/vulkan` opens one Vulkan 1.3 device shared by
   rendering and the window, also without a window; `THESEUS_GPU=<text>` picks a device by name.
+- `switch1` draws: pipelines from the 3D state (`rt/src/pipeline.rs`: vertex input, blending,
+  depth and stencil, culling, polygon mode, depth bias, viewport and scissor 0; Vulkan 1.3
+  dynamic state where it can be), the translated vertex and pixel programs, constant buffers
+  bound per stage (0x904 + 8 per stage), vertices and indices copied into stream buffers. Draws
+  whose programs sample textures are skipped until textures are bound. Shader vertex and
+  instance IDs count from the draw's base (DrawParameters).
 - `switch1` display: the frame vi puts on screen is shown in a window (SDL3) through Vulkan,
   deswizzled from block-linear or pitch-linear memory and scaled to fit; the keyboard stands in
   for player 1 (X/Z/S/A for A/B/X/Y, Q/W/1/2 for L/R/ZL/ZR, Return/Backspace for plus/minus,

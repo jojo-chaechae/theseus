@@ -424,13 +424,26 @@ static void gmmu_map(uint64_t va, uint64_t cpu, uint64_t size) {
     ranges_insert(&as.gmmu, &as.ngmmu, &as.cgmmu, i, (GpuMap){va, cpu, size});
 }
 
-void *gpu_translate(uint64_t va, uint64_t size) {
+// The mapping that holds va or comes after it.
+static int gmmu_find(uint64_t va) {
     int lo = 0, hi = as.ngmmu;
     while (lo < hi) {
         int mid = (lo + hi) / 2;
         if (as.gmmu[mid].va + as.gmmu[mid].size <= va) lo = mid + 1;
         else hi = mid;
     }
+    return lo;
+}
+
+uint64_t gpu_mapped(uint64_t va, uint64_t size) {
+    int i = gmmu_find(va);
+    if (i == as.ngmmu || as.gmmu[i].va > va) return 0;
+    uint64_t left = as.gmmu[i].va + as.gmmu[i].size - va;
+    return left < size ? left : size;
+}
+
+void *gpu_translate(uint64_t va, uint64_t size) {
+    int lo = gmmu_find(va);
     if (lo == as.ngmmu || as.gmmu[lo].va > va || va + size > as.gmmu[lo].va + as.gmmu[lo].size)
         rt_fatal("switch1: gpu: access to GPU address %#llx (%#llx bytes), which is not mapped", (unsigned long long)va,
                  (unsigned long long)size);

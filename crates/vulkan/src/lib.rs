@@ -31,6 +31,8 @@ pub struct Gpu {
     /// The device has VK_KHR_swapchain.
     swapchain: bool,
     pub name: String,
+    /// The optional core features turned on.
+    pub features: vk::PhysicalDeviceFeatures,
 }
 
 impl Gpu {
@@ -100,16 +102,40 @@ impl Gpu {
         let dext: Vec<*const c_char> = if swapchain { vec![khr::swapchain::NAME.as_ptr()] } else { vec![] };
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
+        // Optional features the device has are turned on; dynamic rendering is required.
+        // SAFETY: valid physical device.
+        let have = unsafe { instance.get_physical_device_features(physical) };
+        let features = vk::PhysicalDeviceFeatures {
+            independent_blend: have.independent_blend,
+            dual_src_blend: have.dual_src_blend,
+            logic_op: have.logic_op,
+            fill_mode_non_solid: have.fill_mode_non_solid,
+            depth_clamp: have.depth_clamp,
+            depth_bias_clamp: have.depth_bias_clamp,
+            depth_bounds: have.depth_bounds,
+            wide_lines: have.wide_lines,
+            large_points: have.large_points,
+            sampler_anisotropy: have.sampler_anisotropy,
+            texture_compression_bc: have.texture_compression_bc,
+            texture_compression_astc_ldr: have.texture_compression_astc_ldr,
+            shader_clip_distance: have.shader_clip_distance,
+            shader_cull_distance: have.shader_cull_distance,
+            image_cube_array: have.image_cube_array,
+            ..Default::default()
+        };
+        let mut v11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
         let dinfo = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qinfo)
             .enabled_extension_names(&dext)
+            .enabled_features(&features)
+            .push_next(&mut v11)
             .push_next(&mut v13);
         // SAFETY: valid create info.
         let device = unsafe { instance.create_device(physical, &dinfo, None) }.map_err(vkerr("vkCreateDevice"))?;
         // SAFETY: the queue the device was made with.
         let queue = Mutex::new(unsafe { device.get_device_queue(family, 0) });
-        Ok(Gpu { _entry: entry, instance, physical, device, queue, family, surface_fn, swapchain, name })
+        Ok(Gpu { _entry: entry, instance, physical, device, queue, family, surface_fn, swapchain, name, features })
     }
 
     /// The instance's raw handle, for making a window's surface on it.

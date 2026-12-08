@@ -788,11 +788,20 @@ impl<'o> T<'o> {
             let a = offset + 4 * e;
             let v = match a {
                 0x80..=0x27f => self.attribute((a - 0x80) / 16, a / 4 % 4),
+                // The instance and vertex IDs count from the draw's base instance and vertex.
                 0x2f8 | 0x2fc => {
-                    let which = if a == 0x2f8 { BUILTIN_INSTANCE_INDEX } else { BUILTIN_VERTEX_INDEX };
+                    let (which, base) = if a == 0x2f8 {
+                        (BUILTIN_INSTANCE_INDEX, BUILTIN_BASE_INSTANCE)
+                    } else {
+                        (BUILTIN_VERTEX_INDEX, BUILTIN_BASE_VERTEX)
+                    };
+                    self.m.capability(4427); // DrawParameters
                     let i = self.m.i32();
                     let var = self.builtin(SC_INPUT, i, which);
                     let v = self.m.op(OP_LOAD, i, &[var]);
+                    let var = self.builtin(SC_INPUT, i, base);
+                    let b = self.m.op(OP_LOAD, i, &[var]);
+                    let v = self.m.op(OP_I_SUB, i, &[v, b]);
                     self.as_f(v)
                 }
                 _ => return Err(self.err(format!("attribute load from {a:#x}"))),

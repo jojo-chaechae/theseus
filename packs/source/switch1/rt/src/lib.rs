@@ -19,6 +19,7 @@ use std::time::Instant;
 use switch1_gpu::surface;
 
 mod gpu;
+mod pipeline;
 mod png;
 mod render;
 

@@ -220,8 +220,10 @@ uint64_t vi_layer_new(void);
 
 // The GPU (rt/src/gpu.rs): runs a submission's GPFIFO entries, with nvdrv's lock held. gpu_translate
 // (srv_nvdrv.c) is the guest memory behind a GPU address range; an unmapped one stops the program.
+// gpu_mapped is how much of a range, up to size, one mapping holds from va (0: va is unmapped).
 void gpu_submit(const uint64_t *entries, uint32_t n);
 void *gpu_translate(uint64_t va, uint64_t size);
+uint64_t gpu_mapped(uint64_t va, uint64_t size);
 
 // The guest memory behind an nvmap handle and its size (srv_nvdrv.c); 0 when it has none.
 uint64_t nvmap_address(uint32_t id, uint64_t *size);
