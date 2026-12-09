@@ -22,6 +22,11 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   were issued with the next draw's state. Menu text now renders in full. Frames are shown with
   vi's buffer transform (the title queues them flipped vertically) and the viewport is no longer
   flipped by WindowOrigin's FlipY, which fixes text and images drawn through offscreen targets.
+- `switch1` shaders: R2P, ICMP, IADD3, CSETP, SEL, XMAD, S2R, SHFL, FSWZADD, TXQ, half-float
+  instructions, TEX with constant offsets and more translate; a vertex shader's unwritten
+  position components default to (0, 0, 0, 1), which the full-screen post-process passes need.
+  The reference game now renders its world (the intro room after the name entry) and the
+  name entry no longer ends the process.
 - `switch1` `hid`: scripted button presses (`THESEUS_INPUT="<seconds>:<button>[+<button>] ..."`),
   vibration devices (info, values, the active device list, mounted), and the style set event is
   signalled for a controller connected before the title asked for it, so titles see player 1.

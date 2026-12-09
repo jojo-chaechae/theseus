@@ -297,6 +297,8 @@ pub struct Renderer {
     shaders: Vec<Compiled>,
     /// Programs by address.
     programs: HashMap<u64, Vec<usize>>,
+    /// Programs that did not translate, with THESEUS_SKIP_BAD_SHADERS set.
+    bad_programs: std::collections::HashSet<u64>,
     /// Guest memory copied into the stream this submission, by host address and size.
     uploads: HashMap<(usize, usize), (vk::Buffer, u64)>,
     pass: Option<Pass>,
@@ -312,6 +314,9 @@ pub struct Renderer {
     /// (`THESEUS_DUMP_DRAWS`).
     draws: u64,
     dump: Option<(std::path::PathBuf, std::ops::Range<u64>)>,
+    /// `THESEUS_DUMP_SECS=<first>-<last>` writes the draws of those seconds after start instead.
+    dump_secs: Option<std::ops::Range<u64>>,
+    started: std::time::Instant,
 }
 
 // Used with its lock held, by one thread at a time.
@@ -386,6 +391,7 @@ impl Renderer {
             targets: HashMap::new(),
             shaders: vec![],
             programs: HashMap::new(),
+            bad_programs: Default::default(),
             uploads: HashMap::new(),
             pass: None,
             zero,
@@ -395,6 +401,11 @@ impl Renderer {
             epoch: 1,
             draws: 0,
             dump: dump_draws(),
+            dump_secs: std::env::var("THESEUS_DUMP_SECS").ok().and_then(|v| {
+                let (a, b) = v.split_once('-')?;
+                Some(a.parse().ok()?..b.parse::<u64>().ok()? + 1)
+            }),
+            started: std::time::Instant::now(),
         }
     }
 
@@ -775,6 +786,12 @@ impl Renderer {
                 filter,
             )
         };
+        if let Some((dir, _)) = self.dump.clone()
+            && self.dump_secs.as_ref().is_some_and(|r| r.contains(&self.started.elapsed().as_secs()))
+            && std::env::var_os("THESEUS_DUMP_BLITS").is_some()
+        {
+            self.write_out(&dst, &dir.join(format!("blit-{:06}-{:x}.png", self.draws, dst.va)));
+        }
     }
 
     /// `len` bytes of the slot's stream buffers: the buffer, the offset, and the bytes to fill.
@@ -831,14 +848,25 @@ impl Renderer {
     }
 
     /// The program at `va`, translated for `stage` with `opts` if it was not.
-    fn shader(&mut self, stage: Stage, va: u64, opts: &Options) -> usize {
+    ///
+    /// With THESEUS_SKIP_BAD_SHADERS set (a debugging aid), a program that does not translate is
+    /// reported once and `None` is returned: the draw is skipped.
+    fn shader(&mut self, stage: Stage, va: u64, opts: &Options) -> Option<usize> {
+        if self.bad_programs.contains(&va) {
+            return None;
+        }
         let code = crate::gpu::read_program(va);
         let known = self.programs.entry(va).or_default();
         if let Some(&i) = known.iter().find(|&&i| self.shaders[i].opts == *opts && self.shaders[i].code == code) {
-            return i;
+            return Some(i);
         }
         let shader = match shader::translate(stage, &code, opts) {
             Ok(s) => s,
+            Err(e) if std::env::var_os("THESEUS_SKIP_BAD_SHADERS").is_some() => {
+                eprintln!("theseus: switch1: gpu: skipped the {stage:?} program at {va:#x}: {e}");
+                self.bad_programs.insert(va);
+                return None;
+            }
             Err(e) => fatal(format!("the {stage:?} program at {va:#x}: {e}")),
         };
         // SAFETY: valid device; the code is SPIR-V.
@@ -850,7 +878,7 @@ impl Renderer {
         );
         known.push(self.shaders.len());
         self.shaders.push(Compiled { opts: opts.clone(), code, module, shader });
-        self.shaders.len() - 1
+        Some(self.shaders.len() - 1)
     }
 
     /// A descriptor set from the slot's pools.
@@ -907,6 +935,12 @@ impl Renderer {
             }
             let host = crate::gpu::translate(va, size as u64) as usize;
             let (buffer, offset) = self.guest(host, size as usize);
+            if std::env::var_os("THESEUS_TRACE_CBUF").is_some() {
+                let words = Self::mem(host, (size as usize).min(0x1c0))
+                    .chunks(4)
+                    .map(|w| f32::from_le_bytes(w.try_into().unwrap()));
+                eprintln!("[gpu]   cbuf {n} at {va:#x}: {:?}", words.collect::<Vec<_>>());
+            }
             infos.push((n as u32, [vk::DescriptorBufferInfo { buffer, offset, range: size as u64 }]));
         }
         // Global memory: the storage buffers whose descriptors (address, size) the program finds
@@ -1084,6 +1118,9 @@ impl Renderer {
                 (f.vk, vk::ImageAspectFlags::COLOR, textures::swizzle(tic, false))
             };
             let v = View { ty, format, swizzle, aspect, levels: (0, 1), layers: view_layers };
+            if std::env::var_os("THESEUS_TRACE_CBUF").is_some() {
+                eprintln!("[gpu]   target view {format:?} of {:?} swizzle {swizzle:?}", image.format);
+            }
             return image.view_of(&v).unwrap_or_else(|e| fatal(e));
         }
 
@@ -1306,6 +1343,10 @@ impl Renderer {
         let vi = self.shader(Stage::Vertex, d.vertex, &vo);
         let fo = Options { descriptor_set: 1, ..Default::default() };
         let fi = d.fragment.map(|va| self.shader(Stage::Fragment, va, &fo));
+        let (Some(vi), true) = (vi, fi != Some(None)) else {
+            return;
+        };
+        let fi = fi.flatten();
 
         // Attachments.
         let mut area = (u32::MAX, u32::MAX);
@@ -1673,13 +1714,14 @@ impl Renderer {
                 r[0x647]
             );
             eprintln!(
-                "[gpu]   viewport {:?} scissor {:?} cull {:#x}/{:#x}/{:#x} colors {:?} blend {:?} depth {depth_test}",
+                "[gpu]   viewport {:?} scissor {:?} cull {:#x}/{:#x}/{:#x} colors {:?} targets {:x?} blend {:?} depth {depth_test}",
                 (viewport.x, viewport.y, viewport.width, viewport.height),
                 (scissor.offset.x, scissor.offset.y, scissor.extent.width, scissor.extent.height),
                 r[0x646],
                 r[0x647],
                 r[0x648],
                 blends.iter().map(|b| b.color_write_mask.as_raw()).collect::<Vec<_>>(),
+                d.colors.iter().map(|c| c.as_ref().map(|c| (c.va, c.format))).collect::<Vec<_>>(),
                 blends
                     .iter()
                     .map(|b| (b.blend_enable, b.src_color_blend_factor.as_raw(), b.dst_color_blend_factor.as_raw()))
@@ -1688,9 +1730,13 @@ impl Renderer {
         }
         // THESEUS_DUMP_AREA=<width>x<height> keeps only the draws of that area.
         let only = std::env::var("THESEUS_DUMP_AREA").map_or(true, |v| v == format!("{}x{}", area.0, area.1))
-            && std::env::var("THESEUS_DUMP_PROG").map_or(true, |v| v == format!("{:x}", d.vertex & 0xf_ffff_ffff));
+            && std::env::var("THESEUS_DUMP_PROG")
+                .map_or(true, |v| v.split(',').any(|p| p == format!("{:x}", d.vertex & 0xf_ffff_ffff)));
         if let Some((dir, range)) = self.dump.clone()
-            && range.contains(&self.draws)
+            && self
+                .dump_secs
+                .as_ref()
+                .map_or(range.contains(&self.draws), |r| r.contains(&self.started.elapsed().as_secs()))
             && only
         {
             for (i, s) in d.colors.iter().enumerate() {

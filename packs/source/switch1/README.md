@@ -120,6 +120,13 @@ them.
 `THESEUS_DUMP_SHADERS=<dir>` writes each new program a draw uses as `<stage>-<offset>-<hash>.bin`
 (stage 0 VertexA ... 5 Fragment, the offset from 0x582; local data, never committed).
 `cargo run --release -p theseus-switch1-gpu --example dis -- <file>` lists its instructions.
+Debug aids for rendering: `THESEUS_DUMP_DRAWS=<dir>:<first>-<last>` or `THESEUS_DUMP_SECS=<a>-<b>`
+(seconds after start) write the color targets of draws, `THESEUS_DUMP_PROG=<hex[,hex...]>` limits
+that to draws using those program offsets, `THESEUS_DUMP_BLITS=1` writes 2D blit destinations,
+`THESEUS_TRACE_CBUF=1` prints the constant buffer words a draw reads, and
+`THESEUS_SKIP_BAD_SHADERS=1` skips draws whose program does not translate instead of exiting.
+A vertex shader's position output starts as (0, 0, 0, 1), as on the hardware: the full-screen
+passes only store x and y.
 
 Rendering (`rt/src/render.rs`) happens on the host's Vulkan 1.3 device, picked by preference for
 a discrete GPU or by `THESEUS_GPU=<part of its name>`. A render target (0x200 + 0x10 per target:

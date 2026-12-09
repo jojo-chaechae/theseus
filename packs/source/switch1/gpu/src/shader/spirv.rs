@@ -37,8 +37,12 @@ pub const OP_ACCESS_CHAIN: u16 = 65;
 pub const OP_ARRAY_LENGTH: u16 = 68;
 pub const OP_DECORATE: u16 = 71;
 pub const OP_MEMBER_DECORATE: u16 = 72;
+pub const OP_CONSTANT_COMPOSITE: u16 = 44;
 pub const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 pub const OP_COMPOSITE_EXTRACT: u16 = 81;
+pub const OP_IMAGE: u16 = 100;
+pub const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
+pub const OP_IMAGE_QUERY_LEVELS: u16 = 106;
 pub const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
 pub const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
 pub const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89;
@@ -103,6 +107,8 @@ pub const OP_BRANCH: u16 = 249;
 pub const OP_BRANCH_CONDITIONAL: u16 = 250;
 pub const OP_SWITCH: u16 = 251;
 pub const OP_KILL: u16 = 252;
+pub const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u16 = 365;
+pub const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
 pub const OP_RETURN: u16 = 253;
 
 // GLSL.std.450 instructions.
@@ -150,7 +156,9 @@ pub const DEC_DESCRIPTOR_SET: u32 = 34;
 pub const DEC_OFFSET: u32 = 35;
 pub const BUILTIN_POSITION: u32 = 0;
 pub const BUILTIN_FRAG_COORD: u32 = 15;
+pub const BUILTIN_FRONT_FACING: u32 = 17;
 pub const BUILTIN_FRAG_DEPTH: u32 = 22;
+pub const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 pub const BUILTIN_VERTEX_INDEX: u32 = 42;
 pub const BUILTIN_INSTANCE_INDEX: u32 = 43;
 pub const BUILTIN_BASE_VERTEX: u32 = 4424;
@@ -160,6 +168,7 @@ pub const MODEL_FRAGMENT: u32 = 4;
 pub const MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 pub const MODE_DEPTH_REPLACING: u32 = 12;
 pub const IMAGE_OPERANDS_LOD: u32 = 2;
+pub const IMAGE_OPERANDS_CONST_OFFSET: u32 = 8;
 
 fn string(s: &str) -> Vec<u32> {
     let mut b = s.as_bytes().to_vec();
@@ -250,7 +259,7 @@ impl Module {
         let id = self.id();
         let mut ops = vec![id];
         ops.extend_from_slice(operands);
-        if matches!(op, OP_CONSTANT | OP_CONSTANT_TRUE | OP_CONSTANT_FALSE) {
+        if matches!(op, OP_CONSTANT | OP_CONSTANT_TRUE | OP_CONSTANT_FALSE | OP_CONSTANT_COMPOSITE) {
             ops.swap(0, 1); // result type, then result
         }
         push(&mut self.globals, op, &ops);
@@ -298,10 +307,21 @@ impl Module {
     }
     /// A sampled float image of a dimension (`depth` for comparison samplers), and its
     /// combined image-sampler type.
-    pub fn sampled_image(&mut self, dim: u32, depth: bool, arrayed: bool) -> Id {
+    pub fn image(&mut self, dim: u32, depth: bool, arrayed: bool) -> Id {
         let f = self.f32();
-        let image = self.unique(OP_TYPE_IMAGE, &[f, dim, depth as u32, arrayed as u32, 0, 1, 0]);
+        self.unique(OP_TYPE_IMAGE, &[f, dim, depth as u32, arrayed as u32, 0, 1, 0])
+    }
+
+    pub fn sampled_image(&mut self, dim: u32, depth: bool, arrayed: bool) -> Id {
+        let image = self.image(dim, depth, arrayed);
         self.unique(OP_TYPE_SAMPLED_IMAGE, &[image])
+    }
+
+    /// A constant vector of `n` components.
+    pub fn const_vec(&mut self, ty: Id, comps: &[Id]) -> Id {
+        let mut ops = vec![ty];
+        ops.extend(comps);
+        self.unique(OP_CONSTANT_COMPOSITE, &ops)
     }
 
     pub fn const_u32(&mut self, v: u32) -> Id {
@@ -322,6 +342,14 @@ impl Module {
         let p = self.ptr(class, ty);
         let id = self.id();
         push(&mut self.globals, OP_VARIABLE, &[p, id, class]);
+        id
+    }
+
+    /// A module-scope variable with a constant initializer.
+    pub fn global_init(&mut self, class: u32, ty: Id, init: Id) -> Id {
+        let p = self.ptr(class, ty);
+        let id = self.id();
+        push(&mut self.globals, OP_VARIABLE, &[p, id, class, init]);
         id
     }
 

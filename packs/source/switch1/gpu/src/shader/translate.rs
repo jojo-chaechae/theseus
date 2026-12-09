@@ -103,6 +103,8 @@ struct T<'o> {
     b: Id,
     v4: Id,
     regs: HashMap<u32, Id>,
+    /// Registers holding a known constant at this point of the block.
+    known: HashMap<u32, u32>,
     preds: HashMap<u32, Id>,
     inputs: HashMap<u32, Id>,
     outputs: HashMap<u32, Id>,
@@ -143,6 +145,7 @@ impl<'o> T<'o> {
             b,
             v4,
             regs: HashMap::new(),
+            known: HashMap::new(),
             preds: HashMap::new(),
             inputs: HashMap::new(),
             outputs: HashMap::new(),
@@ -211,6 +214,7 @@ impl<'o> T<'o> {
     }
 
     fn set_x(&mut self, r: u32, v: Id) {
+        self.known.remove(&r);
         if r != RZ {
             let var = self.reg_var(r);
             self.m.emit(OP_STORE, &[var, v]);
@@ -257,6 +261,73 @@ impl<'o> T<'o> {
         let v = self.var(self.b, f);
         self.cc[flag] = Some(v);
         v
+    }
+
+    /// A condition-code test (the 5-bit code of CSETP and flow control). The flags carry no
+    /// NaN state, so the unordered variants test like the ordered ones.
+    fn cc_test(&mut self, code: u32) -> Result<Id, String> {
+        let b = self.b;
+        let t = self.m.const_bool(true);
+        let f = self.m.const_bool(false);
+        let flag = |s: &mut Self, i: usize| {
+            let var = s.cc_var(i);
+            s.m.op(OP_LOAD, b, &[var])
+        };
+        let not = |s: &mut Self, v: Id| s.m.op(OP_LOGICAL_NOT, b, &[v]);
+        let or = |s: &mut Self, x: Id, y: Id| s.m.op(OP_LOGICAL_OR, b, &[x, y]);
+        let and = |s: &mut Self, x: Id, y: Id| s.m.op(OP_LOGICAL_AND, b, &[x, y]);
+        Ok(match code {
+            0 => f,
+            15 => t,
+            1 | 9 => {
+                let (z, s) = (flag(self, 0), flag(self, 1));
+                let nz = not(self, z);
+                and(self, s, nz)
+            }
+            2 | 10 => {
+                let (z, s) = (flag(self, 0), flag(self, 1));
+                let ns = not(self, s);
+                and(self, z, ns)
+            }
+            3 | 11 => {
+                let (z, s) = (flag(self, 0), flag(self, 1));
+                or(self, s, z)
+            }
+            4 | 12 => {
+                let (z, s) = (flag(self, 0), flag(self, 1));
+                let r = or(self, s, z);
+                not(self, r)
+            }
+            5 | 13 => {
+                let z = flag(self, 0);
+                not(self, z)
+            }
+            6 | 14 => {
+                let (z, s) = (flag(self, 0), flag(self, 1));
+                let ns = not(self, s);
+                or(self, ns, z)
+            }
+            16 => {
+                let o = flag(self, 3);
+                not(self, o)
+            }
+            17 => flag(self, 2),
+            19 => {
+                let (z, c) = (flag(self, 0), flag(self, 2));
+                or(self, c, z)
+            }
+            20 => {
+                let (z, c) = (flag(self, 0), flag(self, 2));
+                let r = or(self, c, z);
+                not(self, r)
+            }
+            22 => {
+                let c = flag(self, 2);
+                not(self, c)
+            }
+            23 => flag(self, 3),
+            n => return Err(self.err(format!("condition code test {n:#x}"))),
+        })
     }
 
     /// Sets the zero, sign, carry and overflow flags.
@@ -346,11 +417,32 @@ impl<'o> T<'o> {
         v
     }
 
+    /// A flat `u32` input built-in of the fragment stage.
+    fn builtin_flat_u32(&mut self, which: u32) -> Id {
+        if let Some(&v) = self.builtins.get(&which) {
+            return v;
+        }
+        let u = self.u;
+        let v = self.io_var(SC_INPUT, u, &[&[DEC_BUILT_IN, which], &[DEC_FLAT]]);
+        self.builtins.insert(which, v);
+        v
+    }
+
     fn builtin(&mut self, class: u32, ty: Id, which: u32) -> Id {
         if let Some(&v) = self.builtins.get(&which) {
             return v;
         }
-        let v = self.io_var(class, ty, &[&[DEC_BUILT_IN, which]]);
+        let v = if which == BUILTIN_POSITION && class == SC_OUTPUT {
+            // Components a vertex shader never writes read as (0, 0, 0, 1) on the hardware.
+            let (z, o) = (self.m.const_f32(0.0), self.m.const_f32(1.0));
+            let init = self.m.const_vec(ty, &[z, z, z, o]);
+            let v = self.m.global_init(class, ty, init);
+            self.m.decorate(v, &[DEC_BUILT_IN, which]);
+            self.interface.push(v);
+            v
+        } else {
+            self.io_var(class, ty, &[&[DEC_BUILT_IN, which]])
+        };
         self.builtins.insert(which, v);
         v
     }
@@ -516,6 +608,168 @@ impl<'o> T<'o> {
         Ok(())
     }
 
+    /// Condition codes of the sum `v = a + b`: zero, sign, carry out of the unsigned sum, and
+    /// overflow when both operands' signs differ from the result's.
+    fn add_cc(&mut self, a: Id, bv: Id, v: Id) {
+        let (u, b) = (self.u, self.b);
+        let (zero, w) = (self.cu(0), self.cu(31));
+        let z = self.m.op(OP_I_EQUAL, b, &[v, zero]);
+        let sgn = self.m.op(OP_S_LESS_THAN, b, &[v, zero]);
+        let c = self.m.op(OP_U_LESS_THAN, b, &[v, a]);
+        let xa = self.m.op(OP_BITWISE_XOR, u, &[a, v]);
+        let xb = self.m.op(OP_BITWISE_XOR, u, &[bv, v]);
+        let both = self.m.op(OP_BITWISE_AND, u, &[xa, xb]);
+        let top = self.m.op(OP_SHIFT_RIGHT_LOGICAL, u, &[both, w]);
+        let o = self.m.op(OP_I_NOT_EQUAL, b, &[top, zero]);
+        self.set_cc([z, sgn, c, o]);
+    }
+
+    /// The two halves of a packed-half operand as floats (`swizzle`: 0 H1_H0, 1 whole float,
+    /// 2 H0_H0, 3 H1_H1). Half precision is computed in f32 and rounded when stored.
+    fn half_pair(&mut self, v: Id, swizzle: u32) -> (Id, Id) {
+        if swizzle == 1 {
+            let f = self.as_f(v);
+            return (f, f);
+        }
+        let v2 = self.m.vec(self.f, 2);
+        let pair = self.m.ext(v2, GLSL_UNPACK_HALF_2X16, &[v]);
+        let lo = self.m.op(OP_COMPOSITE_EXTRACT, self.f, &[pair, 0]);
+        let hi = self.m.op(OP_COMPOSITE_EXTRACT, self.f, &[pair, 1]);
+        match swizzle {
+            0 => (lo, hi),
+            2 => (lo, lo),
+            _ => (hi, hi),
+        }
+    }
+
+    /// Stores two half results into `dest` per the merge mode (0 H1_H0, 1 whole float, 2 and 3
+    /// replace one half of the old value).
+    fn half_store(&mut self, dest: u32, lo: Id, hi: Id, merge: u32) {
+        let (u, v2) = (self.u, self.m.vec(self.f, 2));
+        let pair = self.m.op(OP_COMPOSITE_CONSTRUCT, v2, &[lo, hi]);
+        let packed = self.m.ext(u, GLSL_PACK_HALF_2X16, &[pair]);
+        let v = match merge {
+            0 => packed,
+            1 => {
+                let back = self.m.ext(v2, GLSL_UNPACK_HALF_2X16, &[packed]);
+                let l = self.m.op(OP_COMPOSITE_EXTRACT, self.f, &[back, 0]);
+                self.as_u(l)
+            }
+            _ => {
+                let old = self.x(dest);
+                let (lo_mask, hi_mask) = (self.cu(0xffff), self.cu(0xffff_0000));
+                let (keep, take) = if merge == 2 { (hi_mask, lo_mask) } else { (lo_mask, hi_mask) };
+                let k = self.m.op(OP_BITWISE_AND, u, &[old, keep]);
+                let t = self.m.op(OP_BITWISE_AND, u, &[packed, take]);
+                self.m.op(OP_BITWISE_OR, u, &[k, t])
+            }
+        };
+        self.set_x(dest, v);
+    }
+
+    /// The packed immediate of the half-precision immediate forms.
+    fn half_imm(&mut self, insn: u64) -> Id {
+        let v = bits(insn, 20, 9) << 6
+            | (bit(insn, 29) as u32) << 15
+            | bits(insn, 30, 9) << 22
+            | (bit(insn, 56) as u32) << 31;
+        self.cu(v)
+    }
+
+    /// HADD2, HMUL2 and HFMA2: two half-precision lanes computed in f32.
+    fn half_arith(&mut self, op: Op, insn: u64) -> Result<(), String> {
+        let name = format!("{op:?}");
+        let (dest, a) = (bits(insn, 0, 8), self.reg8(insn));
+        let ty = &name[..5];
+        let sat = bit(insn, if name.ends_with("_reg") { 32 } else { 52 });
+        let (merge, swz_a) = (bits(insn, 49, 2), bits(insn, 47, 2));
+        let (al, ah) = self.half_pair(a, swz_a);
+        let (lo, hi);
+        if ty == "HFMA2" {
+            // (src_b, swizzle, neg) and (src_c, swizzle, neg), precision.
+            let (b, swz_b, neg_b, c, swz_c, neg_c, prec) = match &name[6..] {
+                "reg" => (
+                    self.reg20(insn),
+                    bits(insn, 28, 2),
+                    bit(insn, 31),
+                    self.reg39(insn),
+                    bits(insn, 35, 2),
+                    bit(insn, 30),
+                    bits(insn, 37, 2),
+                ),
+                "rc" => (
+                    self.reg39(insn),
+                    bits(insn, 53, 2),
+                    bit(insn, 56),
+                    self.cbuf(insn)?,
+                    1,
+                    bit(insn, 51),
+                    bits(insn, 57, 2),
+                ),
+                "cr" => (
+                    self.cbuf(insn)?,
+                    1,
+                    bit(insn, 56),
+                    self.reg39(insn),
+                    bits(insn, 53, 2),
+                    bit(insn, 51),
+                    bits(insn, 57, 2),
+                ),
+                _ => (
+                    self.half_imm(insn),
+                    0,
+                    false,
+                    self.reg39(insn),
+                    bits(insn, 53, 2),
+                    bit(insn, 51),
+                    bits(insn, 57, 2),
+                ),
+            };
+            let ((bl, bh), (cl, ch)) = (self.half_pair(b, swz_b), self.half_pair(c, swz_c));
+            let (bl, bh) = (self.abs_neg(bl, false, neg_b), self.abs_neg(bh, false, neg_b));
+            let (cl, ch) = (self.abs_neg(cl, false, neg_c), self.abs_neg(ch, false, neg_c));
+            let mut r = [(al, bl, cl), (ah, bh, ch)].map(|(x, y, z)| self.m.ext(self.f, GLSL_FMA, &[x, y, z]));
+            if prec == 2 && !sat {
+                r[0] = self.fmz(al, bl, cl, r[0]);
+                r[1] = self.fmz(ah, bh, ch, r[1]);
+            }
+            (lo, hi) = (r[0], r[1]);
+        } else {
+            let mul = ty == "HMUL2";
+            let (b, swz_b, abs_b, neg_b, neg_a, abs_a) = match (mul, &name[6..]) {
+                (false, "reg") => {
+                    (self.reg20(insn), bits(insn, 28, 2), bit(insn, 30), bit(insn, 31), bit(insn, 43), bit(insn, 44))
+                }
+                (false, "cbuf") => (self.cbuf(insn)?, 1, bit(insn, 54), bit(insn, 56), bit(insn, 43), bit(insn, 44)),
+                (false, _) => (self.half_imm(insn), 0, false, false, bit(insn, 43), bit(insn, 44)),
+                (true, "reg") => {
+                    (self.reg20(insn), bits(insn, 28, 2), bit(insn, 30), bit(insn, 31), false, bit(insn, 44))
+                }
+                (true, "cbuf") => (self.cbuf(insn)?, 1, bit(insn, 54), false, bit(insn, 43), bit(insn, 44)),
+                (true, _) => (self.half_imm(insn), 0, false, false, bit(insn, 43), bit(insn, 44)),
+            };
+            let (bl, bh) = self.half_pair(b, swz_b);
+            let (al, ah) = (self.abs_neg(al, abs_a, neg_a), self.abs_neg(ah, abs_a, neg_a));
+            let (bl, bh) = (self.abs_neg(bl, abs_b, neg_b), self.abs_neg(bh, abs_b, neg_b));
+            if mul {
+                let prec = bits(insn, 39, 2);
+                let mut r = [(al, bl), (ah, bh)].map(|(x, y)| self.m.op(OP_F_MUL, self.f, &[x, y]));
+                if prec == 2 && !sat {
+                    let zero = self.cf(0.0);
+                    r[0] = self.fmz(al, bl, zero, r[0]);
+                    r[1] = self.fmz(ah, bh, zero, r[1]);
+                }
+                (lo, hi) = (r[0], r[1]);
+            } else {
+                lo = self.m.op(OP_F_ADD, self.f, &[al, bl]);
+                hi = self.m.op(OP_F_ADD, self.f, &[ah, bh]);
+            }
+        }
+        let (lo, hi) = if sat { (self.saturate(lo), self.saturate(hi)) } else { (lo, hi) };
+        self.half_store(dest, lo, hi, merge);
+        Ok(())
+    }
+
     fn no_cc(&self, insn: u64, b: u32) -> Result<(), String> {
         if bit(insn, b) {
             return Err(self.err("condition codes are not implemented"));
@@ -610,6 +864,7 @@ impl<'o> T<'o> {
 
     /// The instructions from `start` up to `stop`, then on to the next block.
     fn block(&mut self, start: u32, stop: u32) -> Result<(), String> {
+        self.known.clear();
         let mut a = start;
         while a < stop {
             self.at = a;
@@ -963,6 +1218,16 @@ impl<'o> T<'o> {
                     v
                 }
             }
+            0x3fc => {
+                // Front facing: all ones when facing, zero otherwise.
+                let b = self.b;
+                let var = self.builtin(SC_INPUT, b, BUILTIN_FRONT_FACING);
+                let facing = self.m.op(OP_LOAD, b, &[var]);
+                let ones = self.cu(u32::MAX);
+                let ones = self.as_f(ones);
+                let zero = self.cf(0.0);
+                self.m.op(OP_SELECT, self.f, &[facing, ones, zero])
+            }
             _ => return Err(self.err(format!("IPA of attribute {attr:#x}"))),
         };
         if mode == 1 {
@@ -973,6 +1238,248 @@ impl<'o> T<'o> {
             v = self.saturate(v);
         }
         self.set_f(dest, v);
+        Ok(())
+    }
+
+    /// The binding of a texture, declared on first use.
+    fn texture_var(&mut self, tex: Texture) -> Id {
+        use TextureKind::*;
+        if let Some(&(_, v)) = self.textures.iter().find(|(t, _)| *t == tex) {
+            return v;
+        }
+        let dim = match tex.kind {
+            D1 => 0,
+            D2 | D2Array => 1,
+            D3 => 2,
+            Cube => 3,
+        };
+        if tex.kind == D1 {
+            self.m.capability(43); // Sampled1D
+        }
+        let ty = self.m.sampled_image(dim, tex.depth, tex.kind == D2Array);
+        let binding = CBUFS + self.textures.len() as u32;
+        let set = self.opts.descriptor_set;
+        let v = self.m.global(SC_UNIFORM_CONSTANT, ty);
+        self.m.decorate(v, &[DEC_DESCRIPTOR_SET, set]);
+        self.m.decorate(v, &[DEC_BINDING, binding]);
+        self.textures.push((tex, v));
+        v
+    }
+
+    /// The kind and depth-ness of the first sampling instruction of the program that reads the
+    /// texture at `handle`: TXQ does not say what it queries.
+    fn sampled_shape(&self, handle: u32) -> Option<(TextureKind, bool)> {
+        use TextureKind::*;
+        self.code.iter().find_map(|&insn| match decode(insn)? {
+            Op::TEXS if bits(insn, 36, 13) * 4 == handle => Some(match bits(insn, 53, 4) {
+                0 => (D1, false),
+                1..=3 => (D2, false),
+                4..=6 => (D2, true),
+                7 | 8 => (D2Array, false),
+                9 => (D2Array, true),
+                10 | 11 => (D3, false),
+                12 | 13 => (Cube, false),
+                _ => return None,
+            }),
+            Op::TEX if bits(insn, 36, 13) * 4 == handle => Some((
+                match bits(insn, 28, 3) {
+                    0 => D1,
+                    2 => D2,
+                    3 => D2Array,
+                    4 => D3,
+                    6 => Cube,
+                    _ => return None,
+                },
+                bit(insn, 50),
+            )),
+            _ => None,
+        })
+    }
+
+    /// Samples a texture of the constant buffer handle at byte offset `handle`: the float
+    /// coordinates (array layer last), an explicit level (`None` is implicit) and a reference
+    /// value for depth textures.
+    fn sample_texture(
+        &mut self,
+        handle: u32,
+        kind: TextureKind,
+        cs: Vec<Id>,
+        lod: Option<Id>,
+        dref: Option<Id>,
+        offset: Option<[i32; 3]>,
+    ) -> Result<Id, String> {
+        use TextureKind::*;
+        let depth = dref.is_some();
+        let var = self.texture_var(Texture { handle_offset: handle, kind, depth });
+        let si_ty = {
+            let dim = match kind {
+                D1 => 0,
+                D2 | D2Array => 1,
+                D3 => 2,
+                Cube => 3,
+            };
+            self.m.sampled_image(dim, depth, kind == D2Array)
+        };
+        let si = self.m.op(OP_LOAD, si_ty, &[var]);
+        let coord = if cs.len() == 1 {
+            cs[0]
+        } else {
+            let ty = self.m.vec(self.f, cs.len() as u32);
+            self.m.op(OP_COMPOSITE_CONSTRUCT, ty, &cs)
+        };
+        let lod = match lod {
+            None if self.stage != Stage::Fragment => Some(self.cf(0.0)),
+            l => l,
+        };
+        let result_ty = if depth { self.f } else { self.v4 };
+        let mut ops = vec![si, coord];
+        if let Some(d) = dref {
+            ops.push(d);
+        }
+        let (mut mask, mut extra) = (0, vec![]);
+        if let Some(l) = lod {
+            mask |= IMAGE_OPERANDS_LOD;
+            extra.push(l);
+        }
+        if let Some(o) = offset {
+            let n = match kind {
+                D1 => 1,
+                D2 | D2Array => 2,
+                D3 => 3,
+                Cube => return Err(self.err("a texel offset on a cube texture")),
+            };
+            let comps: Vec<Id> = o[..n].iter().map(|&v| self.cu(v as u32)).collect();
+            let c = if n == 1 {
+                comps[0]
+            } else {
+                let ty = self.m.vec(self.u, n as u32);
+                self.m.const_vec(ty, &comps)
+            };
+            mask |= IMAGE_OPERANDS_CONST_OFFSET;
+            extra.push(c);
+        }
+        if mask != 0 {
+            ops.push(mask);
+            ops.extend(extra);
+        }
+        let opcode = match (lod.is_some(), depth) {
+            (false, false) => OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+            (false, true) => OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
+            (true, false) => OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+            (true, true) => OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+        };
+        Ok(self.m.op(opcode, result_ty, &ops))
+    }
+
+    /// TXQ of a texture this program also samples: its size or level count.
+    fn txq(&mut self, insn: u64) -> Result<(), String> {
+        use TextureKind::*;
+        let (dest, ra, mask, handle) = (bits(insn, 0, 8), bits(insn, 8, 8), bits(insn, 31, 4), bits(insn, 36, 13) * 4);
+        if bits(insn, 22, 3) != 1 {
+            return Err(self.err("TXQ other than the dimension query"));
+        }
+        let Some((kind, depth)) = self.sampled_shape(handle) else {
+            return Err(self.err("TXQ of a texture the program does not sample"));
+        };
+        let tex = Texture { handle_offset: handle, kind, depth };
+        let var = self.texture_var(tex);
+        let dim = match tex.kind {
+            D1 => 0,
+            D2 | D2Array => 1,
+            D3 => 2,
+            Cube => 3,
+        };
+        self.m.capability(50); // ImageQuery
+        let si_ty = self.m.sampled_image(dim, tex.depth, tex.kind == D2Array);
+        let img_ty = self.m.image(dim, tex.depth, tex.kind == D2Array);
+        let si = self.m.op(OP_LOAD, si_ty, &[var]);
+        let img = self.m.op(OP_IMAGE, img_ty, &[si]);
+        let u = self.u;
+        let n = match tex.kind {
+            D1 => 1,
+            D2 | Cube => 2,
+            D2Array | D3 => 3,
+        };
+        let size = if mask & 7 != 0 {
+            let lod = self.x(ra);
+            let ty = if n == 1 { u } else { self.m.vec(u, n) };
+            Some(self.m.op(OP_IMAGE_QUERY_SIZE_LOD, ty, &[img, lod]))
+        } else {
+            None
+        };
+        let mut d = dest;
+        for c in 0..4u32 {
+            if mask >> c & 1 == 0 {
+                continue;
+            }
+            let v = match (c, size) {
+                (3, _) => self.m.op(OP_IMAGE_QUERY_LEVELS, u, &[img]),
+                (_, Some(sz)) if c < n && n == 1 => sz,
+                (_, Some(sz)) if c < n => self.m.op(OP_COMPOSITE_EXTRACT, u, &[sz, c]),
+                _ => self.cu(0),
+            };
+            self.set_x(d, v);
+            d += 1;
+        }
+        Ok(())
+    }
+
+    fn tex(&mut self, insn: u64) -> Result<(), String> {
+        use TextureKind::*;
+        let (dest, ra, rb) = (bits(insn, 0, 8), bits(insn, 8, 8), bits(insn, 20, 8));
+        let (mask, handle, blod) = (bits(insn, 31, 4), bits(insn, 36, 13) * 4, bits(insn, 55, 3));
+        let (dc, sparse, aoffi, lc) = (bit(insn, 50), bits(insn, 51, 3), bit(insn, 54), bit(insn, 58));
+        if lc || sparse != PT || !matches!(blod, 0 | 1 | 3) {
+            return Err(self.err("TEX with LOD clamp, bias, a sparse predicate or a level adjustment"));
+        }
+        let (kind, mut coords) = match bits(insn, 28, 3) {
+            0 => (D1, vec![ra]),
+            2 => (D2, vec![ra, ra + 1]),
+            3 => (D2Array, vec![ra + 1, ra + 2]),
+            4 => (D3, vec![ra, ra + 1, ra + 2]),
+            6 => (Cube, vec![ra, ra + 1, ra + 2]),
+            t => return Err(self.err(format!("TEX texture type {t}"))),
+        };
+        let mut meta = rb;
+        let lod = match blod {
+            0 => None,
+            1 => Some(self.cf(0.0)),
+            _ => {
+                meta += 1;
+                Some(self.fx(meta - 1))
+            }
+        };
+        // The texel offset, packed four bits per axis, must be known when translating.
+        let offset = if aoffi {
+            let packed = if meta == RZ { Some(0) } else { self.known.get(&meta).copied() };
+            let Some(packed) = packed else {
+                return Err(self.err("TEX with a texel offset that is not a constant"));
+            };
+            meta += 1;
+            Some([0, 4, 8].map(|o| (packed >> o & 0xf) as i32 - if packed >> o & 8 != 0 { 16 } else { 0 }))
+        } else {
+            None
+        };
+        let dref = if dc { Some(self.fx(meta)) } else { None };
+        let mut cs: Vec<Id> = coords.drain(..).map(|r| self.fx(r)).collect();
+        if kind == D2Array {
+            let (layer, zero, n) = (self.x(ra), self.cu(0), self.cu(16));
+            let layer = self.m.op(OP_BIT_FIELD_U_EXTRACT, self.u, &[layer, zero, n]);
+            cs.push(self.m.op(OP_CONVERT_U_TO_F, self.f, &[layer]));
+        }
+        let sample = self.sample_texture(handle, kind, cs, lod, dref, offset)?;
+        let mut d = dest;
+        for c in 0..4 {
+            if mask >> c & 1 != 0 {
+                let v = if dc {
+                    if c == 3 { self.cf(1.0) } else { sample }
+                } else {
+                    self.m.op(OP_COMPOSITE_EXTRACT, self.f, &[sample, c])
+                };
+                self.set_f(d, v);
+                d += 1;
+            }
+        }
         Ok(())
     }
 
@@ -1006,72 +1513,20 @@ impl<'o> T<'o> {
             13 => (Cube, vec![ra, ra + 1, rb], Lod::Reg(rb + 1), None),
             _ => return Err(self.err(format!("TEXS encoding {encoding}"))),
         };
-        let depth = dref.is_some();
-        let tex = Texture { handle_offset: handle, kind, depth };
-        let var = match self.textures.iter().find(|(t, _)| *t == tex) {
-            Some(&(_, v)) => v,
-            None => {
-                let dim = match kind {
-                    D1 => 0,
-                    D2 | D2Array => 1,
-                    D3 => 2,
-                    Cube => 3,
-                };
-                if kind == D1 {
-                    self.m.capability(43); // Sampled1D
-                }
-                let ty = self.m.sampled_image(dim, depth, kind == D2Array);
-                let binding = CBUFS + self.textures.len() as u32;
-                let set = self.opts.descriptor_set;
-                let v = self.m.global(SC_UNIFORM_CONSTANT, ty);
-                self.m.decorate(v, &[DEC_DESCRIPTOR_SET, set]);
-                self.m.decorate(v, &[DEC_BINDING, binding]);
-                self.textures.push((tex, v));
-                v
-            }
-        };
-        let si_ty = {
-            let dim = match kind {
-                D1 => 0,
-                D2 | D2Array => 1,
-                D3 => 2,
-                Cube => 3,
-            };
-            self.m.sampled_image(dim, depth, kind == D2Array)
-        };
-        let si = self.m.op(OP_LOAD, si_ty, &[var]);
         let mut cs: Vec<Id> = coords.iter().map(|&r| self.fx(r)).collect();
         if kind == D2Array {
             let (layer, zero, n) = (self.x(ra), self.cu(0), self.cu(16));
             let layer = self.m.op(OP_BIT_FIELD_U_EXTRACT, self.u, &[layer, zero, n]);
             cs.push(self.m.op(OP_CONVERT_U_TO_F, self.f, &[layer]));
         }
-        let coord = if cs.len() == 1 {
-            cs[0]
-        } else {
-            let ty = self.m.vec(self.f, cs.len() as u32);
-            self.m.op(OP_COMPOSITE_CONSTRUCT, ty, &cs)
-        };
         let lod = match lod {
-            Lod::Implicit if self.stage != Stage::Fragment => Some(self.cf(0.0)),
             Lod::Implicit => None,
             Lod::Zero => Some(self.cf(0.0)),
             Lod::Reg(r) => Some(self.fx(r)),
         };
-        let result_ty = if depth { self.f } else { self.v4 };
-        let mut ops = vec![si, coord];
-        if let Some(d) = dref {
-            ops.push(self.fx(d));
-        }
-        let opcode = match (lod, depth) {
-            (None, false) => OP_IMAGE_SAMPLE_IMPLICIT_LOD,
-            (None, true) => OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
-            (Some(l), d) => {
-                ops.extend([IMAGE_OPERANDS_LOD, l]);
-                if d { OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD } else { OP_IMAGE_SAMPLE_EXPLICIT_LOD }
-            }
-        };
-        let sample = self.m.op(opcode, result_ty, &ops);
+        let dref = dref.map(|d| self.fx(d));
+        let depth = dref.is_some();
+        let sample = self.sample_texture(handle, kind, cs, lod, dref, None)?;
         let comps: u32 = if dest_b == RZ {
             *[1, 2, 4, 8, 3, 9, 10, 12].get(swizzle as usize).ok_or_else(|| self.err("TEXS swizzle"))?
         } else {
@@ -1251,6 +1706,16 @@ impl<'o> T<'o> {
                 }
                 let v = self.src_b(op, insn, false)?;
                 self.set_x(dest, v);
+                let value = match op {
+                    Op::MOV32I => Some(bits(insn, 20, 32)),
+                    Op::MOV_reg if bits(insn, 20, 8) == RZ => Some(0),
+                    _ => None,
+                };
+                if let (Some(value), true, false) = (value, bits(insn, 16, 3) == PT, bit(insn, 19))
+                    && dest != RZ
+                {
+                    self.known.insert(dest, value);
+                }
             }
             Op::FADD_reg | Op::FADD_cbuf | Op::FADD_imm | Op::FADD32I => {
                 let (abs_a, neg_a, abs_b, neg_b, sat) = if op == Op::FADD32I {
@@ -1407,6 +1872,20 @@ impl<'o> T<'o> {
                 let cmp = self.icompare(a, bv, bits(insn, 49, 3), bit(insn, 48));
                 self.set_predicates(insn, cmp)?;
             }
+            Op::ICMP_reg | Op::ICMP_rc | Op::ICMP_cr | Op::ICMP_imm => {
+                // dest = (operand <cmp> 0) ? R8 : alternative
+                let (alt, operand) = match op {
+                    Op::ICMP_reg => (self.reg20(insn), self.reg39(insn)),
+                    Op::ICMP_rc => (self.reg39(insn), self.cbuf(insn)?),
+                    Op::ICMP_cr => (self.cbuf(insn)?, self.reg39(insn)),
+                    _ => (self.imm20(insn), self.reg39(insn)),
+                };
+                let zero = self.cu(0);
+                let cmp = self.icompare(operand, zero, bits(insn, 49, 3), bit(insn, 48));
+                let a = self.reg8(insn);
+                let v = self.m.op(OP_SELECT, u, &[cmp, a, alt]);
+                self.set_x(dest, v);
+            }
             Op::IMNMX_reg | Op::IMNMX_cbuf | Op::IMNMX_imm => {
                 self.no_cc(insn, 47)?;
                 if bits(insn, 43, 2) != 0 {
@@ -1535,8 +2014,179 @@ impl<'o> T<'o> {
                 };
                 self.set_x(dest, v);
             }
+            Op::XMAD_reg | Op::XMAD_imm | Op::XMAD_rc | Op::XMAD_cr => {
+                // 16x16 multiply-add: (half of A) * (half of B) + C.
+                let (sel_n, half_b, psl, mrg, x) = match op {
+                    Op::XMAD_reg => (3, bit(insn, 35), bit(insn, 36), bit(insn, 37), bit(insn, 38)),
+                    Op::XMAD_imm => (3, false, bit(insn, 36), bit(insn, 37), bit(insn, 38)),
+                    Op::XMAD_rc => (2, bit(insn, 52), false, false, bit(insn, 54)),
+                    _ => (2, bit(insn, 52), bit(insn, 55), bit(insn, 56), bit(insn, 54)),
+                };
+                let sel = bits(insn, 50, sel_n);
+                if x || bit(insn, 47) || sel == 3 || sel > 4 {
+                    return Err(self.err("XMAD with .X, .CC or .CSFU"));
+                }
+                let (bv, cv) = match op {
+                    Op::XMAD_reg => (self.reg20(insn), self.reg39(insn)),
+                    Op::XMAD_imm => (self.cu(bits(insn, 20, 16)), self.reg39(insn)),
+                    Op::XMAD_rc => (self.reg39(insn), self.cbuf(insn)?),
+                    _ => (self.cbuf(insn)?, self.reg39(insn)),
+                };
+                let a = self.reg8(insn);
+                let (z, sixteen) = (self.cu(0), self.cu(16));
+                let half_a = if bit(insn, 53) { sixteen } else { z };
+                let half_b = if half_b { sixteen } else { z };
+                let ea = if bit(insn, 48) { OP_BIT_FIELD_S_EXTRACT } else { OP_BIT_FIELD_U_EXTRACT };
+                let eb = if bit(insn, 49) { OP_BIT_FIELD_S_EXTRACT } else { OP_BIT_FIELD_U_EXTRACT };
+                let oa = self.m.op(ea, u, &[a, half_a, sixteen]);
+                let ob = self.m.op(eb, u, &[bv, half_b, sixteen]);
+                let mut product = self.m.op(OP_I_MUL, u, &[oa, ob]);
+                if psl {
+                    product = self.m.op(OP_SHIFT_LEFT_LOGICAL, u, &[product, sixteen]);
+                }
+                let opc = match sel {
+                    0 => cv,
+                    1 => self.m.op(OP_BIT_FIELD_U_EXTRACT, u, &[cv, z, sixteen]),
+                    2 => self.m.op(OP_BIT_FIELD_U_EXTRACT, u, &[cv, sixteen, sixteen]),
+                    _ => {
+                        let hi = self.m.op(OP_SHIFT_LEFT_LOGICAL, u, &[bv, sixteen]);
+                        self.m.op(OP_I_ADD, u, &[hi, cv])
+                    }
+                };
+                let mut v = self.m.op(OP_I_ADD, u, &[product, opc]);
+                if mrg {
+                    // .MRG puts B[15:0] into the result's [31:16].
+                    let lo = self.m.op(OP_BIT_FIELD_U_EXTRACT, u, &[bv, z, sixteen]);
+                    v = self.m.op(OP_BIT_FIELD_INSERT, u, &[v, lo, sixteen, sixteen]);
+                }
+                self.set_x(dest, v);
+            }
+            Op::SHFL => {
+                // Only the quad forms fragment programs use for derivatives: the mask is the quad
+                // mask and the lane is an immediate.
+                let (lane, mask) = (bits(insn, 20, 5), bits(insn, 34, 13));
+                if self.stage != Stage::Fragment || !bit(insn, 28) || !bit(insn, 29) || mask != (28 << 8 | 3) {
+                    return Err(self.err("SHFL other than a quad shuffle with immediate operands"));
+                }
+                let src = self.reg8(insn);
+                self.m.capability(68); // GroupNonUniformQuad
+                let (scope, dir) = (self.cu(3), self.cu(lane.wrapping_sub(1)));
+                let v = match (bits(insn, 30, 2), lane) {
+                    (0, 0..=3) => {
+                        let l = self.cu(lane);
+                        self.m.op(OP_GROUP_NON_UNIFORM_QUAD_BROADCAST, u, &[scope, src, l])
+                    }
+                    (3, 1..=3) => self.m.op(OP_GROUP_NON_UNIFORM_QUAD_SWAP, u, &[scope, src, dir]),
+                    _ => return Err(self.err("SHFL quad mode")),
+                };
+                let t = self.m.const_bool(true);
+                self.set_pred(bits(insn, 48, 3), t);
+                self.set_x(dest, v);
+            }
+            Op::FSWZADD => {
+                // Per-lane signs from the swizzle byte: a * mod_a + b * mod_b.
+                if bit(insn, 47) || bit(insn, 44) {
+                    return Err(self.err("FSWZADD with .CC or .FTZ"));
+                }
+                if self.stage != Stage::Fragment {
+                    return Err(self.err("FSWZADD outside a fragment program"));
+                }
+                self.m.capability(61); // GroupNonUniform
+                let lane = {
+                    let var = self.builtin_flat_u32(BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID);
+                    self.m.op(OP_LOAD, u, &[var])
+                };
+                let (a, bf) = (self.reg8(insn), self.reg20(insn));
+                let (a, bf) = (self.as_f(a), self.as_f(bf));
+                let (three, one_u) = (self.cu(3), self.cu(1));
+                let sw = self.cu(bits(insn, 28, 8));
+                let l = self.m.op(OP_BITWISE_AND, u, &[lane, three]);
+                let sh = self.m.op(OP_SHIFT_LEFT_LOGICAL, u, &[l, one_u]);
+                let m = self.m.op(OP_SHIFT_RIGHT_LOGICAL, u, &[sw, sh]);
+                let m = self.m.op(OP_BITWISE_AND, u, &[m, three]);
+                let (n1, p1, z0) = (self.cf(-1.0), self.cf(1.0), self.cf(0.0));
+                let (c0, c1, c2) = (self.cu(0), self.cu(1), self.cu(2));
+                let is0 = self.m.op(OP_I_EQUAL, b, &[m, c0]);
+                let is1 = self.m.op(OP_I_EQUAL, b, &[m, c1]);
+                let is2 = self.m.op(OP_I_EQUAL, b, &[m, c2]);
+                // a: -1, 1, -1, 0; b: -1, -1, 1, -1.
+                let ta = self.m.op(OP_SELECT, self.f, &[is2, n1, z0]);
+                let ta = self.m.op(OP_SELECT, self.f, &[is1, p1, ta]);
+                let ma = self.m.op(OP_SELECT, self.f, &[is0, n1, ta]);
+                let tb = self.m.op(OP_SELECT, self.f, &[is2, p1, n1]);
+                let mb = tb;
+                let pa = self.m.op(OP_F_MUL, self.f, &[a, ma]);
+                let pb = self.m.op(OP_F_MUL, self.f, &[bf, mb]);
+                let v = self.m.op(OP_F_ADD, self.f, &[pa, pb]);
+                let v = self.as_u(v);
+                self.set_x(dest, v);
+            }
+            Op::HADD2_reg
+            | Op::HADD2_cbuf
+            | Op::HADD2_imm
+            | Op::HMUL2_reg
+            | Op::HMUL2_cbuf
+            | Op::HMUL2_imm
+            | Op::HFMA2_reg
+            | Op::HFMA2_rc
+            | Op::HFMA2_cr
+            | Op::HFMA2_imm => self.half_arith(op, insn)?,
+            Op::PSETP => {
+                let a = self.pred(bits(insn, 12, 3), bit(insn, 15));
+                let bp = self.pred(bits(insn, 29, 3), bit(insn, 32));
+                let c = self.pred(bits(insn, 39, 3), bit(insn, 42));
+                let na = self.m.op(OP_LOGICAL_NOT, self.b, &[a]);
+                let (bop1, bop2) = (bits(insn, 24, 2), bits(insn, 45, 2));
+                let lhs_a = self.combine(a, bp, bop1)?;
+                let lhs_b = self.combine(na, bp, bop1)?;
+                let ra = self.combine(lhs_a, c, bop2)?;
+                let rb = self.combine(lhs_b, c, bop2)?;
+                self.set_pred(bits(insn, 3, 3), ra);
+                self.set_pred(bits(insn, 0, 3), rb);
+            }
+            Op::CSETP => {
+                let cmp = self.cc_test(bits(insn, 8, 5))?;
+                self.set_predicates(insn, cmp)?;
+            }
+            Op::SEL_reg | Op::SEL_cbuf | Op::SEL_imm => {
+                let p = self.pred(bits(insn, 39, 3), bit(insn, 42));
+                let a = self.reg8(insn);
+                let bv = self.src_b(op, insn, false)?;
+                let v = self.m.op(OP_SELECT, u, &[p, a, bv]);
+                self.set_x(dest, v);
+            }
+            Op::R2P_reg | Op::R2P_cbuf | Op::R2P_imm => {
+                if bit(insn, 40) {
+                    return Err(self.err("R2P into the condition codes".to_string()));
+                }
+                let mask = self.src_b(op, insn, false)?;
+                let src = self.reg8(insn);
+                let base = bits(insn, 41, 2) * 8;
+                let zero = self.cu(0);
+                for i in 0..7u32 {
+                    let (sh, mi) = (self.cu(base + i), self.cu(i));
+                    let one = self.cu(1);
+                    let sb = self.m.op(OP_SHIFT_RIGHT_LOGICAL, u, &[src, sh]);
+                    let sb = self.m.op(OP_BITWISE_AND, u, &[sb, one]);
+                    let sv = self.m.op(OP_I_NOT_EQUAL, self.b, &[sb, zero]);
+                    let mb = self.m.op(OP_SHIFT_RIGHT_LOGICAL, u, &[mask, mi]);
+                    let mb = self.m.op(OP_BITWISE_AND, u, &[mb, one]);
+                    let mv = self.m.op(OP_I_NOT_EQUAL, self.b, &[mb, zero]);
+                    let old = self.pred(i, false);
+                    let new = self.m.op(OP_SELECT, self.b, &[mv, sv, old]);
+                    self.set_pred(i, new);
+                }
+            }
+            Op::S2R => {
+                // SR_Y_DIRECTION is +1.0 here: the renderer already presents the viewport upright.
+                let v = match bits(insn, 20, 8) {
+                    18 => self.cu(1.0f32.to_bits()),
+                    n => return Err(self.err(format!("S2R of special register {n}"))),
+                };
+                self.set_x(dest, v);
+            }
             Op::ISCADD_reg | Op::ISCADD_cbuf | Op::ISCADD_imm => {
-                self.no_cc(insn, 47)?;
+                let cc = bit(insn, 47);
                 let (neg_b, neg_a) = (bit(insn, 48), bit(insn, 49));
                 let mut a = self.reg8(insn);
                 let mut bv = self.src_b(op, insn, false)?;
@@ -1554,6 +2204,27 @@ impl<'o> T<'o> {
                 let s = self.cu(bits(insn, 39, 5));
                 let sa = self.m.op(OP_SHIFT_LEFT_LOGICAL, u, &[a, s]);
                 let v = self.m.op(OP_I_ADD, u, &[sa, bv]);
+                if cc {
+                    self.add_cc(sa, bv, v);
+                }
+                self.set_x(dest, v);
+            }
+            Op::IADD3_reg | Op::IADD3_cbuf | Op::IADD3_imm => {
+                if bit(insn, 47) || bit(insn, 48) {
+                    return Err(self.err("IADD3 with .CC or .X"));
+                }
+                if op == Op::IADD3_reg && (bits(insn, 31, 6) != 0 || bits(insn, 37, 2) != 0) {
+                    return Err(self.err("IADD3 with half selects or .RS/.LS"));
+                }
+                let neg = [bit(insn, 51), bit(insn, 50), bit(insn, 49)];
+                let mut t = [self.reg8(insn), self.src_b(op, insn, false)?, self.reg39(insn)];
+                for (v, n) in t.iter_mut().zip(neg) {
+                    if n {
+                        *v = self.m.op(OP_S_NEGATE, u, &[*v]);
+                    }
+                }
+                let s = self.m.op(OP_I_ADD, u, &[t[0], t[1]]);
+                let v = self.m.op(OP_I_ADD, u, &[s, t[2]]);
                 self.set_x(dest, v);
             }
             Op::IADD_reg | Op::IADD_cbuf | Op::IADD_imm | Op::IADD32I => {
@@ -1577,18 +2248,7 @@ impl<'o> T<'o> {
                 }
                 let mut v = self.m.op(OP_I_ADD, u, &[a, bv]);
                 if cc {
-                    // Carry out of the unsigned sum; overflow when both operands' signs differ
-                    // from the result's.
-                    let (zero, w) = (self.cu(0), self.cu(31));
-                    let z = self.m.op(OP_I_EQUAL, b, &[v, zero]);
-                    let sgn = self.m.op(OP_S_LESS_THAN, b, &[v, zero]);
-                    let c = self.m.op(OP_U_LESS_THAN, b, &[v, a]);
-                    let xa = self.m.op(OP_BITWISE_XOR, u, &[a, v]);
-                    let xb = self.m.op(OP_BITWISE_XOR, u, &[bv, v]);
-                    let both = self.m.op(OP_BITWISE_AND, u, &[xa, xb]);
-                    let top = self.m.op(OP_SHIFT_RIGHT_LOGICAL, u, &[both, w]);
-                    let o = self.m.op(OP_I_NOT_EQUAL, b, &[top, zero]);
-                    self.set_cc([z, sgn, c, o]);
+                    self.add_cc(a, bv, v);
                 }
                 if x {
                     let c = self.carry();
@@ -1762,6 +2422,8 @@ impl<'o> T<'o> {
             Op::AST => self.ast(insn)?,
             Op::IPA => self.ipa(insn)?,
             Op::TEXS => self.texs(insn)?,
+            Op::TEX => self.tex(insn)?,
+            Op::TXQ => self.txq(insn)?,
             _ => return Err(self.err(format!("{op:?} is not implemented"))),
         }
         Ok(())
