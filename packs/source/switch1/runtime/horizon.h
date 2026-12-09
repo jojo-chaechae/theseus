@@ -250,6 +250,13 @@ SObj *srv_set_open(void);
 SObj *srv_hid_open(void);
 SObj *srv_vi_open(void);
 SObj *srv_pl_open(void);
+// Audio output (sink.c): frames of interleaved 16-bit samples; sink_queued is the frames put and
+// not yet played.
+typedef struct Sink Sink;
+Sink *sink_open(uint32_t rate, uint32_t channels);
+void sink_put(Sink *s, const int16_t *samples, uint32_t frames);
+uint32_t sink_queued(Sink *s);
+
 SObj *srv_audren_open(void);
 SObj *srv_audout_open(void);
 SObj *srv_mm_open(void);

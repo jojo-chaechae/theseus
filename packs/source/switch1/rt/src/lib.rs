@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use switch1_gpu::surface;
 
+mod audio;
 mod gpu;
 mod pipeline;
 mod png;

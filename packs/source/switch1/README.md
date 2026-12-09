@@ -86,8 +86,11 @@ GPU. Firmware call 4
 channels whose submissions only move their syncpoints. `vi` serves a layer's buffer queue over
 binder parcels; a 60 Hz thread takes queued buffers, hands the one it puts on screen to the
 display (`rt/`, Rust: a window through SDL3, Vulkan) and signals vsync. `hid` keeps the input
-shared memory with one Pro Controller, driven by the window's keyboard. `audren:u` answers update requests and consumes voices'
-wave buffers in real time; `audout:u` releases appended PCM buffers in real time. The title's
+shared memory with one Pro Controller, driven by the window's keyboard. `audren:u` answers update requests and renders voices (PCM16, float, mono ADPCM) through the
+mix graph on a thread paced by the sink's queue; `audout:u` plays appended PCM buffers. Both feed
+an SDL3 audio stream (`sink.c`); with `THESEUS_HEADLESS` or no device the sink only keeps time.
+`THESEUS_AUDIO=<prefix>` also writes each stream's samples to
+`<prefix>.<n>.<rate>hz.<ch>ch.s16` (raw interleaved s16le). The title's
 RomFS is read from `romfs.bin` and save data lives in `save/<program id>/` next to the build.
 `THESEUS_TRACE_NV=1` prints every GPU driver ioctl, `THESEUS_TRACE_GPU=1` every command list
 (`=2` every method), `THESEUS_TRACE_VI=1` every buffer queue transaction.

@@ -1,16 +1,24 @@
 // "audren:u": the audio renderer. A title describes voices (wave buffers of samples to play),
 // mixes, effects and sinks in update requests; the renderer mixes a frame every
-// sample_count / sample_rate seconds (5 ms) and signals the title's event. Frames are not mixed
-// yet (no audio output): voices consume their wave buffers at their playback rate, so a title
-// sees its buffers played and released in real time.
+// sample_count / sample_rate seconds (5 ms), gives it to the audio sink and signals the title's
+// event. The sink's queue paces the renderer, so a title follows the output device's clock.
+//
+// A frame: every started voice decodes (PCM16, float, ADPCM) from its wave buffers, resamples to
+// the renderer's rate, passes its biquad filters and its volume, and adds into the mix buffers of
+// its destination mix, by the volumes of its channel resources. Sub mixes then add into their
+// destination mixes by their mix volume matrices, from the farthest from the final mix inward;
+// the final mix's volume applies and a device sink plays its buffers.
 //
 // An update request is a header with each section's size, then the sections in order: behavior,
 // memory pools, voice channel resources, voices, effects, splitters, mixes, sinks, performance.
 // The response holds a status per memory pool, voice, effect and sink, then performance,
-// behavior (errors) and render info.
+// behavior (errors) and render info. Layouts and decoding follow Eden's audio_core (see
+// THIRD_PARTY.md).
 #define _GNU_SOURCE // clock_nanosleep
 #include "horizon.h"
 
+#include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -19,27 +27,51 @@ enum {
     AUDIO_INVALID_UPDATE_INFO = 0x5299, // audio (153): invalid update info (41)
     WAVE_BUFFERS = 4,
     HEADER = 0x40,
+    MAX_MIX = 24,      // mix buffers of a mix, and mixes' volume matrix size
+    MAX_CHANNELS = 6,  // channels of a voice
+    TEMP = 0x3f00,    // source samples of a voice in a frame
+    UNUSED_MIX = 0x7fffffff,
+    UNUSED_SPLITTER = -1,
+    QUEUE_FRAMES = 4, // frames kept queued in the sink
+    FMT_PCM16 = 2,
+    FMT_FLOAT = 5,
+    FMT_ADPCM = 6,
 };
 
 // The renderer revision a title asks for: "REV" and a number in the top byte.
 static uint32_t revision_num(uint32_t rev) { return (rev - 0x30564552u) >> 24; } // 'R' 'E' 'V' '0'
 
 typedef struct {
-    int32_t start, end; // in samples
+    uint64_t addr, size, ctx, ctx_size;
+    int32_t start, end, loop_count;
+    uint32_t loop_start, loop_end;
     uint8_t loop, stream_ended, sent;
-    int32_t loop_count;
 } WaveBuffer;
+
+typedef struct {
+    uint8_t enabled;
+    float b[3], a[2];
+    double s[4]; // state
+} Biquad;
 
 typedef struct {
     int in_use, is_new, listed;
     int state; // VS_*
-    uint32_t sample_rate, channels;
-    float pitch;
+    uint32_t sample_rate, channels, format;
+    float pitch, volume, prev_volume;
+    int32_t mix_id, splitter_id;
+    uint32_t res[MAX_CHANNELS];
+    uint64_t data_addr, data_size; // ADPCM coefficients
+    uint32_t src_flags;            // bit 0: played count resets at a loop; bit 1: no sample rate conversion
+    Biquad bq[MAX_CHANNELS][2];
     WaveBuffer wb[WAVE_BUFFERS];
     uint8_t valid[WAVE_BUFFERS];
     uint32_t index;       // the wave buffer playing
-    int64_t offset;       // samples played of it
-    double carry;         // fraction of a sample
+    uint32_t offset;      // samples played of it
+    int32_t loops;        // loops done of it
+    double fraction;      // position between source samples, after the last output
+    int16_t hist[MAX_CHANNELS]; // the last source sample of each channel
+    int16_t adpcm[3];     // header, yn0, yn1
     uint64_t played;
     uint32_t consumed;
     uint32_t flush;
@@ -48,18 +80,273 @@ typedef struct {
 enum { VS_STARTED, VS_STOPPED, VS_REQUEST_STOP, VS_PAUSED };
 
 typedef struct {
+    float mix[MAX_MIX], prev[MAX_MIX];
+    int in_use;
+} ChannelRes;
+
+typedef struct {
+    float volume;
+    int32_t buffer_count, buffer_offset;
+    int in_use;
+    int32_t mix_id, dest;
+    int32_t distance;
+    float vol[MAX_MIX][MAX_MIX];
+} Mix;
+
+typedef struct {
     pthread_mutex_t lock;
-    uint32_t sample_rate, sample_count, mixes, voices, sinks, effects, splitter_infos, revision;
+    uint32_t sample_rate, sample_count, mix_buffers, voices, sinks, effects, splitter_infos, revision;
     uint32_t pools;
     Voice *voice;
+    ChannelRes *res;
+    uint32_t nres;
+    Mix *mixes;
+    uint32_t nmix;
+    uint32_t *sorted; // mix ids, farthest from the final mix first
+    float *mixbuf;    // mix_buffers x sample_count
+    int16_t *tmp;     // MAX_CHANNELS x TEMP source samples
+    int16_t *out;     // the frame given to the sink
+    float *scratch;   // MAX_CHANNELS x sample_count: a voice's decoded channels
+    uint32_t sink_open_ch;
     uint8_t *effect_enabled;
+    int sink_on;      // a device sink is described
+    uint32_t sink_channels;
+    int8_t sink_in[MAX_CHANNELS];
+    Sink *sink;
+    int warned_effects;
     int started;
     uint64_t frames;
     KObj *event;
     uint32_t time_limit;
 } Renderer;
 
+static uint32_t rd32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+static uint64_t rd64(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+
+static float rdf(const uint8_t *p) {
+    float v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+static void wr32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+
+// ---- decoding ---------------------------------------------------------------------------------
+
+static int16_t clamp16(int32_t v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : (int16_t)v; }
+
+// Samples of the wave buffer from `start` + `offset`, up to `want`, for every channel into r->tmp at
+// `pos`. Returns how many.
+static uint32_t decode_pcm(Renderer *r, Voice *v, const WaveBuffer *w, int32_t start, int32_t end, uint32_t offset,
+                           uint32_t want, uint32_t pos) {
+    if (!w->addr || !w->size || start >= end) return 0;
+    int64_t left = (int64_t)end - start - offset;
+    uint32_t n = left < 0 ? 0 : (uint32_t)left < want ? (uint32_t)left : want;
+    uint32_t ch = v->channels;
+    size_t bytes = v->format == FMT_FLOAT ? 4 : 2;
+    const uint8_t *src = (const uint8_t *)w->addr + ((uint64_t)start + offset) * ch * bytes;
+    for (uint32_t c = 0; c < ch; c++) {
+        int16_t *o = r->tmp + (size_t)c * TEMP + pos;
+        for (uint32_t i = 0; i < n; i++) {
+            const uint8_t *s = src + ((size_t)i * ch + c) * bytes;
+            if (v->format == FMT_FLOAT) {
+                float f;
+                memcpy(&f, s, 4);
+                o[i] = clamp16((int32_t)(f * 32767.0f));
+            } else {
+                int16_t x;
+                memcpy(&x, s, 2);
+                o[i] = x;
+            }
+        }
+    }
+    return n;
+}
+
+static int32_t adpcm_step(uint32_t index) {
+    // 0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1
+    return index < 8 ? (int32_t)index : (int32_t)index - 16;
+}
+
+static uint32_t decode_adpcm(Renderer *r, Voice *v, const WaveBuffer *w, int32_t start, int32_t end, uint32_t offset,
+                             uint32_t want, uint32_t pos) {
+    enum { SAMPLES_PER_FRAME = 14, NIBBLES_PER_FRAME = 16 };
+    if (!w->addr || !w->size || end < start) return 0;
+    uint64_t e = (uint64_t)(end % SAMPLES_PER_FRAME) + (uint64_t)NIBBLES_PER_FRAME * (uint64_t)(end / SAMPLES_PER_FRAME);
+    e += end % SAMPLES_PER_FRAME ? 3 : 1;
+    if (w->size < e / 2) return 0;
+    int64_t start_pos = (int64_t)start + offset;
+    int64_t avail = end - start_pos;
+    uint32_t todo = avail < 0 ? 0 : (uint32_t)avail < want ? (uint32_t)avail : want;
+    if (!todo) return 0;
+    uint32_t to_read = todo;
+    uint32_t in_frame = (uint32_t)(start_pos % SAMPLES_PER_FRAME);
+    uint64_t position = (uint64_t)(start_pos / SAMPLES_PER_FRAME) * NIBBLES_PER_FRAME + in_frame;
+    if (in_frame) position += 2;
+    const uint8_t *data = (const uint8_t *)w->addr + position / 2;
+    int16_t coefs[16] = {0};
+    memcpy(coefs, (const void *)v->data_addr, v->data_size < sizeof coefs ? v->data_size : sizeof coefs);
+    uint8_t header = (uint8_t)v->adpcm[0];
+    int32_t yn0 = v->adpcm[1], yn1 = v->adpcm[2];
+    uint8_t scale = header & 0xf;
+    int32_t c0 = coefs[((header >> 4) & 7) * 2], c1 = coefs[((header >> 4) & 7) * 2 + 1];
+    int16_t *o = r->tmp + pos;
+    uint32_t ri = 0, wi = 0;
+    while (to_read > 0) {
+        if (position % NIBBLES_PER_FRAME == 0) {
+            header = data[ri++];
+            scale = header & 0xf;
+            c0 = coefs[((header >> 4) & 7) * 2];
+            c1 = coefs[((header >> 4) & 7) * 2 + 1];
+            position += 2;
+            if (to_read >= SAMPLES_PER_FRAME) {
+                for (uint32_t i = 0; i < SAMPLES_PER_FRAME / 2; i++) {
+                    for (int half = 0; half < 2; half++) {
+                        int32_t code = adpcm_step(half == 0 ? (data[ri + i] >> 4) & 0xf : data[ri + i] & 0xf);
+                        int32_t xn = code * (1 << scale);
+                        int32_t sample = ((xn << 11) + 0x400 + c0 * yn0 + c1 * yn1) >> 11;
+                        yn1 = yn0;
+                        yn0 = clamp16(sample);
+                        o[wi++] = (int16_t)yn0;
+                    }
+                }
+                ri += SAMPLES_PER_FRAME / 2;
+                position += SAMPLES_PER_FRAME;
+                to_read -= SAMPLES_PER_FRAME;
+                continue;
+            }
+        }
+        uint8_t code = data[ri];
+        if (position & 1) {
+            code &= 0xf;
+            ri++;
+        } else {
+            code >>= 4;
+        }
+        int32_t xn = adpcm_step(code) * (1 << scale);
+        int32_t sample = ((xn << 11) + 0x400 + c0 * yn0 + c1 * yn1) >> 11;
+        yn1 = yn0;
+        yn0 = clamp16(sample);
+        o[wi++] = (int16_t)yn0;
+        position++;
+        to_read--;
+    }
+    v->adpcm[0] = header;
+    v->adpcm[1] = (int16_t)yn0;
+    v->adpcm[2] = (int16_t)yn1;
+    return todo;
+}
+
+static void end_wave_buffer(Voice *v) {
+    WaveBuffer *w = &v->wb[v->index];
+    v->valid[v->index] = 0;
+    v->loops = 0;
+    if (w->stream_ended) v->played = 0;
+    v->index = (v->index + 1) % WAVE_BUFFERS;
+    v->consumed++;
+}
+
+// One frame of a voice's source samples at the renderer's rate, for each channel into `dst`
+// (MAX_CHANNELS arrays of sample_count). Returns 0 when the voice makes no sound this frame.
+static int voice_decode(Renderer *r, Voice *v, float *dst) {
+    uint32_t count = r->sample_count;
+    double ratio = (v->src_flags & 2) ? 1.0 : (double)v->sample_rate / r->sample_rate * v->pitch;
+    double want_d = v->fraction + count * ratio;
+    if (want_d < 0 || want_d >= TEMP - 8) return 0;
+    uint32_t to_read = (uint32_t)want_d;
+    uint32_t pos = ratio == 1.0 && v->fraction == 0 ? 0u : 1u; // [0]: the previous frame's last sample
+    uint32_t got = 0;
+    while (got < to_read) {
+        if (!v->valid[v->index]) break; // starved
+        WaveBuffer *w = &v->wb[v->index];
+        if (v->offset == 0 && v->format == FMT_ADPCM && w->ctx) memcpy(v->adpcm, (const void *)w->ctx, 6);
+        int32_t start = w->start, end = w->end;
+        if (w->loop && v->loops > 0 && w->loop_start <= w->loop_end) start = (int32_t)w->loop_start, end = (int32_t)w->loop_end;
+        uint32_t n;
+        switch (v->format) {
+        case FMT_PCM16:
+        case FMT_FLOAT:
+            n = decode_pcm(r, v, w, start, end, v->offset, to_read - got, pos + got);
+            break;
+        case FMT_ADPCM:
+            if (v->channels != 1) rt_fatal("switch1: audren: an ADPCM voice of %u channels", v->channels);
+            n = decode_adpcm(r, v, w, start, end, v->offset, to_read - got, pos + got);
+            break;
+        default:
+            rt_fatal("switch1: audren: sample format %u is not implemented", v->format);
+        }
+        v->played += n;
+        got += n;
+        v->offset += n;
+        if (n && v->offset < (uint32_t)(end - start)) continue;
+        v->offset = 0;
+        if (w->loop) {
+            v->loops++;
+            if (w->loop_count >= 0 && (v->loops > w->loop_count || n == 0)) end_wave_buffer(v);
+            if (n == 0) break;
+            if (v->src_flags & 1) v->played = 0;
+        } else {
+            end_wave_buffer(v);
+        }
+    }
+    uint32_t ch = v->channels > MAX_CHANNELS ? MAX_CHANNELS : v->channels;
+    for (uint32_t c = 0; c < ch; c++) {
+        int16_t *t = r->tmp + (size_t)c * TEMP;
+        if (pos == 0) {
+            for (uint32_t i = 0; i < count; i++) dst[c * count + i] = i < got ? (float)t[i] : 0.0f;
+            if (got) v->hist[c] = t[got - 1];
+        } else {
+            t[0] = v->hist[c];
+            for (uint32_t i = got; i < to_read; i++) t[1 + i] = 0;
+            t[to_read + 1] = t[to_read];
+            for (uint32_t i = 0; i < count; i++) {
+                double p = v->fraction + i * ratio;
+                uint32_t k = (uint32_t)p;
+                double f = p - k;
+                dst[c * count + i] = (float)(t[k] * (1.0 - f) + t[k + 1] * f);
+            }
+            v->hist[c] = t[to_read];
+        }
+    }
+    v->fraction = pos == 0 ? 0.0 : v->fraction + count * ratio - to_read;
+    return 1;
+}
+
+static void biquad_apply(Biquad *q, float *x, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        double in = x[i];
+        double out = in * q->b[0] + q->s[0] * q->b[1] + q->s[1] * q->b[2] + q->s[2] * q->a[0] + q->s[3] * q->a[1];
+        if (out > 2147483647.0) out = 2147483647.0;
+        if (out < -2147483648.0) out = -2147483648.0;
+        q->s[1] = q->s[0];
+        q->s[0] = in;
+        q->s[3] = q->s[2];
+        q->s[2] = out;
+        x[i] = (float)out;
+    }
+}
+
 // ---- rendering --------------------------------------------------------------------------------
+
+// Adds `in` scaled by a volume ramped from `v0` to `v1` into `out`.
+static void add_ramp(float *out, const float *in, uint32_t n, float v0, float v1) {
+    if (v0 == v1) {
+        if (v1 == 0.0f) return;
+        for (uint32_t i = 0; i < n; i++) out[i] += in[i] * v1;
+        return;
+    }
+    float step = (v1 - v0) / (float)n;
+    for (uint32_t i = 0; i < n; i++) out[i] += in[i] * (v0 + step * (float)i);
+}
 
 // One frame of a voice: what it plays, buffer by buffer. With r->lock held.
 static void voice_frame(Renderer *r, Voice *v) {
@@ -70,7 +357,7 @@ static void voice_frame(Renderer *r, Voice *v) {
             if (v->valid[w]) {
                 v->valid[w] = 0;
                 v->consumed++;
-                if (v->index == w) v->index = (v->index + 1) % WAVE_BUFFERS, v->offset = 0;
+                if (v->index == w) v->index = (v->index + 1) % WAVE_BUFFERS, v->offset = 0, v->loops = 0;
             }
         }
         v->flush = 0;
@@ -86,8 +373,11 @@ static void voice_frame(Renderer *r, Voice *v) {
             }
         }
         v->offset = 0;
+        v->loops = 0;
         v->played = 0;
-        v->carry = 0;
+        v->fraction = 0;
+        memset(v->hist, 0, sizeof v->hist);
+        memset(v->bq, 0, sizeof v->bq);
         v->state = VS_STOPPED;
         return;
     case VS_STARTED:
@@ -100,53 +390,102 @@ static void voice_frame(Renderer *r, Voice *v) {
             v->valid[i] = 1;
             v->wb[i].sent = 1;
         }
-    double want = (double)r->sample_count * v->sample_rate / r->sample_rate * v->pitch + v->carry;
-    int64_t need = (int64_t)want;
-    v->carry = want - (double)need;
-    for (int guard = 0; need > 0 && v->valid[v->index] && guard < 64; guard++) {
-        WaveBuffer *b = &v->wb[v->index];
-        int64_t len = b->end - b->start, take = len - v->offset < need ? len - v->offset : need;
-        if (take < 0) take = 0;
-        v->offset += take;
-        v->played += (uint64_t)take;
-        need -= take;
-        if (v->offset < len) break;
-        v->offset = 0;
-        if (b->loop && b->loop_count != 0) {
-            if (b->loop_count > 0) b->loop_count--;
+    int live = 0;
+    for (int i = 0; i < WAVE_BUFFERS; i++) live |= v->valid[i];
+    if (!live) return;
+
+    uint32_t n = r->sample_count;
+    float *scratch = r->scratch;
+    if (!voice_decode(r, v, scratch)) return;
+
+    int32_t mix_id = v->mix_id;
+    if (mix_id == UNUSED_MIX && v->splitter_id != UNUSED_SPLITTER) rt_fatal("switch1: audren: splitters are not implemented");
+    Mix *m = mix_id >= 0 && (uint32_t)mix_id < r->nmix && r->mixes[mix_id].in_use ? &r->mixes[mix_id] : NULL;
+    uint32_t ch = v->channels > MAX_CHANNELS ? MAX_CHANNELS : v->channels;
+    for (uint32_t c = 0; c < ch; c++) {
+        for (int b = 0; b < 2; b++)
+            if (v->bq[c][b].enabled) biquad_apply(&v->bq[c][b], scratch + c * n, n);
+        if (!m) continue;
+        if (v->res[c] >= r->nres) rt_fatal("switch1: audren: voice channel resource %u of %u", v->res[c], r->nres);
+        ChannelRes *cr = &r->res[v->res[c]];
+        float vol0 = v->prev_volume, vol1 = v->volume;
+        for (int32_t i = 0; i < m->buffer_count && i < MAX_MIX; i++) {
+            float *out = r->mixbuf + (size_t)(m->buffer_offset + i) * n;
+            float a = cr->prev[i] * vol0, b = cr->mix[i] * vol1;
+            add_ramp(out, scratch + c * n, n, a, b);
+        }
+        memcpy(cr->prev, cr->mix, sizeof cr->prev);
+    }
+    v->prev_volume = v->volume;
+}
+
+static void render_frame(Renderer *r) {
+    uint32_t n = r->sample_count;
+    memset(r->mixbuf, 0, (size_t)r->mix_buffers * n * sizeof(float));
+    for (uint32_t i = 0; i < r->voices; i++)
+        if (r->voice[i].in_use) {
+            voice_frame(r, &r->voice[i]);
+            r->voice[i].is_new = 0;
+        }
+    Mix *final = NULL;
+    for (uint32_t k = 0; k < r->nmix; k++) {
+        Mix *m = &r->mixes[r->sorted[k]];
+        if (!m->in_use) continue;
+        if (m->mix_id == 0) {
+            final = m;
             continue;
         }
-        v->valid[v->index] = 0;
-        v->index = (v->index + 1) % WAVE_BUFFERS;
-        v->consumed++;
-        if (b->stream_ended) v->played = 0;
+        if (m->dest == UNUSED_MIX) continue;
+        if (m->dest < 0 || (uint32_t)m->dest >= r->nmix || !r->mixes[m->dest].in_use) continue;
+        Mix *d = &r->mixes[m->dest];
+        for (int32_t i = 0; i < m->buffer_count && i < MAX_MIX; i++)
+            for (int32_t j = 0; j < d->buffer_count && j < MAX_MIX; j++) {
+                float vol = m->volume * m->vol[i][j];
+                if (vol != 0.0f)
+                    add_ramp(r->mixbuf + (size_t)(d->buffer_offset + j) * n, r->mixbuf + (size_t)(m->buffer_offset + i) * n, n, vol, vol);
+            }
     }
+    uint32_t ch = r->sink_on ? r->sink_channels : 2;
+    for (uint32_t i = 0; i < n * ch; i++) r->out[i] = 0;
+    if (final && r->sink_on) {
+        for (int32_t i = 0; i < final->buffer_count; i++) {
+            float *b = r->mixbuf + (size_t)(final->buffer_offset + i) * n;
+            for (uint32_t s = 0; s < n; s++) b[s] *= final->volume;
+        }
+        for (uint32_t c = 0; c < ch; c++) {
+            int32_t in = r->sink_in[c];
+            if (in < 0 || in >= final->buffer_count) continue;
+            const float *b = r->mixbuf + (size_t)(final->buffer_offset + in) * n;
+            for (uint32_t s = 0; s < n; s++) {
+                float x = b[s];
+                r->out[s * ch + c] = x > 32767.0f ? 32767 : x < -32768.0f ? -32768 : (int16_t)x;
+            }
+        }
+    }
+    if (!r->sink || r->sink_open_ch != ch) {
+        r->sink = sink_open(r->sample_rate, ch);
+        r->sink_open_ch = ch;
+    }
+    sink_put(r->sink, r->out, n);
 }
 
 static void *render_thread(void *arg) {
     Renderer *r = arg;
-    struct timespec next;
-    clock_gettime(CLOCK_MONOTONIC, &next);
-    uint64_t period = (uint64_t)r->sample_count * 1000000000ull / r->sample_rate;
     for (;;) {
-        next.tv_nsec += (long)period;
-        while (next.tv_nsec >= 1000000000) next.tv_nsec -= 1000000000, next.tv_sec++;
-        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
         pthread_mutex_lock(&r->lock);
-        if (r->started) {
-            for (uint32_t i = 0; i < r->voices; i++)
-                if (r->voice[i].in_use) {
-                    voice_frame(r, &r->voice[i]);
-                    r->voice[i].is_new = 0;
-                }
+        int go = r->started && (!r->sink || sink_queued(r->sink) < QUEUE_FRAMES * r->sample_count);
+        if (go) {
+            render_frame(r);
             r->frames++;
         }
-        int started = r->started;
         pthread_mutex_unlock(&r->lock);
-        if (started) {
+        if (go) {
             pthread_mutex_lock(&klock);
             event_signal(r->event);
             pthread_mutex_unlock(&klock);
+        } else {
+            struct timespec ts = {0, 1000000};
+            nanosleep(&ts, NULL);
         }
     }
     return NULL;
@@ -154,13 +493,37 @@ static void *render_thread(void *arg) {
 
 // ---- updates ---------------------------------------------------------------------------------
 
-static uint32_t rd32(const uint8_t *p) {
-    uint32_t v;
-    memcpy(&v, p, 4);
-    return v;
+static void sort_mixes(Renderer *r) {
+    for (uint32_t i = 0; i < r->nmix; i++) r->mixes[i].distance = -1;
+    for (uint32_t i = 0; i < r->nmix; i++) {
+        Mix *m = &r->mixes[i];
+        r->sorted[i] = i;
+        if (!m->in_use) continue;
+        uint32_t hops = 0;
+        int32_t id = m->mix_id;
+        while (id != 0) {
+            if (id == UNUSED_MIX || id < 0 || (uint32_t)id >= r->nmix || ++hops > r->nmix) {
+                hops = (uint32_t)-1;
+                break;
+            }
+            id = r->mixes[id].dest;
+        }
+        m->distance = hops == (uint32_t)-1 ? -1 : (int32_t)hops;
+    }
+    for (uint32_t i = 1; i < r->nmix; i++) { // insertion sort: farthest first, stable
+        uint32_t id = r->sorted[i];
+        uint32_t j = i;
+        while (j > 0 && r->mixes[r->sorted[j - 1]].distance < r->mixes[id].distance) r->sorted[j] = r->sorted[j - 1], j--;
+        r->sorted[j] = id;
+    }
+    int32_t off = 0;
+    for (uint32_t i = 0; i < r->nmix; i++) {
+        Mix *m = &r->mixes[r->sorted[i]];
+        if (!m->in_use) continue;
+        m->buffer_offset = off;
+        off += m->buffer_count;
+    }
 }
-
-static void wr32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 
 // RequestUpdate(in) -> out, performance. With r->lock held.
 static uint32_t update(Renderer *r, Buf in, Buf out) {
@@ -196,12 +559,33 @@ static uint32_t update(Renderer *r, Buf in, Buf out) {
         if (st == 4) wr32(o + i * 0x10, 5);      // request attach -> attached
         else if (st == 2) wr32(o + i * 0x10, 3); // request detach -> detached
     }
-    at += h[2] + h[4]; // voice channel resources: mix volumes only
+    at += h[2];
     o += pool_out;
+
+    // Voice channel resources {id, mix volumes, in use}.
+    uint32_t nres = h[4] / 0x70;
+    if (!r->res || nres > r->nres) {
+        ChannelRes *n = calloc(nres ? nres : 1, sizeof *n);
+        if (!n) rt_fatal("switch1: out of memory");
+        if (r->res) memcpy(n, r->res, r->nres * sizeof *n);
+        free(r->res);
+        r->res = n;
+        r->nres = nres;
+    }
+    for (uint32_t i = 0; i < nres; i++) {
+        const uint8_t *p = at + (uint64_t)i * 0x70;
+        uint32_t id = rd32(p);
+        if (id >= r->nres) return AUDIO_INVALID_UPDATE_INFO;
+        r->res[id].in_use = p[0x64];
+        if (p[0x64]) memcpy(r->res[id].mix, p + 4, sizeof r->res[id].mix);
+    }
+    at += h[4];
 
     // Voices.
     int v2 = voice_stride == 0x188;
-    uint32_t wb_off = v2 ? 0x78 : 0x60, flush_off = v2 ? 0x171 : 0x159;
+    uint32_t wb_off = v2 ? 0x78 : 0x60, flush_off = v2 ? 0x171 : 0x159, mix_off = v2 ? 0x70 : 0x58,
+             res_off = v2 ? 0x158 : 0x140, src_off = v2 ? 0x60 : 0x48, flags_off = v2 ? 0x174 : 0x15c,
+             bq_off = 0x24;
     for (uint32_t i = 0; i < r->voices; i++) {
         const uint8_t *p = at + (uint64_t)i * voice_stride;
         uint32_t id = rd32(p);
@@ -215,9 +599,44 @@ static uint32_t update(Renderer *r, Buf in, Buf out) {
             v->is_new = 1;
         }
         v->in_use = 1;
+        v->format = p[0xb];
         v->sample_rate = rd32(p + 0xc);
         v->channels = rd32(p + 0x18);
-        memcpy(&v->pitch, p + 0x1c, 4);
+        if (v->channels > MAX_CHANNELS) return AUDIO_INVALID_UPDATE_INFO;
+        v->pitch = rdf(p + 0x1c);
+        v->volume = rdf(p + 0x20);
+        v->mix_id = (int32_t)rd32(p + mix_off);
+        v->splitter_id = rev >= 2 ? (int32_t)rd32(p + mix_off + 4) : UNUSED_SPLITTER;
+        for (int c = 0; c < MAX_CHANNELS; c++) v->res[c] = rd32(p + res_off + c * 4);
+        v->data_addr = rd64(p + src_off);
+        v->data_size = rd64(p + src_off + 8);
+        v->src_flags = (rev >= 5 ? p[flags_off] & 3u : 0);
+        for (int b = 0; b < 2; b++) {
+            const uint8_t *s = p + bq_off + b * (v2 ? 0x18 : 0xc);
+            uint8_t en = s[0];
+            float bb[3], aa[2];
+            if (v2) {
+                for (int k = 0; k < 3; k++) bb[k] = rdf(s + 4 + k * 4);
+                for (int k = 0; k < 2; k++) aa[k] = rdf(s + 0x10 + k * 4);
+            } else {
+                for (int k = 0; k < 3; k++) {
+                    int16_t x;
+                    memcpy(&x, s + 2 + k * 2, 2);
+                    bb[k] = (float)x / 16384.0f;
+                }
+                for (int k = 0; k < 2; k++) {
+                    int16_t x;
+                    memcpy(&x, s + 8 + k * 2, 2);
+                    aa[k] = (float)x / 16384.0f;
+                }
+            }
+            for (int c = 0; c < MAX_CHANNELS; c++) {
+                Biquad *t = &v->bq[c][b];
+                t->enabled = en;
+                memcpy(t->b, bb, sizeof bb);
+                memcpy(t->a, aa, sizeof aa);
+            }
+        }
         if (play == 0) v->state = VS_STARTED;
         else if (play == 1 && v->state != VS_STOPPED) v->state = VS_REQUEST_STOP;
         else if (play == 2) v->state = VS_PAUSED;
@@ -226,11 +645,23 @@ static uint32_t update(Renderer *r, Buf in, Buf out) {
             const uint8_t *b = p + wb_off + w * 0x38;
             if (b[0x1a]) continue; // already sent
             WaveBuffer nb;
+            nb.addr = rd64(b);
+            nb.size = rd64(b + 8);
             memcpy(&nb.start, b + 0x10, 4);
             memcpy(&nb.end, b + 0x14, 4);
             nb.loop = b[0x18];
             nb.stream_ended = b[0x19];
-            memcpy(&nb.loop_count, b + 0x1c, 4);
+            nb.ctx = rd64(b + 0x20);
+            nb.ctx_size = rd64(b + 0x28);
+            if (rev >= 8) {
+                memcpy(&nb.loop_count, b + 0x1c, 4);
+                nb.loop_start = rd32(b + 0x30);
+                nb.loop_end = rd32(b + 0x34);
+            } else {
+                nb.loop_count = nb.loop ? -1 : 0;
+                nb.loop_start = (uint32_t)nb.start;
+                nb.loop_end = (uint32_t)nb.end;
+            }
             nb.sent = 0;
             v->wb[w] = nb;
         }
@@ -250,7 +681,7 @@ static uint32_t update(Renderer *r, Buf in, Buf out) {
     at += h[3];
     o += voice_out;
 
-    // Effects {type, new, enabled, ...}: used while enabled.
+    // Effects {type, new, enabled, ...}: reported used while enabled; not applied.
     uint32_t effect_in = r->effects ? h[5] / r->effects : 0;
     for (uint32_t i = 0; i < r->effects; i++) {
         const uint8_t *p = at + (uint64_t)i * effect_in;
@@ -259,10 +690,64 @@ static uint32_t update(Renderer *r, Buf in, Buf out) {
         if (!p[1]) r->effect_enabled[i] = p[2] ? 1 : 0;
         int used = r->started ? r->effect_enabled[i] != 0 : r->effect_enabled[i] == 2;
         s[0] = used ? 3 : 4; // used, removed
+        if (p[0] && p[2] && !r->warned_effects) {
+            r->warned_effects = 1;
+            fprintf(stderr, "theseus: switch1: audren: effects are not applied (first: type %u)\n", p[0]);
+        }
     }
     o += effect_out;
-    o += sink_out; // sinks: device sinks report nothing
-    wr32(o, 0);    // performance: no history
+    at += h[5];
+    at += h[9]; // splitters: unused (a voice or mix that points into one is fatal)
+
+    // Mixes.
+    {
+        uint32_t count = r->nmix, skip = 0;
+        if (rev >= 7) { // only the changed mixes, after a header of their count
+            count = rd32(at + 4);
+            if ((int32_t)count < 0 || count > 0x100) return AUDIO_INVALID_UPDATE_INFO;
+            skip = 0x20;
+        }
+        if (skip + (uint64_t)count * 0x930 != h[6]) return AUDIO_INVALID_UPDATE_INFO;
+        for (uint32_t i = 0; i < count; i++) {
+            const uint8_t *p = at + skip + (uint64_t)i * 0x930;
+            uint32_t id = rev >= 7 ? rd32(p + 0x10) : i;
+            if (id >= r->nmix) return AUDIO_INVALID_UPDATE_INFO;
+            Mix *m = &r->mixes[id];
+            m->in_use = p[0xc];
+            if (!m->in_use) continue;
+            m->volume = rdf(p);
+            m->buffer_count = (int32_t)rd32(p + 8);
+            m->mix_id = (int32_t)id;
+            if (m->buffer_count < 0 || m->buffer_count > MAX_MIX) return AUDIO_INVALID_UPDATE_INFO;
+            memcpy(m->vol, p + 0x24, sizeof m->vol);
+            m->dest = (int32_t)rd32(p + 0x924);
+            if (rev >= 2 && m->dest == UNUSED_MIX && (int32_t)rd32(p + 0x928) != UNUSED_SPLITTER)
+                rt_fatal("switch1: audren: splitters are not implemented");
+        }
+        sort_mixes(r);
+        uint32_t used = 0;
+        for (uint32_t i = 0; i < r->nmix; i++) used += r->mixes[i].in_use ? r->mixes[i].buffer_count : 0;
+        if (used > r->mix_buffers) return AUDIO_INVALID_UPDATE_INFO;
+        at += h[6];
+    }
+
+    // Sinks: the first device sink is the output.
+    {
+        int found = 0;
+        uint32_t stride = r->sinks ? h[7] / r->sinks : 0;
+        for (uint32_t i = 0; i < r->sinks && stride >= 0x140; i++) {
+            const uint8_t *p = at + (uint64_t)i * stride;
+            if (p[0] != 1 || !p[1] || found) continue; // device sink, in use
+            uint32_t n = rd32(p + 0x120);
+            if (n == 0 || n > MAX_CHANNELS) return AUDIO_INVALID_UPDATE_INFO;
+            r->sink_channels = n;
+            memcpy(r->sink_in, p + 0x124, MAX_CHANNELS);
+            r->sink_on = found = 1;
+        }
+        if (!found) r->sink_on = 0;
+    }
+    o += sink_out;
+    wr32(o, 0); // performance: no history
     o += perf_out;
     o += behavior_out; // no errors
     if (info_out) memcpy(o, &r->frames, 8);
@@ -291,7 +776,7 @@ static void renderer_handle(SObj *self, Req *rq) {
         out_u32(rq, r->sample_count);
         return;
     case 2: // GetMixBufferCount
-        out_u32(rq, r->mixes);
+        out_u32(rq, r->mix_buffers);
         return;
     case 3: // GetState: 0 started, 1 stopped
         out_u32(rq, r->started ? 0 : 1);
@@ -409,7 +894,7 @@ static void manager_handle(SObj *self, Req *r) {
         memcpy(w, p, sizeof w);
         ren->sample_rate = w[0];
         ren->sample_count = w[1];
-        ren->mixes = w[2];
+        ren->mix_buffers = w[2];
         ren->voices = w[4];
         ren->sinks = w[5];
         ren->effects = w[6];
@@ -422,6 +907,16 @@ static void manager_handle(SObj *self, Req *r) {
         ren->voice = calloc(ren->voices ? ren->voices : 1, sizeof(Voice));
         ren->effect_enabled = calloc(ren->effects ? ren->effects : 1, 1);
         if (!ren->voice || !ren->effect_enabled) rt_fatal("switch1: out of memory");
+        ren->nmix = w[3] + 1;
+        if (ren->sample_count > 1024 || ren->mix_buffers == 0 || ren->mix_buffers > 0x100)
+            rt_fatal("switch1: audren: sample count %u, mix buffers %u", ren->sample_count, ren->mix_buffers);
+        ren->mixes = calloc(ren->nmix, sizeof(Mix));
+        ren->sorted = calloc(ren->nmix, sizeof(uint32_t));
+        ren->mixbuf = calloc((size_t)ren->mix_buffers * ren->sample_count, sizeof(float));
+        ren->tmp = calloc((size_t)MAX_CHANNELS * TEMP + 8, sizeof(int16_t));
+        ren->out = calloc((size_t)MAX_CHANNELS * ren->sample_count, sizeof(int16_t));
+        ren->scratch = calloc((size_t)MAX_CHANNELS * ren->sample_count, sizeof(float));
+        if (!ren->mixes || !ren->sorted || !ren->mixbuf || !ren->tmp || !ren->out || !ren->scratch) rt_fatal("switch1: out of memory");
         ren->event = event_new("audren frame");
         pthread_t t;
         if (pthread_create(&t, NULL, render_thread, ren) != 0) rt_fatal("switch1: audren: cannot start the render thread");

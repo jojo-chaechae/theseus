@@ -8,8 +8,8 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   and its page table, -gpu channels whose submissions complete at once without running),
   `vi:u`/`vi:s`/`vi:m` with the buffer queue behind a layer (binder parcels, a 60 Hz display
   thread), `hid` (shared memory, one Pro Controller sampled every 4 ms, no input source yet),
-  `audren:u` (the update protocol; voices use up their wave buffers in real time, nothing is mixed
-  or played), `time:u`/`a`/`s` (UTC), `fsp-srv` (the title's RomFS; save data in host folders),
+  `audren:u` (the update protocol; voices are decoded, resampled, filtered and mixed through
+  the mix graph and played through SDL3; effects not applied), `time:u`/`a`/`s` (UTC), `fsp-srv` (the title's RomFS; save data in host folders),
   `acc:u0`, `set`, `pl:u` (shared fonts). Kernel: shared memory, SetMemoryAttribute. `build`
   writes `romfs.bin` (the title's RomFS with the update's BKTR patch applied) and, with
   `--firmware <dir>`, `fonts.bin` (the shared fonts from the console's system archives) to the

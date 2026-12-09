@@ -1,6 +1,6 @@
 //! A window for a built program's display, through SDL3: created with a Vulkan surface, its
-//! events pumped from the thread that created it. Only the few SDL functions in use are declared
-//! here; the program is linked with the system's libSDL3.
+//! events pumped from the thread that created it; and audio output streams. Only the few SDL
+//! functions in use are declared here; the program is linked with the system's libSDL3.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 
@@ -16,7 +16,10 @@ struct SdlEvent {
     rest: [u8; 124],
 }
 
+const SDL_INIT_AUDIO: u32 = 0x10;
 const SDL_INIT_VIDEO: u32 = 0x20;
+const SDL_AUDIO_S16: u32 = 0x8010;
+const SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK: u32 = 0xffff_ffff;
 const SDL_WINDOW_RESIZABLE: u64 = 0x20;
 const SDL_WINDOW_VULKAN: u64 = 0x1000_0000;
 const SDL_EVENT_QUIT: u32 = 0x100;
@@ -24,8 +27,30 @@ const SDL_EVENT_WINDOW_CLOSE_REQUESTED: u32 = 0x210;
 const SDL_EVENT_KEY_DOWN: u32 = 0x300;
 const SDL_EVENT_KEY_UP: u32 = 0x301;
 
+#[repr(C)]
+struct SdlAudioSpec {
+    format: u32,
+    channels: c_int,
+    freq: c_int,
+}
+
+#[repr(C)]
+struct SdlAudioStream {
+    _private: [u8; 0],
+}
+
 unsafe extern "C" {
     fn SDL_Init(flags: u32) -> bool;
+    fn SDL_InitSubSystem(flags: u32) -> bool;
+    fn SDL_OpenAudioDeviceStream(
+        device: u32,
+        spec: *const SdlAudioSpec,
+        callback: *const c_void,
+        userdata: *mut c_void,
+    ) -> *mut SdlAudioStream;
+    fn SDL_ResumeAudioStreamDevice(stream: *mut SdlAudioStream) -> bool;
+    fn SDL_PutAudioStreamData(stream: *mut SdlAudioStream, buf: *const c_void, len: c_int) -> bool;
+    fn SDL_GetAudioStreamQueued(stream: *mut SdlAudioStream) -> c_int;
     fn SDL_GetError() -> *const c_char;
     fn SDL_CreateWindow(title: *const c_char, w: c_int, h: c_int, flags: u64) -> *mut SdlWindow;
     fn SDL_Vulkan_CreateSurface(w: *mut SdlWindow, instance: *mut c_void, alloc: *const c_void, out: *mut u64) -> bool;
@@ -107,5 +132,60 @@ impl Window {
             }
         }
         v
+    }
+}
+
+/// A playback stream of interleaved signed 16-bit samples on the default output device. SDL
+/// mixes the streams of several of these, and converts to the device's rate and channel layout.
+pub struct AudioOut {
+    raw: *mut SdlAudioStream,
+    frame_bytes: usize,
+}
+
+// SDL streams are thread safe.
+unsafe impl Send for AudioOut {}
+unsafe impl Sync for AudioOut {}
+
+impl AudioOut {
+    /// Opens a stream of `channels` channels at `rate` Hz, playing at once.
+    pub fn new(rate: u32, channels: u32) -> Result<AudioOut, String> {
+        let spec = SdlAudioSpec { format: SDL_AUDIO_S16, channels: channels as c_int, freq: rate as c_int };
+        // SAFETY: plain SDL calls with valid arguments.
+        unsafe {
+            if !SDL_InitSubSystem(SDL_INIT_AUDIO) {
+                return Err(error("SDL_InitSubSystem(audio)"));
+            }
+            let raw = SDL_OpenAudioDeviceStream(
+                SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
+                &spec,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            );
+            if raw.is_null() {
+                return Err(error("SDL_OpenAudioDeviceStream"));
+            }
+            if !SDL_ResumeAudioStreamDevice(raw) {
+                return Err(error("SDL_ResumeAudioStreamDevice"));
+            }
+            Ok(AudioOut { raw, frame_bytes: 2 * channels as usize })
+        }
+    }
+
+    /// Queues `samples` (whole frames of interleaved samples) for playing.
+    pub fn put(&self, samples: &[i16]) -> Result<(), String> {
+        debug_assert!((samples.len() * 2).is_multiple_of(self.frame_bytes));
+        // SAFETY: the samples are readable for their length.
+        if unsafe { SDL_PutAudioStreamData(self.raw, samples.as_ptr().cast(), (samples.len() * 2) as c_int) } {
+            Ok(())
+        } else {
+            Err(error("SDL_PutAudioStreamData"))
+        }
+    }
+
+    /// The frames queued and not yet taken by the device.
+    pub fn queued(&self) -> u32 {
+        // SAFETY: a live stream.
+        let b = unsafe { SDL_GetAudioStreamQueued(self.raw) };
+        (b.max(0) as usize / self.frame_bytes) as u32
     }
 }

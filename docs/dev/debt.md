@@ -225,13 +225,18 @@ AnyPS5's `TechnicalDebt.md`.
   stays centered, the
   six-axis sensor at rest; vibration values are kept and nothing vibrates
   ([srv_hid.c](../../packs/source/switch1/runtime/srv_hid.c)). [silent-stub]
-- `audout:u`: nothing is played; appended buffers are released at the output rate. Volume is
-  stored only ([srv_audout.c](../../packs/source/switch1/runtime/srv_audout.c)). [silent-stub]
+- `audout:u`: buffers are played through the sink at the output rate; without an audio device
+  (or with `THESEUS_HEADLESS`) the sink only keeps time. Volume scales the samples; PCM16 only
+  ([srv_audout.c](../../packs/source/switch1/runtime/srv_audout.c),
+  [sink.c](../../packs/source/switch1/runtime/sink.c)). [correctness]
 - `mm:u` records clock requests without changing anything
   ([srv_mm.c](../../packs/source/switch1/runtime/srv_mm.c)). [correctness]
-- `audren:u`: nothing is mixed or played; voices use up wave buffers at their rate. Effects report
-  used while enabled, sinks report nothing, performance has no history, voices are never dropped,
-  the work buffer size is an estimate; manual execution mode is fatal
+- `audren:u`: voices are decoded (PCM16, float, mono ADPCM), resampled linearly, filtered and
+  mixed through the mix graph to the first device sink. Effects are not applied (one warning on
+  stderr when one is enabled), splitters are fatal, a non-mono ADPCM voice and other sample
+  formats are fatal, performance has no history, voices are never dropped, the work buffer size
+  is an estimate; manual execution mode is fatal. The device stream has the sink's channel count
+  and SDL downmixes it
   ([srv_audio.c](../../packs/source/switch1/runtime/srv_audio.c)). [silent-stub]
 - `time`: UTC only, the network clock is the user clock, the steady clock starts at boot
   ([srv_time.c](../../packs/source/switch1/runtime/srv_time.c)). [correctness]

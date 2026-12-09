@@ -48,7 +48,7 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   The title's RomFS (update applied) and the shared fonts are extracted at build time. Anything
   else is fatal with the SVC's, service's or command's name. GPU command lists run for what the
   CPU reads back (semaphores, reports, inline uploads, linear copies), clears and draws that
-  sample textures, 2D blits; video is not decoded and no sound played. Frames vi puts on screen
+  sample textures, 2D blits; video is not decoded; audio renderer voices are mixed and played (effects not applied). Frames vi puts on screen
   are shown in a window through Vulkan (or written as PNG screenshots), and the keyboard is
   player 1's controller. Lifted, the reference game runs past its startup and shows its title
   screen logo about 85 seconds in (the movie behind it is not decoded, so the backdrop is

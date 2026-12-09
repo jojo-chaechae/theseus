@@ -1,7 +1,7 @@
 // "audout:u": plain PCM output. A title appends buffers of interleaved 16-bit samples, each
-// named by a tag, and gets them back as released once played. Nothing is played yet (no audio
-// output): a buffer is released when its samples' time at the output rate has passed, so a title
-// sees real-time playback.
+// named by a tag, and gets them back as released once played. The samples go to the audio sink
+// (sink.c) as it drains, so the title is paced by the output device; a buffer is released when
+// the sink has played its last frame.
 #define _GNU_SOURCE // clock_nanosleep
 #include "horizon.h"
 
@@ -16,11 +16,16 @@ enum {
     PCM16 = 2,         // sample format
     NAME = 0x100,      // AudioOutDeviceName
     MAX_BUFFERS = 32,  // appended and not yet released
-    TICK_NS = 5000000, // playback advances in 5 ms steps
+    TICK_NS = 2000000, // the playback thread's period
+    QUEUE_FRAMES = 1920, // frames kept queued in the sink (40 ms)
+    CHUNK_FRAMES = 480,  // frames put at a time
 };
 
 typedef struct {
-    uint64_t tag, samples; // samples per channel
+    uint64_t tag, frames; // frames: samples per channel
+    const int16_t *data;
+    uint64_t put;  // frames given to the sink
+    uint64_t end;  // the sink's put total at the buffer's last frame, once all of it is put
 } Pending;
 
 typedef struct {
@@ -28,12 +33,13 @@ typedef struct {
     uint32_t channels;
     int started;
     float volume;
-    Pending pending[MAX_BUFFERS]; // oldest first; the first is playing
+    Pending pending[MAX_BUFFERS]; // oldest first
     int npending;
-    uint64_t done; // samples of the first buffer played
     uint64_t released[MAX_BUFFERS];
     int nreleased;
-    uint64_t played; // samples played since the start
+    uint64_t put_total; // frames given to the sink since the start
+    uint64_t played;    // frames played since the start
+    Sink *sink;
     KObj *event;
 } Out;
 
@@ -41,25 +47,39 @@ static void *play_thread(void *arg) {
     Out *o = arg;
     struct timespec next;
     clock_gettime(CLOCK_MONOTONIC, &next);
+    int16_t chunk[CHUNK_FRAMES * 6];
     for (;;) {
         next.tv_nsec += TICK_NS;
         while (next.tv_nsec >= 1000000000) next.tv_nsec -= 1000000000, next.tv_sec++;
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
         int released = 0;
         pthread_mutex_lock(&o->lock);
-        uint64_t left = o->started ? (uint64_t)RATE * TICK_NS / 1000000000 : 0;
-        while (left && o->npending) {
-            Pending *p = &o->pending[0];
-            uint64_t n = p->samples - o->done < left ? p->samples - o->done : left;
-            o->done += n;
-            o->played += n;
-            left -= n;
-            if (o->done < p->samples) break;
-            if (o->nreleased == MAX_BUFFERS) rt_fatal("switch1: audout: more than %d released buffers", MAX_BUFFERS);
-            o->released[o->nreleased++] = p->tag;
-            memmove(p, p + 1, (size_t)(--o->npending) * sizeof *p);
-            o->done = 0;
-            released = 1;
+        if (o->started) {
+            uint32_t queued = sink_queued(o->sink);
+            for (int i = 0; i < o->npending && queued < QUEUE_FRAMES; i++) {
+                Pending *p = &o->pending[i];
+                while (p->put < p->frames && queued < QUEUE_FRAMES) {
+                    uint64_t n = p->frames - p->put < CHUNK_FRAMES ? p->frames - p->put : CHUNK_FRAMES;
+                    const int16_t *src = p->data + p->put * o->channels;
+                    for (uint64_t k = 0; k < n * o->channels; k++) {
+                        float v = (float)src[k] * o->volume;
+                        chunk[k] = v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : (int16_t)v;
+                    }
+                    sink_put(o->sink, chunk, (uint32_t)n);
+                    p->put += n;
+                    o->put_total += n;
+                    queued += (uint32_t)n;
+                    if (p->put == p->frames) p->end = o->put_total;
+                }
+            }
+            uint64_t left = sink_queued(o->sink);
+            o->played = o->put_total - left;
+            while (o->npending && o->pending[0].put == o->pending[0].frames && o->pending[0].end <= o->played) {
+                if (o->nreleased == MAX_BUFFERS) rt_fatal("switch1: audout: more than %d released buffers", MAX_BUFFERS);
+                o->released[o->nreleased++] = o->pending[0].tag;
+                memmove(o->pending, o->pending + 1, (size_t)(--o->npending) * sizeof *o->pending);
+                released = 1;
+            }
         }
         pthread_mutex_unlock(&o->lock);
         if (released) {
@@ -80,7 +100,8 @@ static void append(Out *o, Req *r) {
     uint64_t tag = in_u64(r, 0);
     pthread_mutex_lock(&o->lock);
     if (o->npending == MAX_BUFFERS) rt_fatal("switch1: audout: more than %d buffers appended", MAX_BUFFERS);
-    o->pending[o->npending++] = (Pending){tag, d[3] / (PCM16 * o->channels)};
+    o->pending[o->npending++] = (Pending){
+        .tag = tag, .frames = d[3] / (PCM16 * o->channels), .data = (const int16_t *)(d[1] + d[4])};
     pthread_mutex_unlock(&o->lock);
 }
 
@@ -145,7 +166,6 @@ static void out_handle(SObj *self, Req *r) {
             o->released[o->nreleased++] = o->pending[i].tag;
         }
         o->npending = 0;
-        o->done = 0;
         pthread_mutex_unlock(&o->lock);
         if (any) {
             pthread_mutex_lock(&klock);
@@ -204,6 +224,7 @@ static void manager_handle(SObj *self, Req *r) {
         pthread_mutex_init(&o->lock, NULL);
         o->channels = channels > 2 ? 6 : 2;
         o->volume = 1.0f;
+        o->sink = sink_open(RATE, o->channels);
         o->event = event_new("audout buffer released");
         pthread_t t;
         if (pthread_create(&t, NULL, play_thread, o) != 0) rt_fatal("switch1: audout: cannot start the playback thread");
