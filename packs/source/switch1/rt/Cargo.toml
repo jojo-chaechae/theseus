@@ -18,3 +18,4 @@ theseus-rt.workspace = true
 theseus-switch1-gpu.workspace = true
 theseus-sdl.workspace = true
 theseus-vulkan.workspace = true
+astc-decode = "0.3.1"

@@ -38,7 +38,7 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   whose programs sample textures are skipped until textures are bound. Shader vertex and
   instance IDs count from the draw's base (DrawParameters).
 - `switch1` textures and more draws: texture and sampler headers bind 2D, array and cube textures
-  (the common color formats and BC1-BC7) from guest memory, or a render target's image when one
+  (the common color formats and BC1-BC7, ASTC LDR decoded on the CPU) from guest memory, or a render target's image when one
   is there; the 2D engine's blits (dynamic resolution, depth copies, the final blit to the
   1920x1080 framebuffer); LDG through storage buffers found in constant buffer 0; viewport
   FlipY; branch targets that land on a scheduling word; vi's crop. The reference game's title

@@ -1138,7 +1138,7 @@ impl Renderer {
         if t.checked != epoch {
             let h = tex::hash(mem);
             if fresh || h != t.hash {
-                self.upload(tw, tic, f.z24s8, &list, mem, fresh);
+                self.upload(tw, tic, &f, &list, mem, fresh);
             }
             let t = self.textures.get_mut(tw).unwrap();
             (t.hash, t.checked) = (h, epoch);
@@ -1228,18 +1228,27 @@ impl Renderer {
     }
 
     /// Copies the levels `list` of a texture out of guest memory `mem` into its image, Z24S8
-    /// converted to floats if `z24s8`; a `fresh` image is put into GENERAL first.
-    fn upload(&mut self, tw: &[u32; 8], tic: &Tic, z24s8: bool, list: &[tex::Level], mem: &[u8], fresh: bool) {
-        let total: usize = list.iter().map(|l| l.row_bytes * l.rows).sum();
+    /// converted to floats and ASTC decoded as `f` says; a `fresh` image is put into GENERAL first.
+    fn upload(&mut self, tw: &[u32; 8], tic: &Tic, f: &textures::Format, list: &[tex::Level], mem: &[u8], fresh: bool) {
+        let size = |l: &tex::Level| {
+            if f.astc.is_some() { l.width as usize * l.height as usize * 4 } else { l.row_bytes * l.rows }
+        };
+        let total: usize = list.iter().map(size).sum();
         let mut staging =
             Buffer::new(&self.gpu, total as u64, vk::BufferUsageFlags::TRANSFER_SRC).unwrap_or_else(|e| fatal(e));
         let bytes = staging.bytes();
         let mut regions = vec![];
         let mut at = 0;
         for (n, l) in list.iter().enumerate() {
-            let len = l.row_bytes * l.rows;
-            tex::read_level(tic, l, mem, &mut bytes[at..at + len]);
-            if z24s8 {
+            let len = size(l);
+            if let Some(fp) = f.astc {
+                let mut blocks = vec![0; l.row_bytes * l.rows];
+                tex::read_level(tic, l, mem, &mut blocks);
+                textures::astc_to_rgba8(&blocks, l.width, l.height, fp, &mut bytes[at..at + len]);
+            } else {
+                tex::read_level(tic, l, mem, &mut bytes[at..at + len]);
+            }
+            if f.z24s8 {
                 textures::z24s8_to_float(&mut bytes[at..at + len]);
             }
             regions.push(

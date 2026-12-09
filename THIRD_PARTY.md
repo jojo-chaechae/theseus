@@ -10,6 +10,7 @@ Code taken or adapted from other projects, with its license and origin.
 | `packs/source/switch1/gpu/src/texture.rs` | Eden (same commit), `src/video_core/textures/texture.h`, `decoders.cpp` | GPL-2.0-or-later | TIC and TSC field layouts, block-linear texture sizes |
 | `packs/source/switch1/rt/src/textures.rs` | Eden (same commit), `src/video_core/surface.cpp`, `texture_cache/format_lookup_table.cpp` | GPL-2.0-or-later | Texture format and swizzle mapping to Vulkan |
 | `packs/source/switch1/runtime/srv_audio.c` (voice, mix, channel resource and sink layouts; PCM16/ADPCM decode; mix order) | Eden (same commit), `src/audio_core/` (`voice_info.h`, `mix_info.h`, `voice_channel_resource.h`, `sink_info_base.h`, `renderer/command/`, `decode.cpp`) | GPL-2.0-or-later | Parameter structure layouts, feature gates by revision, sample decoding and the order mixes are rendered in |
+| `packs/source/switch1/rt/Cargo.toml` (dependency `astc-decode` 0.3.1, from crates.io, not copied) | wwylele/astc-decode | Apache-2.0 | ASTC LDR block decoding on upload; the host GPU has no ASTC |
 | `packs/source/switch1/rt/src/gpu.rs` (2D blit) | Eden (same commit), `src/video_core/engines/fermi_2d.cpp`, `fermi_2d.h` | GPL-2.0-or-later | Register layout and rectangle computation of the 2D engine's blit |
 
 ## License compatibility

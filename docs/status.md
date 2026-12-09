@@ -61,7 +61,7 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   buffers; a frame vi shows is first written back from its image if the GPU rendered to it.
   Draws build pipelines from the 3D state (vertex input, blending, depth and stencil, raster
   state, viewport and scissor 0) with constant buffers, vertices and indices copied from guest
-  memory. Textures (2D, array, cube; the common color formats, BC1-BC7) are made from guest
+  memory. Textures (2D, array, cube; the common color formats, BC1-BC7, ASTC LDR decoded on the CPU) are made from guest
   memory or, over a render target, use its image; global memory reads (LDG) go through storage
   buffers; the 2D engine's blits run on the GPU. The reference game's title logo and its text
   render; its movies (nvdec) are the first thing missing.

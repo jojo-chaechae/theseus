@@ -16,6 +16,9 @@ pub struct Format {
     pub block: (u32, u32),
     /// Z24S8 depth, which the host holds as 32-bit floats (depth only), converted on upload.
     pub z24s8: bool,
+    /// ASTC (LDR) block footprint: the host has no ASTC, so the levels are decoded to RGBA8 on
+    /// upload; `bytes` and `block` describe the guest's blocks.
+    pub astc: Option<(u32, u32)>,
 }
 
 /// The host format of a texture header's format, component types and sRGB flag.
@@ -25,15 +28,22 @@ pub fn format(t: &Tic) -> Option<Format> {
     const UNORM: u32 = 2;
     const FLOAT: u32 = 7;
     if is_z24s8(t) {
-        return Some(Format { vk: F::R32_SFLOAT, bytes: 4, block: (1, 1), z24s8: true });
+        return Some(Format { vk: F::R32_SFLOAT, bytes: 4, block: (1, 1), z24s8: true, astc: None });
     }
     let same = t.types.iter().all(|&c| c == t.types[0]);
     if !same {
         return None;
     }
     let (c, srgb) = (t.types[0], t.srgb);
-    let plain = |vk, bytes| Some(Format { vk, bytes, block: (1, 1), z24s8: false });
-    let bc = |vk, bytes| Some(Format { vk, bytes, block: (4, 4), z24s8: false });
+    let plain = |vk, bytes| Some(Format { vk, bytes, block: (1, 1), z24s8: false, astc: None });
+    let bc = |vk, bytes| Some(Format { vk, bytes, block: (4, 4), z24s8: false, astc: None });
+    if let Some((w, h)) = astc_footprint(t.format) {
+        if c != UNORM {
+            return None;
+        }
+        let vk = if srgb { F::R8G8B8A8_SRGB } else { F::R8G8B8A8_UNORM };
+        return Some(Format { vk, bytes: 16, block: (w, h), z24s8: false, astc: Some((w, h)) });
+    }
     match (t.format, c, srgb) {
         (0x08, UNORM, false) => plain(F::A8B8G8R8_UNORM_PACK32, 4),
         (0x08, UNORM, true) => plain(F::A8B8G8R8_SRGB_PACK32, 4),
@@ -73,6 +83,38 @@ pub fn format(t: &Tic) -> Option<Format> {
         (0x17, UNORM, true) => bc(F::BC7_SRGB_BLOCK, 16),
         _ => None,
     }
+}
+
+/// The block footprint of an ASTC 2D texture format.
+fn astc_footprint(format: u32) -> Option<(u32, u32)> {
+    Some(match format {
+        0x40 => (4, 4),
+        0x41 => (5, 5),
+        0x42 => (6, 6),
+        0x44 => (8, 8),
+        0x45 => (10, 10),
+        0x46 => (12, 12),
+        0x50 => (5, 4),
+        0x51 => (6, 5),
+        0x52 => (8, 6),
+        0x53 => (10, 8),
+        0x54 => (12, 10),
+        0x55 => (8, 5),
+        0x56 => (10, 5),
+        0x57 => (10, 6),
+        _ => return None,
+    })
+}
+
+/// ASTC blocks of a `width` x `height` level to RGBA8 texels. sRGB textures decode the same
+/// (the encoded values are kept as they are).
+pub fn astc_to_rgba8(blocks: &[u8], width: u32, height: u32, footprint: (u32, u32), out: &mut [u8]) {
+    let fp = astc_decode::Footprint::new(footprint.0, footprint.1);
+    astc_decode::astc_decode(blocks, width, height, fp, |x, y, c| {
+        let at = (y * width + x) as usize * 4;
+        out[at..at + 4].copy_from_slice(&c);
+    })
+    .unwrap_or_else(|e| crate::fatal(format!("ASTC level of {width}x{height}: {e}")));
 }
 
 /// The texture header's format is Z24S8 as a depth buffer is sampled: stencil in R (the low
