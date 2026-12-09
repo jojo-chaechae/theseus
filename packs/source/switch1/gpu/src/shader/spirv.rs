@@ -147,6 +147,7 @@ pub const SC_STORAGE_BUFFER: u32 = 12;
 pub const DEC_BLOCK: u32 = 2;
 pub const DEC_ARRAY_STRIDE: u32 = 6;
 pub const DEC_BUILT_IN: u32 = 11;
+pub const DEC_INVARIANT: u32 = 18;
 pub const DEC_NO_PERSPECTIVE: u32 = 13;
 pub const DEC_FLAT: u32 = 14;
 pub const DEC_NON_WRITABLE: u32 = 24;

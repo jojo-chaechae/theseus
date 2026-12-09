@@ -441,6 +441,9 @@ impl<'o> T<'o> {
             let init = self.m.const_vec(ty, &[z, z, z, o]);
             let v = self.m.global_init(class, ty, init);
             self.m.decorate(v, &[DEC_BUILT_IN, which]);
+            // The same position math in two programs must give the same depth (depth prepasses
+            // tested with EQUAL, shadow and decal passes).
+            self.m.decorate(v, &[DEC_INVARIANT]);
             self.interface.push(v);
             v
         } else {
