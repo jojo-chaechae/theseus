@@ -42,6 +42,8 @@ static const char *dev_name(int dev) {
     return "?";
 }
 
+void video_run(int chan, int vic, const uint32_t *w, uint32_t n); // video.c
+
 static pthread_mutex_t nv_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define MAX_FDS 256
@@ -73,6 +75,17 @@ uint64_t nvmap_address(uint32_t id, uint64_t *size) {
     if (size) *size = m ? m->size : 0;
     pthread_mutex_unlock(&nv_lock);
     return a;
+}
+
+// The host address of video engine memory: len bytes at the address iova (a pinned handle's
+// address and an offset in it), or NULL. The caller holds nv_lock.
+uint8_t *nvdrv_iova(uint64_t iova, uint64_t len) {
+    for (int i = 0; i < MAX_NVMAP; i++) {
+        NvMap *m = &nvmaps[i];
+        if (m->refs && m->iova && m->allocated && iova >= m->iova && iova + len <= (uint64_t)m->iova + m->size)
+            return (uint8_t *)(m->addr + (iova - m->iova));
+    }
+    return NULL;
 }
 
 static uint32_t nvmap_ioctl(uint32_t nr, uint8_t *a) {
@@ -649,9 +662,8 @@ static uint32_t gpu_ioctl(int fd, uint32_t group, uint32_t nr, uint8_t *a, Buf i
 
 // ---- nvhost-nvdec, nvhost-vic: host1x channels to the video engines -----------------------------
 // A submission is command buffers (nvmap handles) for the decoder or the image compositor and
-// syncpoint increments, whose fences it returns. The command buffers are not run (no video
-// decoding yet, docs/dev/debt.md): output frames keep what they held, and the fences are reached
-// at once like the GPU's.
+// syncpoint increments, whose fences it returns. The command buffers run at once (video.c), so the
+// fences are reached when the ioctl returns, like the GPU's.
 
 static uint32_t next_iova = 0x10000000; // video engine addresses: 32 bits, never reused
 
@@ -668,6 +680,19 @@ static uint32_t host1x_ioctl(int fd, uint32_t group, uint32_t nr, uint8_t *a, ui
         uint64_t fences = at + (uint64_t)w[2] * 20;
         if (fences + (uint64_t)w[3] * 4 > size || w[3] < w[2])
             rt_fatal("switch1: nvdrv: a host1x submission of %u bytes does not hold its arrays", size);
+        for (uint32_t i = 0; i < w[0]; i++) {
+            uint32_t cb[3];
+            memcpy(cb, a + 16 + i * 12, 12);
+            NvMap *m = nvmap_get(cb[0]);
+            if (!m || !m->allocated) return NV_BAD_VALUE;
+            if ((uint64_t)cb[1] + (uint64_t)cb[2] * 4 > m->size) return NV_BAD_PARAMETER;
+            const uint32_t *words = (const uint32_t *)(m->addr + cb[1]);
+            if (getenv("THESEUS_TRACE_VIDEO")) {
+                fprintf(stderr, "[video] %s submit cmdbuf handle %u +%#x, %u words\n", dev_name(fds[fd]), cb[0], cb[1], cb[2]);
+                for (uint32_t k = 0; k < cb[2]; k++) fprintf(stderr, "[video]   %08x\n", words[k]);
+            }
+            video_run(fd, fds[fd] == DEV_VIC, words, cb[2]);
+        }
         for (uint32_t i = 0; i < w[2]; i++) {
             uint32_t inc[2];
             memcpy(inc, a + at + i * 20, 8);

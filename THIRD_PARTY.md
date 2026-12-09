@@ -13,6 +13,7 @@ Code taken or adapted from other projects, with its license and origin.
 | `packs/source/switch1/rt/Cargo.toml` (dependency `astc-decode` 0.3.1, from crates.io, not copied) | wwylele/astc-decode | Apache-2.0 | ASTC LDR block decoding on upload; the host GPU has no ASTC |
 | `packs/source/switch1/rt/src/gpu.rs` (2D blit) | Eden (same commit), `src/video_core/engines/fermi_2d.cpp`, `fermi_2d.h` | GPL-2.0-or-later | Register layout and rectangle computation of the 2D engine's blit |
 | `packs/source/switch1/runtime/srv_am.c` (library applets) | Eden (same commit), `src/core/hle/service/am/frontend/applet_software_keyboard.cpp`, `applet_software_keyboard_types.h` | GPL-2.0-or-later | Software keyboard config layouts, the initial text, the reply and text check flow |
+| `packs/source/switch1/runtime/video.c`, `video_probs.h` | Eden (same commit), `src/video_core/host1x/` (`nvdec.cpp`, `nvdec_common.h`, `vic.cpp`, `vic.h`, `ffmpeg.cpp`, `codec_types.h`), `cdma_pusher.cpp`, `codecs/vp9.cpp`, `codecs/decoder.cpp` | GPL-2.0-or-later | The host1x command stream, NVDEC and VIC register layouts, VP9 frame header reconstruction and default probabilities, VIC slot and output surface layouts and the YUV conversion |
 | `packs/source/switch1/src/sysdata.rs` | Eden (same commit), `src/core/file_sys/system_archive/ng_word.cpp` | GPL-2.0-or-later | The word filter archive's file names and an empty word list |
 
 ## License compatibility

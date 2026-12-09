@@ -214,11 +214,13 @@ AnyPS5's `TechnicalDebt.md`.
 - Rendering: targets stay in the GENERAL layout and every operation waits for all before it with
   a full memory barrier; read-backs stall until the GPU is idle and swizzle on the CPU
   ([render.rs](../../packs/source/switch1/rt/src/render.rs)). [perf]
-- `nvhost-nvdec` and `nvhost-vic`: command buffers are not run (no video decoding or composition;
-  the reference game's title backdrop is a movie, so it stays black):
-  output frames keep what they held, the syncpoints move at once; buffer pinning hands out 32-bit
-  addresses that are never reused ([srv_nvdrv.c](../../packs/source/switch1/runtime/srv_nvdrv.c)).
-  [silent-stub]
+- `nvhost-nvdec` and `nvhost-vic`: command buffers run when submitted, on the submitting thread
+  ([video.c](../../packs/source/switch1/runtime/video.c)): only VP9 (NVDEC, through libavcodec
+  loaded at run time; without it the movies stay blank), only progressive 4:2:0 frames, VIC with
+  the slot's colour matrix, no alpha blending, no scaling, outputs A8B8G8R8, A8R8G8B8 and
+  X8B8G8R8 (pitch or block linear). Decoded frames are taken in order, whatever surface the VIC
+  names. The syncpoints move at once; buffer pinning hands out 32-bit addresses that are never
+  reused ([srv_nvdrv.c](../../packs/source/switch1/runtime/srv_nvdrv.c)). [partial]
 - `vi`: queued buffers are taken in order at 60 Hz without waiting on their fences; only one
   layer's frames are shown (a second is fatal) and only A8B8G8R8 surfaces; one display at
   1280x720; no producer listeners; closing a layer leaves it allocated

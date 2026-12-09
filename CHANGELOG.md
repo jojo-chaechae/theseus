@@ -4,6 +4,12 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` video: the host1x command buffers of `nvhost-nvdec` and `nvhost-vic` run when they are
+  submitted. NVDEC decodes VP9 (the frame headers are rebuilt from the picture info and the
+  probability tables, libavcodec decodes), VIC converts the decoded frame to the output surface
+  (pitch or block linear RGBA). The opening movie plays. `THESEUS_TRACE_VIDEO=1` prints the
+  command buffers and frames.
+
 - `switch1` services: `nvdrv` (nvmap; nvhost-ctrl, -ctrl-gpu, -as-gpu with the GPU address space
   and its page table, -gpu channels whose submissions complete at once without running),
   `vi:u`/`vi:s`/`vi:m` with the buffer queue behind a layer (binder parcels, a 60 Hz display

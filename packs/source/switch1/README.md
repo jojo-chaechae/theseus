@@ -83,7 +83,10 @@ once in `rt/src/gpu.rs`: its command lists bind engines to subchannels and set t
 releases and reports, inline uploads, pitch-linear copies), and clears and draws run on the host
 GPU. Firmware call 4
 (3D method 0x8c4), which macros wait on, sets scratch register 0 (0xd00) to 1 when done. The video engines (`nvhost-nvdec`, `nvhost-vic`) are host1x
-channels whose submissions only move their syncpoints. `vi` serves a layer's buffer queue over
+channels whose command buffers `video.c` runs when they are submitted: NVDEC writes the VP9
+frame's headers again from the picture info and probability tables and decodes it with libavcodec
+(loaded at run time), VIC converts the next decoded frame to the output surface in memory.
+`THESEUS_TRACE_VIDEO=1` prints each command buffer's methods and the frames decoded. `vi` serves a layer's buffer queue over
 binder parcels; a 60 Hz thread takes queued buffers, hands the one it puts on screen to the
 display (`rt/`, Rust: a window through SDL3, Vulkan) and signals vsync. `hid` keeps the input
 shared memory with one Pro Controller, driven by the window's keyboard. `audren:u` answers update requests and renders voices (PCM16, float, mono ADPCM) through the
@@ -159,9 +162,9 @@ transform 2 (flip vertically), which the display applies when it shows them. Sho
 as they are, with a viewport flipped to make them upright, left every offscreen target upside
 down.
 
-The game plays its movies through `nvhost-nvdec` into a 1920x1080 texture that a full-screen quad
-draws (the same program as the logo); with nvdec not run that texture stays zero, so the opening
-and the title screen's backdrop are black. The logo draws as a quad of 728x364 (the 1092x546 BC4 texture at two thirds) offset
+The game plays its movies through `nvhost-nvdec` and `nvhost-vic` into a 1920x1080 texture that a
+full-screen quad draws (the same program as the logo); the opening and the title screen's backdrop
+are those movies. The logo draws as a quad of 728x364 (the 1092x546 BC4 texture at two thirds) offset
 from the centre by (-234, 132) in the sprite's own matrix: that is the game's layout, not an
 error.
 
