@@ -1737,6 +1737,7 @@ impl Renderer {
                 .dump_secs
                 .as_ref()
                 .map_or(range.contains(&self.draws), |r| r.contains(&self.started.elapsed().as_secs()))
+                | crate::DUMP_ON.load(std::sync::atomic::Ordering::Relaxed)
             && only
         {
             for (i, s) in d.colors.iter().enumerate() {

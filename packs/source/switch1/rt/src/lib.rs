@@ -9,13 +9,14 @@
 //! `THESEUS_HEADLESS=1` opens no window. `THESEUS_SCREENSHOT=<dir>` writes each second's frame to
 //! `<dir>/frame-<second>.png` when it differs from the second before's. Frames the GPU rendered
 //! are shown from its images; only a screenshot reads one back. With it set, F9 writes the next
-//! 40 frames as `<dir>/burst-<n>.png`.
+//! 40 frames as `<dir>/burst-<n>.png`; with `THESEUS_DUMP_DRAWS` set, F10 writes out the draws of
+//! the next frame.
 
 extern crate theseus_rt;
 
 use std::ffi::{CString, c_char};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use switch1_gpu::surface;
@@ -95,6 +96,10 @@ static BURST: AtomicU32 = AtomicU32::new(0);
 static BURST_N: AtomicU32 = AtomicU32::new(0);
 const BURST_FRAMES: u32 = 40;
 const KEY_F9: u32 = 66;
+/// F10 with `THESEUS_DUMP_DRAWS` set: the draws of the next whole frame are written out too.
+static DUMP_ARM: AtomicBool = AtomicBool::new(false);
+pub(crate) static DUMP_ON: AtomicBool = AtomicBool::new(false);
+const KEY_F10: u32 = 67;
 
 /// The NpadButton bit for an SDL scancode, or the arrow keys' stick directions as 16..20.
 fn key_bit(scancode: u32) -> Option<u32> {
@@ -131,6 +136,9 @@ fn pump(screen: &mut Screen) {
             sdl::Event::Key { scancode, down } => {
                 if scancode == KEY_F9 && down {
                     BURST.store(BURST_FRAMES, Ordering::Relaxed);
+                }
+                if scancode == KEY_F10 && down {
+                    DUMP_ARM.store(true, Ordering::Relaxed);
                 }
                 if let Some(b) = key_bit(scancode) {
                     if down {
@@ -222,6 +230,11 @@ pub unsafe extern "C" fn switch1_display_frame(
     if (pitch as usize) < row || need as u64 > size {
         fatal(format!("a {width}x{height} frame of pitch {pitch} does not fit its {size:#x} bytes"));
     }
+    // The draws of the frame after F10 are dumped: on from this frame's end, off at the next.
+    let was_on = DUMP_ON.swap(false, Ordering::Relaxed);
+    if !was_on && DUMP_ARM.swap(false, Ordering::Relaxed) {
+        DUMP_ON.store(true, Ordering::Relaxed);
+    }
     let mut guard = display();
     let d = guard.as_mut().unwrap();
     // A frame the GPU rendered is shown from its image, without reading it back, unless a
@@ -279,7 +292,8 @@ pub unsafe extern "C" fn switch1_display_frame(
     if let Some(s) = d.screen.as_mut() {
         pump(s);
         let size = s.size;
-        s.presenter.present(&d.pixels, width, height, size, flip_v).unwrap_or_else(|e| fatal(e));
+        // The rows are already flipped above.
+        s.presenter.present(&d.pixels, width, height, size, false).unwrap_or_else(|e| fatal(e));
     }
 }
 
