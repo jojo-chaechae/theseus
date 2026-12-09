@@ -19,7 +19,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   `OpenDataStorageByDataId`; `build` writes the word filter system archive
   (`sysdata-<data id>.bin`) without the firmware. Shader branch tables (BRX) added their
   register to an already aligned target, so every dispatched block was skipped; instanced draws
-  were issued with the next draw's state. Menu text now renders in full.
+  were issued with the next draw's state. Menu text now renders in full. Frames are shown with
+  vi's buffer transform (the title queues them flipped vertically) and the viewport is no longer
+  flipped by WindowOrigin's FlipY, which fixes text and images drawn through offscreen targets.
 - `switch1` `hid`: scripted button presses (`THESEUS_INPUT="<seconds>:<button>[+<button>] ..."`),
   vibration devices (info, values, the active device list, mounted), and the style set event is
   signalled for a controller connected before the title asked for it, so titles see player 1.

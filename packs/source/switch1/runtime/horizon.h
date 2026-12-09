@@ -233,7 +233,8 @@ uint64_t nvmap_address(uint32_t id, uint64_t *size);
 // The display (packs/source/switch1/rt): shows a frame on vi's display thread, polls the window
 // on the ticks between, and reads the keyboard that stands in for player 1's controller.
 void switch1_display_frame(const void *mem, uint64_t size, uint32_t width, uint32_t height, uint32_t pitch,
-                           uint32_t layout, uint32_t block_height_log2, uint64_t format, const int32_t crop[4]);
+                           uint32_t layout, uint32_t block_height_log2, uint64_t format, const int32_t crop[4],
+                           uint32_t transform);
 void switch1_display_poll(void);
 uint64_t switch1_keyboard(int32_t stick[2]);
 

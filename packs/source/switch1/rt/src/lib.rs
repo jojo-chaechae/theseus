@@ -169,7 +169,8 @@ const FORMAT_A8B8G8R8: u64 = 0x1_0053_2120;
 
 /// Shows one frame: the `crop` (left, top, right, bottom; all zero for the whole surface) of
 /// `size` bytes of guest memory at `mem` holding a `width` x `height` surface with rows of `pitch`
-/// bytes, laid out as `layout` (an NvGraphicBuffer's layout field).
+/// bytes, laid out as `layout` (an NvGraphicBuffer's layout field). `transform` is the buffer
+/// transform the title queued it with: 0, or 2 to show it upside down.
 ///
 /// # Safety
 /// `mem` points to `size` readable bytes, `crop` to four i32.
@@ -184,7 +185,12 @@ pub unsafe extern "C" fn switch1_display_frame(
     block_height_log2: u32,
     format: u64,
     crop: *const i32,
+    transform: u32,
 ) {
+    if !matches!(transform, 0 | 2) {
+        fatal(format!("a frame queued with buffer transform {transform:#x} is not supported"));
+    }
+    let flip_v = transform == 2;
     if format != FORMAT_A8B8G8R8 {
         fatal(format!("frames in color format {format:#x} are not supported"));
     }
@@ -218,7 +224,7 @@ pub unsafe extern "C" fn switch1_display_frame(
         let shown = gpu::with_frame(mem as usize, area, |image| {
             pump(s);
             let size = s.size;
-            s.presenter.present_image(image, (area[0], area[1]), area[2], area[3], size)
+            s.presenter.present_image(image, (area[0], area[1]), area[2], area[3], size, flip_v)
         });
         if let Some(r) = shown {
             return r.unwrap_or_else(|e| fatal(e));
@@ -240,7 +246,8 @@ pub unsafe extern "C" fn switch1_display_frame(
     let out = cw * 4;
     d.pixels.resize(out * ch, 0);
     for (i, line) in d.pixels.chunks_exact_mut(out).enumerate() {
-        line.copy_from_slice(&rows[(y + i) * pitch as usize + x * 4..][..out]);
+        let from = if flip_v { ch - 1 - i } else { i };
+        line.copy_from_slice(&rows[(y + from) * pitch as usize + x * 4..][..out]);
     }
     let (width, height) = (cw as u32, ch as u32);
     if let Some(dir) = &d.shots {
@@ -255,7 +262,7 @@ pub unsafe extern "C" fn switch1_display_frame(
     if let Some(s) = d.screen.as_mut() {
         pump(s);
         let size = s.size;
-        s.presenter.present(&d.pixels, width, height, size).unwrap_or_else(|e| fatal(e));
+        s.presenter.present(&d.pixels, width, height, size, flip_v).unwrap_or_else(|e| fatal(e));
     }
 }
 

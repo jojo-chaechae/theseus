@@ -1547,12 +1547,6 @@ impl Renderer {
             }
             h = -h;
         }
-        // FlipY (bit 4 of 0x4eb) negates the position's Y (Eden's `y_negate`): a viewport with
-        // a negative height does the same.
-        if r[0x4eb] & 0x10 != 0 {
-            y += h;
-            h = -h;
-        }
         let reduce = if minus_one { 1.0 } else { 0.0 };
         let viewport = vk::Viewport {
             x,

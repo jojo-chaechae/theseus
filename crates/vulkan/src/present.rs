@@ -198,18 +198,19 @@ impl Presenter {
         Ok(self.upload.as_mut().unwrap())
     }
 
-    /// Shows one frame of RGBA8 pixels, `width * height * 4` bytes, row after row. A frame the
-    /// surface cannot take right now (minimised, being resized) is dropped.
-    pub fn present(&mut self, pixels: &[u8], width: u32, height: u32, window: (u32, u32)) -> Result<()> {
+    /// Shows one frame of RGBA8 pixels, `width * height * 4` bytes, row after row, upside down
+    /// with `flip_v`. A frame the surface cannot take right now (minimised, being resized) is
+    /// dropped.
+    pub fn present(&mut self, pixels: &[u8], width: u32, height: u32, window: (u32, u32), flip_v: bool) -> Result<()> {
         if pixels.len() as u64 != width as u64 * height as u64 * 4 {
             return Err(format!("frame of {} bytes for {width}x{height}", pixels.len()));
         }
-        self.show(Source::Pixels(pixels), width, height, window)
+        self.show(Source::Pixels(pixels), width, height, window, flip_v)
     }
 
     /// Shows `width` x `height` texels at (`x`, `y`) of `image`, a color image of four bytes per
     /// texel in GENERAL layout that earlier submissions to the queue wrote; its bytes are shown
-    /// as RGBA8. Returns once the image has been read.
+    /// as RGBA8, upside down with `flip_v`. Returns once the image has been read.
     pub fn present_image(
         &mut self,
         image: vk::Image,
@@ -217,13 +218,14 @@ impl Presenter {
         width: u32,
         height: u32,
         window: (u32, u32),
+        flip_v: bool,
     ) -> Result<()> {
-        self.show(Source::Image(image, x as i32, y as i32), width, height, window)?;
+        self.show(Source::Image(image, x as i32, y as i32), width, height, window, flip_v)?;
         // SAFETY: a valid fence.
         unsafe { self.gpu.device.wait_for_fences(&[self.fence], true, u64::MAX) }.map_err(vkerr("vkWaitForFences"))
     }
 
-    fn show(&mut self, source: Source, width: u32, height: u32, window: (u32, u32)) -> Result<()> {
+    fn show(&mut self, source: Source, width: u32, height: u32, window: (u32, u32), flip_v: bool) -> Result<()> {
         if window.0 == 0 || window.1 == 0 {
             return Ok(());
         }
@@ -374,10 +376,14 @@ impl Presenter {
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &[vk::ImageBlit::default()
                         .src_subresource(layers)
-                        .src_offsets([
-                            vk::Offset3D::default(),
-                            vk::Offset3D { x: width as i32, y: height as i32, z: 1 },
-                        ])
+                        .src_offsets(if flip_v {
+                            [
+                                vk::Offset3D { x: 0, y: height as i32, z: 0 },
+                                vk::Offset3D { x: width as i32, y: 0, z: 1 },
+                            ]
+                        } else {
+                            [vk::Offset3D::default(), vk::Offset3D { x: width as i32, y: height as i32, z: 1 }]
+                        })
                         .dst_subresource(layers)
                         .dst_offsets([vk::Offset3D { x, y, z: 0 }, vk::Offset3D { x: x + w, y: y + h, z: 1 }])],
                     vk::Filter::LINEAR,

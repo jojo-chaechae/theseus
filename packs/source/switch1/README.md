@@ -144,9 +144,13 @@ Depth copies go through the 2D engine as color formats (cf for Z24S8). The 2D en
 block height, size, address) when the high word of PixelsFromMemorySrcY0 (0x237) is written: the
 destination rectangle is 0x22c-0x22f, the 32.32 fixed-point steps 0x230-0x233 and the start
 0x234-0x237, with filter bit in 0x223; a negative step flips.
-The 3D engine's WindowOrigin register 0x4eb has FlipY in bit 4, which negates Y after the
-viewport transform (Eden's `y_negate`); the game sets it on every draw, so a Vulkan viewport
-with a negative height does the same.
+The 3D engine's WindowOrigin register 0x4eb has FlipY in bit 4, which only turns the front face
+over (see `front_face`); the viewport is not flipped by it. The game draws with GL's y-up
+matrices (the screen's Y scale is negative, an offscreen pass's positive: its targets hold
+their content upright), so its frames are upside down in memory, and vi's QueueBuffer carries
+transform 2 (flip vertically), which the display applies when it shows them. Showing frames
+as they are, with a viewport flipped to make them upright, left every offscreen target upside
+down.
 
 The game plays its movies through `nvhost-nvdec` into a 1920x1080 texture that a full-screen quad
 draws (the same program as the logo); with nvdec not run that texture stays zero, so the opening
@@ -161,7 +165,7 @@ size 21-26, type 27-29, BGRA 31; streams 0x700 + 4 i: stride bits 0-11, enable b
 divisor; per instance by 0x620 + i; end 0x7c0 + 2 i, inclusive), topology class, polygon mode
 (0x36b/0x36c), attachment formats and blending (per target 0x780 + 8 i when 0x4b9 is set, else
 0x4cf; enabled by 0x4d8 + i; write masks 0x680 + i, or 0x680 for all with 0x3e4). The rest is
-dynamic: viewport 0 (0x280 scale and translate, with Eden's flip by the surface clip height
+dynamic: viewport 0 (0x280 scale and translate, flipped by the surface clip height
 0x3fe when WindowOrigin 0x4eb puts the origin at the lower left, and depth halved when 0x35f
 says -1..1), scissor 0 (0x380), culling (0x646-0x648), depth (0x4b3, 0x4ba, 0x4c3), stencil
 (front 0x4e0-0x4e7; back 0x565-0x569 and 0x3d5-0x3d7), depth bias (0x370-0x372 by topology,
