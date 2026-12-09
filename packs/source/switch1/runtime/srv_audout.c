@@ -17,7 +17,7 @@ enum {
     NAME = 0x100,      // AudioOutDeviceName
     MAX_BUFFERS = 32,  // appended and not yet released
     TICK_NS = 2000000, // the playback thread's period
-    QUEUE_FRAMES = 1920, // frames kept queued in the sink (40 ms)
+    QUEUE_FRAMES = 5760, // frames kept queued in the sink (120 ms)
     CHUNK_FRAMES = 480,  // frames put at a time
 };
 

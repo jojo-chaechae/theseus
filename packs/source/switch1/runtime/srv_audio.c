@@ -32,7 +32,8 @@ enum {
     TEMP = 0x3f00,    // source samples of a voice in a frame
     UNUSED_MIX = 0x7fffffff,
     UNUSED_SPLITTER = -1,
-    QUEUE_FRAMES = 4, // frames kept queued in the sink
+    QUEUE_FRAMES = 24, // frames kept queued in the sink (120 ms: the device takes it in blocks, and the title
+                       // and this process are not scheduled at a fixed rate)
     FMT_PCM16 = 2,
     FMT_FLOAT = 5,
     FMT_ADPCM = 6,
