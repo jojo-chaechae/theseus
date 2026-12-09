@@ -1936,10 +1936,18 @@ impl<'o> T<'o> {
             }
             Op::F2F_reg | Op::F2F_cbuf | Op::F2F_imm => {
                 self.no_cc(insn, 47)?;
-                if bits(insn, 8, 2) != 2 || bits(insn, 10, 2) != 2 {
-                    return Err(self.err("F2F other than F32 to F32"));
+                let (dst_fmt, src_fmt) = (bits(insn, 8, 2), bits(insn, 10, 2));
+                if !matches!(dst_fmt, 1 | 2) || !matches!(src_fmt, 1 | 2) {
+                    return Err(self.err("F2F with a 64-bit float"));
                 }
-                let a = self.fsrc_b(op, insn)?;
+                let a = if src_fmt == 1 {
+                    // A half in the low or (bit 41) high 16 bits.
+                    let raw = self.src_b(op, insn, true)?;
+                    let (lo, hi) = self.half_pair(raw, 0);
+                    if bit(insn, 41) { hi } else { lo }
+                } else {
+                    self.fsrc_b(op, insn)?
+                };
                 let a = self.abs_neg(a, bit(insn, 49), bit(insn, 45));
                 let mut v = match bits(insn, 39, 4) & 0xb {
                     0 | 3 => a,
@@ -1952,7 +1960,12 @@ impl<'o> T<'o> {
                 if bit(insn, 50) {
                     v = self.saturate(v);
                 }
-                self.set_f(dest, v);
+                if dst_fmt == 1 {
+                    let zero = self.cf(0.0);
+                    self.half_store(dest, v, zero, 0);
+                } else {
+                    self.set_f(dest, v);
+                }
             }
             Op::LOP_reg | Op::LOP_cbuf | Op::LOP_imm | Op::LOP32I => {
                 let (inv_a, inv_b, lop) = if op == Op::LOP32I {
