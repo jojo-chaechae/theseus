@@ -24,10 +24,10 @@ enum {
 // Emitted by the builder; THESEUS_IMAGE overrides it, as in the core runtime.
 extern const char theseus_image_path[];
 
-static struct {
+typedef struct {
     int fd;
     uint64_t size;
-} romfs = {-1, 0};
+} RomFsFile; // a RomFS image the builder wrote next to the guest image
 
 void beside_image(char *out, size_t size, const char *name) {
     const char *img = getenv("THESEUS_IMAGE");
@@ -37,34 +37,48 @@ void beside_image(char *out, size_t size, const char *name) {
     snprintf(out, size, "%.*s%s%s", dir, img, slash ? "/" : "", name);
 }
 
-static void romfs_open(void) {
-    if (romfs.fd >= 0) return;
+// Opens `name` beside the image (once per file).
+static RomFsFile *romfs_open(const char *name, const char *what) {
+    static RomFsFile *files[8];
+    static char names[8][64];
+    for (int i = 0; i < 8 && files[i]; i++)
+        if (!strcmp(names[i], name)) return files[i];
     char path[4096];
-    beside_image(path, sizeof path, "romfs.bin");
-    romfs.fd = open(path, O_RDONLY | O_CLOEXEC);
+    beside_image(path, sizeof path, name);
+    RomFsFile *f = calloc(1, sizeof *f);
+    if (!f) rt_fatal("switch1: out of memory");
+    f->fd = open(path, O_RDONLY | O_CLOEXEC);
     struct stat st;
-    if (romfs.fd < 0 || fstat(romfs.fd, &st) != 0) rt_fatal("switch1: cannot open the RomFS %s: %s", path, strerror(errno));
-    romfs.size = (uint64_t)st.st_size;
+    if (f->fd < 0 || fstat(f->fd, &st) != 0) rt_fatal("switch1: cannot open %s %s: %s", what, path, strerror(errno));
+    f->size = (uint64_t)st.st_size;
+    for (int i = 0; i < 8; i++)
+        if (!files[i]) {
+            files[i] = f;
+            snprintf(names[i], sizeof names[i], "%s", name);
+            return f;
+        }
+    rt_fatal("switch1: too many RomFS images");
 }
 
 static void romfs_storage(SObj *self, Req *r) {
+    RomFsFile *romfs = self->state;
     switch (r->cmd) {
     case 0: { // Read(offset, size) -> B buffer
         uint64_t off = in_u64(r, 0), size = in_u64(r, 8);
         Buf b = buf_out(r, 0);
-        if (size > b.size || off > romfs.size || size > romfs.size - off) {
+        if (size > b.size || off > romfs->size || size > romfs->size - off) {
             r->rc = FS_OUT_OF_RANGE;
             return;
         }
         for (uint64_t done = 0; done < size;) {
-            ssize_t n = pread(romfs.fd, (void *)(b.addr + done), size - done, (off_t)(off + done));
+            ssize_t n = pread(romfs->fd, (void *)(b.addr + done), size - done, (off_t)(off + done));
             if (n <= 0) rt_fatal("switch1: reading the RomFS: %s", n ? strerror(errno) : "unexpected end");
             done += (uint64_t)n;
         }
         return;
     }
     case 4: // GetSize
-        out_u64(r, romfs.size);
+        out_u64(r, romfs->size);
         return;
     }
     unknown_cmd(self, r);
@@ -338,9 +352,14 @@ static void fsp_handle(SObj *self, Req *r) {
         open_save(r);
         return;
     case 200: // OpenDataStorageByCurrentProcess
-        romfs_open();
-        out_object(r, sobj_new("fs:IStorage(romfs)", romfs_storage, NULL));
+        out_object(r, sobj_new("fs:IStorage(romfs)", romfs_storage, romfs_open("romfs.bin", "the RomFS")));
         return;
+    case 202: { // OpenDataStorageByDataId(storage, data id): system data, from the firmware
+        char name[64];
+        snprintf(name, sizeof name, "sysdata-%016llx.bin", (unsigned long long)in_u64(r, 8));
+        out_object(r, sobj_new("fs:IStorage(system data)", romfs_storage, romfs_open(name, "system data (build with --firmware)")));
+        return;
+    }
     case 1005: // GetGlobalAccessLogMode: off
         out_u32(r, 0);
         return;

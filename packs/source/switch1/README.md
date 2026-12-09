@@ -102,8 +102,16 @@ for the d-pad, the arrows for the left stick. `THESEUS_HEADLESS=1` opens no wind
 `THESEUS_SCREENSHOT=<dir>` writes the frame on screen as `frame-<second>.png` each second it
 changed.
 
+Library applets (`srv_am.c`): the software keyboard (0x11) is created by `ILibraryAppletCreator`,
+takes the config storage (0x3d4 bytes, then the initial text) and replies with the name: the
+title's initial text, else `THESEUS_TEXT`, else a default. A title that asks to check the text
+gets it as interactive data and its verdict decides the reply. `fsp-srv` command 202 opens system
+data by id from `sysdata-<id>.bin` beside the image; the word filter archive is written by
+`build` (`src/sysdata.rs`), holding no words.
+
 The 3D engine issues draws (begin 0x586, end 0x585, indexed 0x5f8; an instanced begin adds an
-instance to the draw before) and takes constant buffer uploads (0x8e4-0x8f3 write at the address in
+instance to the draw before, which is issued when the next method that is not part of it arrives:
+the state it was made with, not the next draw's) and takes constant buffer uploads (0x8e4-0x8f3 write at the address in
 0x8e1/0x8e2 plus the offset in 0x8e3, bounded by the size in 0x8e0); other draw methods are fatal.
 A stage's constant buffer slot is bound by BindGroups (0x904 + 8 per stage: vertex, two
 tessellation stages, geometry, pixel; bit 0 valid, bits 4-8 the slot) to the buffer 0x8e0-0x8e2
@@ -175,7 +183,9 @@ mask and, in the register after it, depth.
 
 Branch targets are the branch's address + 8 + the signed 24-bit offset at bit 20, counted in
 words including scheduling words; a target that lands on a scheduling word is the instruction
-after it (Eden's `Location::Align`), also for BRX tables; SSY, PBK and PCNT push regardless of
+after it (Eden's `Location::Align`). A BRX adds its register to the unaligned address (the
+compiler's tables hold absolute code addresses and the offset cancels the branch's own address)
+and aligns the sum; SSY, PBK and PCNT push regardless of
 their predicate field. Attributes are byte addresses: position 0x70,
 generic `i` at 0x80 + 16i, instance and vertex IDs 0x2f8/0x2fc. Texture handles are words in the
 bindless constant buffer (slot in 0x982): TIC index bits 0-19, TSC index bits 20-31.

@@ -112,6 +112,21 @@ static SObj *dom_get(struct Domain *d, uint32_t id) {
     return d && id && (int)id <= d->n ? d->objs[id - 1] : NULL;
 }
 
+SObj *in_object(Req *r, int i) {
+    if (i >= (r->dom ? r->nin_obj : r->nmove)) rt_fatal("switch1: a request passes no object %d", i);
+    SObj *o;
+    pthread_mutex_lock(&klock);
+    if (r->dom) {
+        o = dom_get(r->dom, r->in_obj[i]);
+    } else {
+        KObj *k = handle_get(r->move_h[i]);
+        o = k && k->type == K_SESSION ? k->obj : NULL;
+    }
+    pthread_mutex_unlock(&klock);
+    if (!o) rt_fatal("switch1: a request passes an object that does not exist");
+    return o;
+}
+
 static uint32_t session_clone(KObj *s) {
     if (!s->dom) return session_new(s->obj);
     KObj *n = calloc(1, sizeof *n);
@@ -187,6 +202,7 @@ void svc_send_sync_request(ThCtx *c, uint64_t msg, uint32_t handle) {
     uint32_t *m = (uint32_t *)msg;
     Req r;
     memset(&r, 0, sizeof r);
+    r.dom = s->dom;
     uint32_t type = m[0] & 0xffff;
     int nx = (m[0] >> 16) & 15, na = (m[0] >> 20) & 15, nb = (m[0] >> 24) & 15, nw = (m[0] >> 28) & 15;
     uint32_t ndata = m[1] & 0x3ff, c_mode = (m[1] >> 10) & 15, c_off = (m[1] >> 20) & 0x7ff;

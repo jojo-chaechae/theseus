@@ -494,6 +494,7 @@ fn build(args: &[String]) -> Result<(), String> {
     };
     if pack == "switch1" {
         switch1_romfs(&a, &path, &work)?;
+        switch1::sysdata::write(&work).map_err(|e| e.to_string())?;
         switch1_fonts(&a, &work)?;
     }
     let meta = llvm::ModuleMeta {

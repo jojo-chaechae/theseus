@@ -12,6 +12,8 @@ Code taken or adapted from other projects, with its license and origin.
 | `packs/source/switch1/runtime/srv_audio.c` (voice, mix, channel resource and sink layouts; PCM16/ADPCM decode; mix order) | Eden (same commit), `src/audio_core/` (`voice_info.h`, `mix_info.h`, `voice_channel_resource.h`, `sink_info_base.h`, `renderer/command/`, `decode.cpp`) | GPL-2.0-or-later | Parameter structure layouts, feature gates by revision, sample decoding and the order mixes are rendered in |
 | `packs/source/switch1/rt/Cargo.toml` (dependency `astc-decode` 0.3.1, from crates.io, not copied) | wwylele/astc-decode | Apache-2.0 | ASTC LDR block decoding on upload; the host GPU has no ASTC |
 | `packs/source/switch1/rt/src/gpu.rs` (2D blit) | Eden (same commit), `src/video_core/engines/fermi_2d.cpp`, `fermi_2d.h` | GPL-2.0-or-later | Register layout and rectangle computation of the 2D engine's blit |
+| `packs/source/switch1/runtime/srv_am.c` (library applets) | Eden (same commit), `src/core/hle/service/am/frontend/applet_software_keyboard.cpp`, `applet_software_keyboard_types.h` | GPL-2.0-or-later | Software keyboard config layouts, the initial text, the reply and text check flow |
+| `packs/source/switch1/src/sysdata.rs` | Eden (same commit), `src/core/file_sys/system_archive/ng_word.cpp` | GPL-2.0-or-later | The word filter archive's file names and an empty word list |
 
 ## License compatibility
 

@@ -688,7 +688,9 @@ impl<'o> T<'o> {
                     return Err(self.err("conditional BRX"));
                 }
                 let r = self.reg8(insn);
-                let base = self.cu(target);
+                // The register is added to the raw offset; only the sum is aligned.
+                let raw = (self.at as i32 + 8 + sext(bits(insn, 20, 24), 24)) as u32;
+                let base = self.cu(raw);
                 let t = self.m.op(OP_I_ADD, self.u, &[r, base]);
                 // A target on a scheduling word is the instruction after it.
                 let (mask, zero, eight) = (self.cu(31), self.cu(0), self.cu(8));

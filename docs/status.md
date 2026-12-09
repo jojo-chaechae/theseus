@@ -64,7 +64,9 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   memory. Textures (2D, array, cube; the common color formats, BC1-BC7, ASTC LDR decoded on the CPU) are made from guest
   memory or, over a render target, use its image; global memory reads (LDG) go through storage
   buffers; the 2D engine's blits run on the GPU. The reference game's title logo and its text
-  render; its movies (nvdec) are the first thing missing.
+  render, as do the file select and difficulty screens, and the name entry (a software keyboard
+  applet that answers at once). Text drawn through an offscreen target comes out upside down;
+  its movies (nvdec) and compute dispatches are missing.
 - Function discovery: entry, symbols, call targets to a fixed point; branches to other function
   starts are tail calls, fall-through into another function is a tail call.
 - Jump tables: a forward dataflow over each function's discovered code evaluates `br` targets for

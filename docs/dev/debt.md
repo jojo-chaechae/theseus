@@ -142,6 +142,12 @@ AnyPS5's `TechnicalDebt.md`.
   are accepted and dropped; the only launch parameter is the preselected user, a fixed user ID
   shared with the account service; the language is en-US; the pseudo device ID is fixed
   ([srv_am.c](../../packs/source/switch1/runtime/srv_am.c)). [correctness]
+- Library applets: only the software keyboard (0x11), in the foreground. It never shows a
+  keyboard: it answers at once with the text the title started with, else `THESEUS_TEXT`, else a
+  fixed default; no other applet can be created. The word filter archive (0x0100000000000823)
+  is made by the builder with a list holding no words, so no name is ever rejected
+  ([srv_am.c](../../packs/source/switch1/runtime/srv_am.c),
+  [sysdata.rs](../../packs/source/switch1/src/sysdata.rs)). [correctness]
 - `apm` reports handheld mode and stores configurations without effect; `aoc:u` reports no
   add-on content; `pctl` reports no restrictions; `lm` prints only the text of log packets.
   [correctness]

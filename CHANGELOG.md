@@ -14,6 +14,12 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   writes `romfs.bin` (the title's RomFS with the update's BKTR patch applied) and, with
   `--firmware <dir>`, `fonts.bin` (the shared fonts from the console's system archives) to the
   work folder. `THESEUS_TRACE_NV=1` prints every GPU driver ioctl.
+- `switch1` library applets: the software keyboard (`am` creates it, takes its config, answers
+  with `THESEUS_TEXT` or a default name and runs the title's text check) and `fsp-srv`
+  `OpenDataStorageByDataId`; `build` writes the word filter system archive
+  (`sysdata-<data id>.bin`) without the firmware. Shader branch tables (BRX) added their
+  register to an already aligned target, so every dispatched block was skipped; instanced draws
+  were issued with the next draw's state. Menu text now renders in full.
 - `switch1` `hid`: scripted button presses (`THESEUS_INPUT="<seconds>:<button>[+<button>] ..."`),
   vibration devices (info, values, the active device list, mounted), and the style set event is
   signalled for a controller connected before the title asked for it, so titles see player 1.

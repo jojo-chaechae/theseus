@@ -177,6 +177,7 @@ typedef struct Req {
     int nout_copy, nout_move;
     SObj *out_obj[8];
     int nout_obj;
+    struct Domain *dom; // the session's domain, if it has one
 } Req;
 
 typedef void (*Handler)(SObj *self, Req *r);
@@ -199,6 +200,7 @@ void *out_reserve(Req *r, uint32_t size); // zeroed, 4-byte aligned in the paylo
 void out_u32(Req *r, uint32_t v);
 void out_u64(Req *r, uint64_t v);
 void out_object(Req *r, SObj *o);
+SObj *in_object(Req *r, int i); // the i-th object the request passes (a domain id or a session)
 void out_copy_handle(Req *r, uint32_t h);
 void out_move_handle(Req *r, uint32_t h);
 // The buffer a "auto select" parameter uses: the A/B buffer if it has a size, else X/C.

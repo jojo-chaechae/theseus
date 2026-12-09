@@ -603,6 +603,11 @@ impl State {
         if m as usize >= NREGS {
             fatal(format!("method {m:#x} of class {cls:#x}"));
         }
+        // An instanced draw is issued when it is complete, with the state it was made with: the
+        // first method that is not part of it (the next draw's state) ends it.
+        if cls == CLASS_3D && self.draw.instanced && !matches!(m, 0x585 | 0x586 | 0x5f8) {
+            self.flush_instanced(sub);
+        }
         self.regs[sub][m as usize] = v;
         if self.trace > 1 {
             eprintln!("[gpu] {cls:x}.{m:x} = {v:#x}");
