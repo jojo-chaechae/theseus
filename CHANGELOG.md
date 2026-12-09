@@ -37,6 +37,17 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   bound per stage (0x904 + 8 per stage), vertices and indices copied into stream buffers. Draws
   whose programs sample textures are skipped until textures are bound. Shader vertex and
   instance IDs count from the draw's base (DrawParameters).
+- `switch1` textures and more draws: texture and sampler headers bind 2D, array and cube textures
+  (the common color formats and BC1-BC7) from guest memory, or a render target's image when one
+  is there; the 2D engine's blits (dynamic resolution, depth copies, the final blit to the
+  1920x1080 framebuffer); LDG through storage buffers found in constant buffer 0; viewport
+  FlipY; branch targets that land on a scheduling word; vi's crop. The reference game's title
+  screen logo and text render. Frames reach the window without a CPU read-back.
+  `THESEUS_DUMP_DRAWS=<dir>:<first>-<last>` writes the colour targets after those draws as PNG
+  (`THESEUS_DUMP_AREA=<w>x<h>` and `THESEUS_DUMP_PROG=<vertex program offset>` narrow it);
+  `THESEUS_TRACE_GPU=1` also prints each draw's viewport, state and textures. Dumped shader
+  files carry the program's offset in their names; `cargo run -p theseus-switch1-gpu --example
+  dis -- <file>` lists a program's decoded instructions.
 - `switch1` display: the frame vi puts on screen is shown in a window (SDL3) through Vulkan,
   deswizzled from block-linear or pitch-linear memory and scaled to fit; the keyboard stands in
   for player 1 (X/Z/S/A for A/B/X/Y, Q/W/1/2 for L/R/ZL/ZR, Return/Backspace for plus/minus,

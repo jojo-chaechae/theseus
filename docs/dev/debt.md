@@ -158,8 +158,8 @@ AnyPS5's `TechnicalDebt.md`.
 - GPU: only what the CPU reads back runs: channel semaphores, 3D/compute report semaphores
   (counters report 0), inline-to-memory uploads to pitch-linear memory, pitch-linear copies and
   3D macros, clears of whole color targets (a clear of some channels or of a layer is fatal) and
-  draws (below); compute dispatches, 2D blits and every
-  other engine method only set registers; firmware call 4 only sets scratch register 0; copies with a block-linear side are
+  draws (below); compute dispatches and every
+  other engine method only set registers (2D blits run, below); firmware call 4 only sets scratch register 0; copies with a block-linear side are
   dropped; syncpoint methods in command lists are ignored (the submission's fence flags count);
   an acquire that memory does not satisfy yet is fatal
   ([gpu.rs](../../packs/source/switch1/rt/src/gpu.rs)). [silent-stub]
@@ -178,13 +178,29 @@ AnyPS5's `TechnicalDebt.md`.
   shows it, and depth buffers never; a target overlapping another of a different size or format
   replaces it. Layered and multisampled targets are fatal
   ([render.rs](../../packs/source/switch1/rt/src/render.rs)). [correctness]
-- Draws: those whose programs sample textures are skipped. Only viewport and scissor 0 are used;
+- Draws: only viewport and scissor 0 are used;
   vertex attributes of a disabled stream read zeros; vertex and instance IDs count from the
   draw's base; a restart index other than all ones is rewritten, so an index of all ones that is
   not the restart index restarts too. Tessellation, geometry and VertexA programs, the alpha test,
   logic operations, depth bounds, instance divisors other than 1, a non-identity render target
   map or viewport swizzle, quads and line loops are fatal
   ([render.rs](../../packs/source/switch1/rt/src/render.rs)). [silent-stub]
+- Textures: a texture is read from guest memory and compared (hash) once per submission, never
+  evicted, and written by the CPU only between submissions is noticed; formats, kinds (1D, 3D,
+  buffer), base layers and depth comparison against a texture no target holds that the host
+  cannot sample as the guest says are fatal; a texture over part of a depth buffer is fatal
+  ([render.rs](../../packs/source/switch1/rt/src/render.rs),
+  [textures.rs](../../packs/source/switch1/rt/src/textures.rs)). [correctness]
+- 2D blits (Fermi, class 0x902d) run as `vkCmdBlitImage` between render targets (or between a
+  target and guest memory the CPU wrote) with the engine's filter; rotations, color keys, patterns
+  and chroma formats are fatal ([gpu.rs](../../packs/source/switch1/rt/src/gpu.rs)). [correctness]
+- Shader global memory: LDG finds its storage buffers only from descriptors in constant buffer 0
+  at 0x100-0x700 (NVN's layout); STG and atomics are not translated; reads past the end of a
+  buffer return 0 ([translate.rs](../../packs/source/switch1/gpu/src/shader/translate.rs)).
+  [correctness]
+- Shader translation: IADD.CC with .X, SHR.X, ISET.X, I2F and F2I other than 32-bit float
+  operands are errors naming the instruction
+  ([translate.rs](../../packs/source/switch1/gpu/src/shader/translate.rs)). [correctness]
 - Draws copy their constant buffers, vertices and indices from guest memory into a stream buffer
   each time (a copy is reused within a submission until the GPU writes over its source), and
   re-read and compare each program's code to find its translation
@@ -192,7 +208,8 @@ AnyPS5's `TechnicalDebt.md`.
 - Rendering: targets stay in the GENERAL layout and every operation waits for all before it with
   a full memory barrier; read-backs stall until the GPU is idle and swizzle on the CPU
   ([render.rs](../../packs/source/switch1/rt/src/render.rs)). [perf]
-- `nvhost-nvdec` and `nvhost-vic`: command buffers are not run (no video decoding or composition):
+- `nvhost-nvdec` and `nvhost-vic`: command buffers are not run (no video decoding or composition;
+  the reference game's title backdrop is a movie, so it stays black):
   output frames keep what they held, the syncpoints move at once; buffer pinning hands out 32-bit
   addresses that are never reused ([srv_nvdrv.c](../../packs/source/switch1/runtime/srv_nvdrv.c)).
   [silent-stub]

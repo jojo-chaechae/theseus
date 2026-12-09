@@ -33,6 +33,7 @@ typedef struct {
         int state, has_buffer;
         uint8_t buffer[GRAPHIC_BUFFER];
         uint64_t frame;
+        int32_t crop[4]; // left, top, right, bottom as queued; all zero for the whole buffer
     } slots[SLOTS];
     int queue[SLOTS], nqueue; // queued slots, oldest first
     uint64_t frames;
@@ -71,8 +72,9 @@ enum {
     GB_SIZE = 37,
 };
 
-// Shows a graphic buffer's surface; the slot stays SHOWN, so the title leaves it alone meanwhile.
-static void show(const uint8_t *gb) {
+// Shows the `crop` of a graphic buffer's surface; the slot stays SHOWN, so the title leaves it
+// alone meanwhile.
+static void show(const uint8_t *gb, const int32_t crop[4]) {
     uint32_t w[GRAPHIC_BUFFER / 4];
     memcpy(w, gb, sizeof w);
     uint64_t format, size;
@@ -82,7 +84,7 @@ static void show(const uint8_t *gb) {
         rt_fatal("switch1: vi: a queued buffer's surface (nvmap %#x, offset %#x, %#x bytes) is not in its memory",
                  w[GB_NVMAP], w[GB_OFFSET], w[GB_SIZE]);
     switch1_display_frame((const void *)(uintptr_t)(base + w[GB_OFFSET]), w[GB_SIZE], w[GB_WIDTH], w[GB_HEIGHT],
-                          w[GB_PITCH], w[GB_LAYOUT], w[GB_BLOCK_HEIGHT_LOG2], format);
+                          w[GB_PITCH], w[GB_LAYOUT], w[GB_BLOCK_HEIGHT_LOG2], format, crop);
 }
 
 static void *display_thread(void *arg) {
@@ -92,6 +94,7 @@ static void *display_thread(void *arg) {
     int shown_layer = -1;
     for (;;) {
         uint8_t frame[GRAPHIC_BUFFER];
+        int32_t crop[4];
         int have_frame = 0;
         next.tv_nsec += 16666667;
         if (next.tv_nsec >= 1000000000) {
@@ -109,11 +112,12 @@ static void *display_thread(void *arg) {
             if (shown_layer < 0) shown_layer = i;
             if (shown_layer != i) rt_fatal("switch1: vi: a second layer shows frames; composing layers is not implemented");
             memcpy(frame, l->slots[l->queue[0]].buffer, GRAPHIC_BUFFER);
+            memcpy(crop, l->slots[l->queue[0]].crop, sizeof crop);
             have_frame = 1;
             memmove(l->queue, l->queue + 1, (size_t)--l->nqueue * sizeof l->queue[0]);
         }
         pthread_mutex_unlock(&vi.lock);
-        if (have_frame) show(frame);
+        if (have_frame) show(frame, crop);
         else switch1_display_poll();
         pthread_mutex_lock(&klock);
         if (vi.vsync) event_signal(vi.vsync);
@@ -269,10 +273,11 @@ static int32_t transact(Layer *l, uint32_t code, In *in, Out *o) {
         no_fence(o);
         return ST_OK;
     }
-    case 7: { // QueueBuffer(slot, flattened input: timestamp ... fence) -> output
+    case 7: { // QueueBuffer(slot, flattened input: timestamp, auto timestamp, crop at 12, ... fence)
         uint32_t s = rd32(in);
-        rd_flat(in, 84);
+        const uint8_t *input = rd_flat(in, 84);
         if (s >= SLOTS || l->slots[s].state != SLOT_DEQUEUED) return ST_BAD_VALUE;
+        memcpy(l->slots[s].crop, input + 12, sizeof l->slots[s].crop);
         l->slots[s].state = SLOT_QUEUED;
         l->slots[s].frame = ++l->frames;
         l->queue[l->nqueue++] = (int)s;

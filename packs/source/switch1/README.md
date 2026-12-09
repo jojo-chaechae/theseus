@@ -106,8 +106,9 @@ A stage's constant buffer slot is bound by BindGroups (0x904 + 8 per stage: vert
 tessellation stages, geometry, pixel; bit 0 valid, bits 4-8 the slot) to the buffer 0x8e0-0x8e2
 select. NVN binds them with their largest size (64 KiB), past the end of the memory behind
 them.
-`THESEUS_DUMP_SHADERS=<dir>` writes each new program a draw uses as `<stage>-<hash>.bin` (stage 0
-VertexA ... 5 Fragment; local data, never committed).
+`THESEUS_DUMP_SHADERS=<dir>` writes each new program a draw uses as `<stage>-<offset>-<hash>.bin`
+(stage 0 VertexA ... 5 Fragment, the offset from 0x582; local data, never committed).
+`cargo run --release -p theseus-switch1-gpu --example dis -- <file>` lists its instructions.
 
 Rendering (`rt/src/render.rs`) happens on the host's Vulkan 1.3 device, picked by preference for
 a discrete GPU or by `THESEUS_GPU=<part of its name>`. A render target (0x200 + 0x10 per target:
@@ -119,7 +120,28 @@ with ClearColor (0x360-0x363), ClearDepth (0x364) and ClearStencil (0x368), insi
 ClearControl (0x43e) bit 8 says so. When vi shows a frame, an image the GPU rendered to over its
 memory is copied back and swizzled into it. The reference game renders its scene into a
 B10G11R11 float target with a Z24S8 depth buffer and changes the size of both as it goes
-(1024x576 to 1280x720).
+(1024x576 to 1280x720: dynamic resolution; the passes after the scene blit it up to a
+1280x720 target, and the last blit goes to the 1920x1080 framebuffer vi presents, of which the
+title shows the top left 1280x720, the crop in the buffer's parcel).
+
+Textures: the 3D engine holds the header pool (TIC, 0x55d/0x55e address, 32-byte entries) and the
+sampler pool (TSC, 0x557/0x558); a program's texture handles are words of the bindless constant
+buffer (slot in 0x982). A texture whose memory a render target covers samples the target's image
+(the game samples its own passes, including a 1280x720 target through a 640x360 header).
+Depth copies go through the 2D engine as color formats (cf for Z24S8). The 2D engine (class
+0x902d) copies a rectangle between two surfaces (destination 0x80, source 0x8c: format, layout,
+block height, size, address) when the high word of PixelsFromMemorySrcY0 (0x237) is written: the
+destination rectangle is 0x22c-0x22f, the 32.32 fixed-point steps 0x230-0x233 and the start
+0x234-0x237, with filter bit in 0x223; a negative step flips.
+The 3D engine's WindowOrigin register 0x4eb has FlipY in bit 4, which negates Y after the
+viewport transform (Eden's `y_negate`); the game sets it on every draw, so a Vulkan viewport
+with a negative height does the same.
+
+The game plays its movies through `nvhost-nvdec` into a 1920x1080 texture that a full-screen quad
+draws (the same program as the logo); with nvdec not run that texture stays zero, so the opening
+and the title screen's backdrop are black. The logo draws as a quad of 728x364 (the 1092x546 BC4 texture at two thirds) offset
+from the centre by (-234, 132) in the sprite's own matrix: that is the game's layout, not an
+error.
 
 A draw (`rt/src/render.rs`, `rt/src/pipeline.rs`) runs VertexB (0x811) and, if 0x850 bit 0 is
 set, the pixel program (0x851) in a pipeline keyed by what Vulkan 1.3 cannot set while recording:
@@ -148,14 +170,19 @@ unused, constant, perspective, screen linear); the render targets written are th
 registers per enabled target (a disabled component still takes its register), then the sample
 mask and, in the register after it, depth.
 
-Branch targets are the branch's address + 8 + the signed 24-bit offset at bit 20; SSY, PBK and
-PCNT push regardless of their predicate field. Attributes are byte addresses: position 0x70,
+Branch targets are the branch's address + 8 + the signed 24-bit offset at bit 20, counted in
+words including scheduling words; a target that lands on a scheduling word is the instruction
+after it (Eden's `Location::Align`), also for BRX tables; SSY, PBK and PCNT push regardless of
+their predicate field. Attributes are byte addresses: position 0x70,
 generic `i` at 0x80 + 16i, instance and vertex IDs 0x2f8/0x2fc. Texture handles are words in the
 bindless constant buffer (slot in 0x982): TIC index bits 0-19, TSC index bits 20-31.
 
 `gpu/src/shader/translate.rs` turns a program into SPIR-V 1.3 for Vulkan: constant buffers are
-storage buffers at bindings 0-17, textures combined image samplers from binding 18, generic
-attributes and render targets at their own locations.
+storage buffers at bindings 0-17, textures combined image samplers from binding 18 (at most 32),
+storage buffers for global memory from 50 (at most 16), generic attributes and render targets at
+their own locations. NVN keeps the descriptors of the buffers a program reads with LDG in
+constant buffer 0 at 0x100-0x700 (address low, address high, size; the title's text pass reads
+its glyph records that way), and the translator dispatches each LDG over those by address.
 
 A queued buffer is an NvGraphicBuffer, 0x16c bytes the title passes once per slot with
 SetPreallocatedBuffer (transaction 14). As u32 words: 0 magic `GBFR`, 1 width, 2 height, 3 stride

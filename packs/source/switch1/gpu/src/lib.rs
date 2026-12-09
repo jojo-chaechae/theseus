@@ -5,3 +5,4 @@
 pub mod mme;
 pub mod shader;
 pub mod surface;
+pub mod texture;

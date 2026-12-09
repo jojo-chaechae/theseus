@@ -33,6 +33,10 @@ pub struct Gpu {
     pub name: String,
     /// The optional core features turned on.
     pub features: vk::PhysicalDeviceFeatures,
+    /// Samplers can mirror once and clamp to the edge (Vulkan 1.2's samplerMirrorClampToEdge).
+    pub mirror_clamp_to_edge: bool,
+    /// The most anisotropy a sampler may ask for.
+    pub max_anisotropy: f32,
 }
 
 impl Gpu {
@@ -123,19 +127,43 @@ impl Gpu {
             image_cube_array: have.image_cube_array,
             ..Default::default()
         };
+        let mirror_clamp_to_edge = {
+            let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut v12);
+            // SAFETY: valid physical device and query chain.
+            unsafe { instance.get_physical_device_features2(physical, &mut f2) };
+            v12.sampler_mirror_clamp_to_edge != 0
+        };
+        // SAFETY: valid physical device.
+        let max_anisotropy = unsafe { instance.get_physical_device_properties(physical) }.limits.max_sampler_anisotropy;
         let mut v11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default().sampler_mirror_clamp_to_edge(mirror_clamp_to_edge);
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
         let dinfo = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qinfo)
             .enabled_extension_names(&dext)
             .enabled_features(&features)
             .push_next(&mut v11)
+            .push_next(&mut v12)
             .push_next(&mut v13);
         // SAFETY: valid create info.
         let device = unsafe { instance.create_device(physical, &dinfo, None) }.map_err(vkerr("vkCreateDevice"))?;
         // SAFETY: the queue the device was made with.
         let queue = Mutex::new(unsafe { device.get_device_queue(family, 0) });
-        Ok(Gpu { _entry: entry, instance, physical, device, queue, family, surface_fn, swapchain, name, features })
+        Ok(Gpu {
+            _entry: entry,
+            instance,
+            physical,
+            device,
+            queue,
+            family,
+            surface_fn,
+            swapchain,
+            name,
+            features,
+            mirror_clamp_to_edge,
+            max_anisotropy,
+        })
     }
 
     /// The instance's raw handle, for making a window's surface on it.
@@ -239,7 +267,34 @@ impl Drop for Buffer {
     }
 }
 
-/// A 2D image in device-local memory, with a view of all of it.
+/// What an [`Image`] is made as.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageInfo {
+    pub format: vk::Format,
+    pub aspect: vk::ImageAspectFlags,
+    pub width: u32,
+    pub height: u32,
+    pub levels: u32,
+    pub layers: u32,
+    pub usage: vk::ImageUsageFlags,
+    /// MUTABLE_FORMAT, CUBE_COMPATIBLE, ...
+    pub flags: vk::ImageCreateFlags,
+}
+
+/// A view of part of an [`Image`]: type, format, swizzle, aspect, first level and count, first
+/// layer and count.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct View {
+    pub ty: vk::ImageViewType,
+    pub format: vk::Format,
+    pub swizzle: [vk::ComponentSwizzle; 4],
+    pub aspect: vk::ImageAspectFlags,
+    pub levels: (u32, u32),
+    pub layers: (u32, u32),
+}
+
+/// A 2D image (with levels and layers) in device-local memory, with a view of its first level
+/// and layer, and other views made on demand.
 pub struct Image {
     gpu: Arc<Gpu>,
     pub image: vk::Image,
@@ -249,9 +304,13 @@ pub struct Image {
     pub aspect: vk::ImageAspectFlags,
     pub width: u32,
     pub height: u32,
+    pub levels: u32,
+    pub layers: u32,
+    views: Vec<(View, vk::ImageView)>,
 }
 
 impl Image {
+    /// A 2D image of one level and layer.
     pub fn new(
         gpu: &Arc<Gpu>,
         format: vk::Format,
@@ -260,20 +319,26 @@ impl Image {
         height: u32,
         usage: vk::ImageUsageFlags,
     ) -> Result<Image> {
+        let flags = vk::ImageCreateFlags::empty();
+        Image::with(gpu, &ImageInfo { format, aspect, width, height, levels: 1, layers: 1, usage, flags })
+    }
+
+    pub fn with(gpu: &Arc<Gpu>, i: &ImageInfo) -> Result<Image> {
         let d = &gpu.device;
         // SAFETY: valid device and create infos.
         unsafe {
             let image = d
                 .create_image(
                     &vk::ImageCreateInfo::default()
+                        .flags(i.flags)
                         .image_type(vk::ImageType::TYPE_2D)
-                        .format(format)
-                        .extent(vk::Extent3D { width, height, depth: 1 })
-                        .mip_levels(1)
-                        .array_layers(1)
+                        .format(i.format)
+                        .extent(vk::Extent3D { width: i.width, height: i.height, depth: 1 })
+                        .mip_levels(i.levels)
+                        .array_layers(i.layers)
                         .samples(vk::SampleCountFlags::TYPE_1)
                         .tiling(vk::ImageTiling::OPTIMAL)
-                        .usage(usage),
+                        .usage(i.usage),
                     None,
                 )
                 .map_err(vkerr("vkCreateImage"))?;
@@ -281,16 +346,29 @@ impl Image {
             let memory = gpu
                 .allocate(req, vk::MemoryPropertyFlags::DEVICE_LOCAL)
                 .inspect_err(|_| d.destroy_image(image, None))?;
-            let mut img =
-                Image { gpu: gpu.clone(), image, view: vk::ImageView::null(), memory, format, aspect, width, height };
+            let mut img = Image {
+                gpu: gpu.clone(),
+                image,
+                view: vk::ImageView::null(),
+                memory,
+                format: i.format,
+                aspect: i.aspect,
+                width: i.width,
+                height: i.height,
+                levels: i.levels,
+                layers: i.layers,
+                views: vec![],
+            };
             d.bind_image_memory(image, memory, 0).map_err(vkerr("vkBindImageMemory"))?;
             img.view = d
                 .create_image_view(
                     &vk::ImageViewCreateInfo::default()
                         .image(image)
                         .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(format)
-                        .subresource_range(img.range()),
+                        .format(i.format)
+                        .subresource_range(
+                            vk::ImageSubresourceRange::default().aspect_mask(i.aspect).level_count(1).layer_count(1),
+                        ),
                     None,
                 )
                 .map_err(vkerr("vkCreateImageView"))?;
@@ -300,7 +378,32 @@ impl Image {
 
     /// All of the image.
     pub fn range(&self) -> vk::ImageSubresourceRange {
-        vk::ImageSubresourceRange::default().aspect_mask(self.aspect).level_count(1).layer_count(1)
+        vk::ImageSubresourceRange::default().aspect_mask(self.aspect).level_count(self.levels).layer_count(self.layers)
+    }
+
+    /// The view `v`, made if it was not; it lives as long as the image.
+    pub fn view_of(&mut self, v: &View) -> Result<vk::ImageView> {
+        if let Some(&(_, view)) = self.views.iter().find(|(k, _)| k == v) {
+            return Ok(view);
+        }
+        let [r, g, b, a] = v.swizzle;
+        let info = vk::ImageViewCreateInfo::default()
+            .image(self.image)
+            .view_type(v.ty)
+            .format(v.format)
+            .components(vk::ComponentMapping { r, g, b, a })
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(v.aspect)
+                    .base_mip_level(v.levels.0)
+                    .level_count(v.levels.1)
+                    .base_array_layer(v.layers.0)
+                    .layer_count(v.layers.1),
+            );
+        // SAFETY: valid device and image.
+        let view = unsafe { self.gpu.device.create_image_view(&info, None) }.map_err(vkerr("vkCreateImageView"))?;
+        self.views.push((*v, view));
+        Ok(view)
     }
 }
 
@@ -308,6 +411,9 @@ impl Drop for Image {
     fn drop(&mut self) {
         // SAFETY: the owner made sure the GPU is done with it; a null view is ignored.
         unsafe {
+            for &(_, v) in &self.views {
+                self.gpu.device.destroy_image_view(v, None);
+            }
             self.gpu.device.destroy_image_view(self.view, None);
             self.gpu.device.destroy_image(self.image, None);
             self.gpu.device.free_memory(self.memory, None);

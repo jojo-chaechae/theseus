@@ -92,8 +92,12 @@ pub struct Texture {
 }
 
 /// Constant buffers are bound at bindings 0-17 of the program's set (storage buffers of
-/// 32-bit words), textures after them.
+/// 32-bit words), textures after them, then the storage buffers global memory is read through.
 pub const CBUFS: u32 = 18;
+/// Texture bindings, from `CBUFS`.
+pub const TEXTURES: u32 = 32;
+/// Storage buffer bindings, from `CBUFS + TEXTURES`.
+pub const STORAGE: u32 = 16;
 
 /// A translated program.
 #[derive(Clone, Debug)]
@@ -102,6 +106,10 @@ pub struct Shader {
     /// The constant buffers it reads (bit n: buffer n).
     pub cbufs: u32,
     pub textures: Vec<Texture>,
+    /// Global memory reads go to the storage buffers whose descriptors (address low and high
+    /// words, size in bytes) are at these byte offsets of constant buffer 0, as NVN places them.
+    /// Buffer `j` is bound at `CBUFS + TEXTURES + j`.
+    pub storage: Vec<u32>,
     /// Generic attributes read (bit n: location n).
     pub inputs: u32,
     /// Vertex programs: generic attributes written; fragment programs: render targets written.

@@ -48,11 +48,12 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   The title's RomFS (update applied) and the shared fonts are extracted at build time. Anything
   else is fatal with the SVC's, service's or command's name. GPU command lists run for what the
   CPU reads back (semaphores, reports, inline uploads, linear copies), clears and draws that
-  sample no textures; video is not decoded and no sound played. Frames vi puts on screen are shown in a window through Vulkan
-  (or written as PNG screenshots), and the keyboard is player 1's controller. Lifted, the
-  reference game runs past its startup: it presents frames (about 20 a second, all black since
-  nothing is drawn) and plays its intro movies without a fatal error for at least five minutes.
-  It sees player 1's controller and reacts to scripted presses (`THESEUS_INPUT`).
+  sample textures, 2D blits; video is not decoded and no sound played. Frames vi puts on screen
+  are shown in a window through Vulkan (or written as PNG screenshots), and the keyboard is
+  player 1's controller. Lifted, the reference game runs past its startup and shows its title
+  screen logo about 85 seconds in (the movie behind it is not decoded, so the backdrop is
+  black), without a fatal error for at least two minutes. It sees player 1's controller and
+  reacts to scripted presses (`THESEUS_INPUT`).
 - `switch1` graphics (started): Maxwell shader programs translate to SPIR-V
   ([gpu/src/shader](../packs/source/switch1/gpu/src/shader/mod.rs)); the 16 programs the reference
   game's intro draws with all translate and pass `spirv-val`. Clears and draws run on the host
@@ -60,8 +61,10 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   buffers; a frame vi shows is first written back from its image if the GPU rendered to it.
   Draws build pipelines from the 3D state (vertex input, blending, depth and stencil, raster
   state, viewport and scissor 0) with constant buffers, vertices and indices copied from guest
-  memory. Textures are not bound yet, so draws that sample them are skipped; in the reference
-  game that is all but a few, and frames stay black.
+  memory. Textures (2D, array, cube; the common color formats, BC1-BC7) are made from guest
+  memory or, over a render target, use its image; global memory reads (LDG) go through storage
+  buffers; the 2D engine's blits run on the GPU. The reference game's title logo and its text
+  render; its movies (nvdec) are the first thing missing.
 - Function discovery: entry, symbols, call targets to a fixed point; branches to other function
   starts are tail calls, fall-through into another function is a tail call.
 - Jump tables: a forward dataflow over each function's discovered code evaluates `br` targets for

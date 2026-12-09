@@ -49,6 +49,14 @@ pub fn flush(host: usize, size: usize) {
     }
 }
 
+/// Runs `f` with the image (see [`Renderer::frame`]) holding `area` of the frame at host address
+/// `host`, if the GPU has it and memory does not. The image lives until `f` returns.
+pub fn with_frame<R>(host: usize, area: [u32; 4], f: impl FnOnce(vulkan::ash::vk::Image) -> R) -> Option<R> {
+    let mut r = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    let image = r.as_mut()?.frame(host, area)?;
+    Some(f(image))
+}
+
 const CLASS_2D: u32 = 0x902d;
 const CLASS_INLINE: u32 = 0xa140; // inline-to-memory
 const CLASS_DMA: u32 = 0xb0b5; // copy engine
@@ -389,6 +397,51 @@ impl State {
         Some(Surface { va, width, height: rt[3], format, depth: false, layout })
     }
 
+    /// A 2D engine surface at register `b` (destination 0x80, source 0x8c): format, layout (1
+    /// pitch), block size, depth, layer, pitch, width, height, address.
+    fn surface_2d(&self, sub: usize, b: usize) -> Surface {
+        let s = &self.regs[sub][b..b + 10];
+        if s[3] > 1 || s[4] != 0 {
+            fatal(format!("a 2D surface of depth {} or at layer {} is not implemented", s[3], s[4]));
+        }
+        if render::color_format(s[0]).is_none() {
+            fatal(format!("2D surface format {:#x} is not implemented", s[0]));
+        }
+        let layout = if s[1] & 1 != 0 { Layout::Pitch(s[5]) } else { Layout::Block(s[2] >> 4 & 0xf) };
+        Surface { va: va_of(s[8], s[9]), width: s[6], height: s[7], format: s[0], depth: false, layout }
+    }
+
+    /// PixelsFromMemorySrcY0's high word (0x237): copies a rectangle between surfaces, scaled by
+    /// 32.32 fixed-point steps (Eden's `Fermi2D::Blit`; THIRD_PARTY.md). Operation (0xab) must be
+    /// SrcCopy without clipping (0xa4).
+    fn blit(&mut self, sub: usize) {
+        let r = &self.regs[sub];
+        if r[0xab] != 3 || r[0xa4] & 1 != 0 {
+            fatal(format!("a 2D blit with operation {} or clipping ({}) is not implemented", r[0xab], r[0xa4] & 1));
+        }
+        let (src, dst) = (self.surface_2d(sub, 0x8c), self.surface_2d(sub, 0x80));
+        let wide = |i: usize| (r[i + 1] as i64) << 32 | r[i] as i64;
+        let (mode, x0, y0, w, h) = (r[0x223], r[0x22c] as i32, r[0x22d] as i32, r[0x22e] as i32, r[0x22f] as i32);
+        let (du, dv) = (wide(0x230), wide(0x232));
+        let (mut sx, mut sy) = (wide(0x234), wide(0x236));
+        if mode & 1 != 0 {
+            // Corner origin: the source position is a pixel's corner, not its center.
+            sx -= (du >> 33) << 32;
+            sy -= (dv >> 33) << 32;
+        }
+        let from = [
+            (sx >> 32) as i32,
+            (sy >> 32) as i32,
+            ((sx + du * w as i64) >> 32) as i32,
+            ((sy + dv * h as i64) >> 32) as i32,
+        ];
+        let to = [x0, y0, x0 + w, y0 + h];
+        if self.trace != 0 {
+            eprintln!("[gpu] blit {src:x?} {from:?} to {dst:x?} {to:?} filter {}", mode >> 4 & 1);
+        }
+        renderer().as_mut().unwrap().blit(src, dst, from, to, mode >> 4 & 1 != 0);
+    }
+
     /// The depth buffer (Zeta 0x3f8: address, format, tile mode; size 0x48a), if ZetaEnable
     /// (0x54e) is set.
     fn depth_target(&self, sub: usize) -> Option<Surface> {
@@ -427,7 +480,13 @@ impl State {
         let color = (channels != 0).then(|| self.color_target(sub, (v >> 6 & 0xf) as usize)).flatten();
         let depth = (v & 3 != 0).then(|| self.depth_target(sub)).flatten();
         if self.trace != 0 {
-            eprintln!("[gpu] clear {v:#x}: {color:x?} {depth:x?} rect {rect:?}");
+            let f = |i: usize| f32::from_bits(r[i]);
+            eprintln!(
+                "[gpu] clear {v:#x}: {color:x?} {depth:x?} rect {rect:?} values {:?} {} {}",
+                [f(0x360), f(0x361), f(0x362), f(0x363)],
+                f(0x364),
+                r[0x368]
+            );
         }
         if color.is_some() && channels != 0xf {
             fatal(format!("a clear of some color channels ({channels:#x}) is not implemented"));
@@ -493,7 +552,7 @@ impl State {
     }
 
     /// With THESEUS_DUMP_SHADERS=<dir>, writes each new shader program a draw uses to
-    /// `<dir>/<stage>-<hash>.bin`: its 0x50-byte header and code up to the end marker.
+    /// `<dir>/<stage>-<offset>-<hash>.bin`: its 0x50-byte header and code up to the end marker.
     fn dump_draw(&mut self, sub: usize) {
         let Some(dir) = &self.dump else { return };
         let r = &self.regs[sub];
@@ -506,7 +565,7 @@ impl State {
             let code = read_program(base + p[1] as u64);
             let hash = code.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
             if self.dumped.insert(hash) {
-                let path = dir.join(format!("{stage}-{hash:016x}.bin"));
+                let path = dir.join(format!("{stage}-{:x}-{hash:016x}.bin", p[1]));
                 std::fs::write(&path, &code).unwrap_or_else(|e| fatal(format!("{}: {e}", path.display())));
             }
         }
@@ -574,7 +633,11 @@ impl State {
                     self.dma_launch(sub, v)
                 }
             }
-            CLASS_2D => {}
+            CLASS_2D => {
+                if m == 0x237 {
+                    self.blit(sub)
+                }
+            }
             _ => fatal(format!("method {m:#x} on subchannel {sub}, which has class {cls:#x}")),
         }
     }

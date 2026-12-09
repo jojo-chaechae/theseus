@@ -405,11 +405,10 @@ const DYNAMIC: &[vk::DynamicState] = &[
     vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
 ];
 
-/// Texture bindings per stage, after the constant buffers.
-pub const TEXTURES: u32 = 32;
+pub use switch1_gpu::shader::{STORAGE, TEXTURES};
 
 /// The descriptor set layout every stage uses (constant buffers as storage buffers at 0-17, then
-/// textures), the pipeline layout of a vertex (set 0) and a fragment (set 1) stage, and the
+/// textures, then storage buffers for global memory), the pipeline layout of a vertex (set 0) and a fragment (set 1) stage, and the
 /// pipelines made.
 pub struct Pipelines {
     pub set_layout: vk::DescriptorSetLayout,
@@ -436,6 +435,15 @@ impl Pipelines {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(switch1_gpu::shader::CBUFS + t)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(stages),
+            );
+        }
+        for j in 0..STORAGE {
+            bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(switch1_gpu::shader::CBUFS + TEXTURES + j)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .descriptor_count(1)
                     .stage_flags(stages),
             );

@@ -6,6 +6,10 @@ Code taken or adapted from other projects, with its license and origin.
 |---|---|---|---|
 | `packs/source/switch1/gpu/src/shader/opcodes.rs` | Eden (https://git.eden-emu.dev/eden-emu/eden.git, 943f1fc76087adcfc893fb1ca3aea507df15d004), `src/shader_recompiler/frontend/maxwell/maxwell.inc` | GPL-2.0-or-later | The Maxwell opcode encoding table, converted to Rust |
 | `packs/source/switch1/gpu/src/shader/translate.rs` | Eden (same commit), `src/shader_recompiler/frontend/maxwell/translate/impl/`, `program_header.h` | GPL-2.0-or-later | Instruction field layouts and semantics, re-implemented as a SPIR-V translation |
+| `packs/source/switch1/gpu/src/shader/translate.rs` | Eden (same commit), `src/shader_recompiler/frontend/maxwell/translate/impl/` (`integer_add`, `integer_scaled_add`, `integer_shift_right`, `integer_set`, `integer_to_integer_conversion`, `integer_floating_point_conversion`, `floating_point_to_integer_conversion`, `texture_fetch_swizzled`, `load_store_memory`, `load_constant`), `frontend/maxwell/location.h` | GPL-2.0-or-later | Condition codes, the integer and conversion instructions, TEXS encodings, global memory reads, and branch targets aligned past scheduling words |
+| `packs/source/switch1/gpu/src/texture.rs` | Eden (same commit), `src/video_core/textures/texture.h`, `decoders.cpp` | GPL-2.0-or-later | TIC and TSC field layouts, block-linear texture sizes |
+| `packs/source/switch1/rt/src/textures.rs` | Eden (same commit), `src/video_core/surface.cpp`, `texture_cache/format_lookup_table.cpp` | GPL-2.0-or-later | Texture format and swizzle mapping to Vulkan |
+| `packs/source/switch1/rt/src/gpu.rs` (2D blit) | Eden (same commit), `src/video_core/engines/fermi_2d.cpp`, `fermi_2d.h` | GPL-2.0-or-later | Register layout and rectangle computation of the 2D engine's blit |
 
 ## License compatibility
 

@@ -10,8 +10,12 @@
 //! A draw ([`Draw`]) runs the translated vertex and pixel programs ([`switch1_gpu::shader`]) in a
 //! pipeline made from the 3D state ([`crate::pipeline`]). What it reads from guest memory, its
 //! constant buffers, vertices and indices, is copied into a stream buffer when it is recorded; a
-//! copy is reused until the submission ends or the GPU writes over its source. Draws that sample
-//! textures are skipped (docs/dev/debt.md).
+//! copy is reused until the submission ends or the GPU writes over its source.
+//!
+//! A texture a draw samples is the target at its address, if the GPU rendered one there, through
+//! a view with the texture header's format and swizzle. Otherwise it is a host image made from
+//! guest memory ([`Texture`]), kept by its header and made again from memory when a hash of that
+//! memory changes, checked once a submission (docs/dev/debt.md).
 //!
 //! Work is recorded into a command buffer and submitted at the end of each submission, or when a
 //! flush needs it done. Every target stays in the GENERAL layout. Draws to the same attachments
@@ -20,12 +24,14 @@
 
 use crate::gpu::fatal;
 use crate::pipeline::{self, Key, Pipelines};
+use crate::textures;
 use std::collections::HashMap;
 use std::sync::Arc;
 use switch1_gpu::shader::{self, AttribType, Options, Shader, Stage};
 use switch1_gpu::surface;
+use switch1_gpu::texture::{self as tex, Tic, Tsc};
 use vulkan::ash::vk;
-use vulkan::{Buffer, Gpu, Image};
+use vulkan::{Buffer, Gpu, Image, ImageInfo, View};
 
 /// How a surface's bytes are laid out in guest memory.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -185,6 +191,45 @@ struct Target {
     image: Image,
     /// The image holds what the GPU wrote and guest memory does not have yet.
     newer: bool,
+    /// Changes with each write by the GPU ([`write_count`]).
+    version: u64,
+}
+
+/// A number that changes with each write to a target.
+fn write_count() -> u64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A texture header describes the memory of target `s` (`bpp` bytes per pixel), or the top left
+/// of it: a block-linear surface's rows are as wide in GOBs with the same block height.
+fn inside(s: &Surface, bpp: u32, tic: &Tic) -> bool {
+    let fits = tic.width <= s.width && tic.height <= s.height;
+    match (s.layout, tic.layout) {
+        (Layout::Block(bh), tex::Layout::Block { width: 0, height, depth: 0 }) => {
+            fits && bh == height && (s.width * bpp).div_ceil(64) == (tic.width * bpp).div_ceil(64)
+        }
+        (Layout::Pitch(p), tex::Layout::Pitch(q)) => fits && p == q,
+        _ => false,
+    }
+}
+
+/// A copy of the top left of a target, for a texture of a size the target is not: its image,
+/// and the target (host address) and version it is a copy of.
+struct Part {
+    image: Image,
+    host: usize,
+    version: u64,
+}
+
+/// A texture made from guest memory: its image, the guest memory (host address and size) and
+/// that memory's hash when it was copied, and the submission it was last checked in.
+struct Texture {
+    image: Image,
+    host: usize,
+    size: usize,
+    hash: u64,
+    checked: u64,
 }
 
 /// A command buffer, its fence, and what it uses that has to live until it is done: buffers and
@@ -257,6 +302,16 @@ pub struct Renderer {
     pass: Option<Pass>,
     /// Zeros, for attributes that read no vertex buffer.
     zero: Buffer,
+    /// Textures by header, samplers by entry.
+    textures: HashMap<[u32; 8], Texture>,
+    parts: HashMap<[u32; 8], Part>,
+    samplers: HashMap<[u32; 8], vk::Sampler>,
+    /// Submissions so far.
+    epoch: u64,
+    /// Draws so far, and the draws whose color targets are written out after them
+    /// (`THESEUS_DUMP_DRAWS`).
+    draws: u64,
+    dump: Option<(std::path::PathBuf, std::ops::Range<u64>)>,
 }
 
 // Used with its lock held, by one thread at a time.
@@ -334,6 +389,12 @@ impl Renderer {
             uploads: HashMap::new(),
             pass: None,
             zero,
+            textures: HashMap::new(),
+            parts: HashMap::new(),
+            samplers: HashMap::new(),
+            epoch: 1,
+            draws: 0,
+            dump: dump_draws(),
         }
     }
 
@@ -393,6 +454,7 @@ impl Renderer {
     /// Submits what was recorded.
     pub fn submit(&mut self) {
         self.uploads.clear();
+        self.epoch += 1;
         if !self.recording {
             return;
         }
@@ -454,43 +516,29 @@ impl Renderer {
             if !g.format_features(f).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
                 fatal(format!("{} cannot render color format {:#x} ({f:?})", g.name, s.format));
             }
-            Image::new(
+            // Textures may read it with another format of the same size.
+            Image::with(
                 &g,
-                f,
-                vk::ImageAspectFlags::COLOR,
-                s.width,
-                s.height,
-                usage | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                &ImageInfo {
+                    format: f,
+                    aspect: vk::ImageAspectFlags::COLOR,
+                    width: s.width,
+                    height: s.height,
+                    levels: 1,
+                    layers: 1,
+                    usage: usage | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    flags: vk::ImageCreateFlags::MUTABLE_FORMAT,
+                },
             )
         }
         .unwrap_or_else(|e| fatal(e));
-        let range = image.range();
         let (img, aspect) = (image.image, image.aspect);
 
         // Into GENERAL, with what guest memory holds. Depth starts undefined: its guest layout
         // differs from the host's (S8Z24 against D24S8), and games clear it before use.
         let c = self.cmd();
-        let to_general = vk::ImageMemoryBarrier::default()
-            .image(img)
-            .old_layout(vk::ImageLayout::UNDEFINED)
-            .new_layout(vk::ImageLayout::GENERAL)
-            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .subresource_range(range);
+        self.to_general(c, &image);
         let d = &self.gpu.device;
-        // SAFETY: recording; the image is new.
-        unsafe {
-            d.cmd_pipeline_barrier(
-                c,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[to_general],
-            )
-        };
         if !s.depth {
             let rows = s.width as usize * s.bpp() as usize * s.height as usize;
             let mut staging =
@@ -503,7 +551,7 @@ impl Renderer {
             unsafe { d.cmd_copy_buffer_to_image(c, staging.buffer, img, vk::ImageLayout::GENERAL, &[region]) };
             self.slots[self.current].keep.push(staging);
         }
-        self.targets.insert(host, Target { surface: s, host, size, image, newer: false });
+        self.targets.insert(host, Target { surface: s, host, size, image, newer: false, version: write_count() });
         self.targets.get_mut(&host).unwrap()
     }
 
@@ -544,6 +592,21 @@ impl Renderer {
             t.surface.write(buf.bytes(), Self::mem(t.host, t.size));
             t.newer = false;
         }
+    }
+
+    /// The image of the RGBA8 color target at host address `host` if it holds what the GPU wrote
+    /// and guest memory does not have yet, and covers `area` (x, y, width, height), with what
+    /// was recorded submitted, so a later submission can copy from it (in GENERAL layout).
+    pub fn frame(&mut self, host: usize, area: [u32; 4]) -> Option<vk::Image> {
+        let t = self.targets.get(&host)?;
+        let rgba = matches!(t.image.format, vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB);
+        let fits = area[0] + area[2] <= t.image.width && area[1] + area[3] <= t.image.height;
+        if !t.newer || t.surface.depth || !rgba || !fits {
+            return None;
+        }
+        let image = t.image.image;
+        self.submit();
+        Some(image)
     }
 
     /// Runs `f` inside dynamic rendering to `image` (a color or depth attachment) over `rect`.
@@ -596,6 +659,7 @@ impl Renderer {
             .unwrap_or_else(|| fatal(format!("color format {:#x} is not implemented", c.target.format)));
         let t = self.target(c.target);
         t.newer = true;
+        t.version = write_count();
         let (view, aspect, w, h) = (t.image.view, t.image.aspect, t.image.width, t.image.height);
         let Some(rect) = Self::clamp(c.rect, w, h) else { return };
         let v = c.values;
@@ -618,6 +682,7 @@ impl Renderer {
     pub fn clear_depth(&mut self, c: DepthClear) {
         let t = self.target(c.target);
         t.newer = true;
+        t.version = write_count();
         let (view, aspect, w, h) = (t.image.view, t.image.aspect, t.image.width, t.image.height);
         let Some(rect) = Self::clamp(c.rect, w, h) else { return };
         let mut mask = vk::ImageAspectFlags::empty();
@@ -640,6 +705,76 @@ impl Renderer {
         let d = self.gpu.device.clone();
         // SAFETY: inside rendering to the target.
         self.render_to((view, aspect), rect, |cmd| unsafe { d.cmd_clear_attachments(cmd, &att, &rects) });
+    }
+
+    /// Copies the `src` rectangle (x0, y0, x1, y1) of one color surface to the `dst` rectangle of
+    /// another, scaling with `linear` or nearest filtering. A source that is a depth buffer of the
+    /// same size and bytes per pixel copies depth: the destination becomes a depth buffer of the
+    /// same format (titles copy depth through the 2D engine as 32-bit color).
+    pub fn blit(&mut self, src: Surface, dst: Surface, from: [i32; 4], to: [i32; 4], linear: bool) {
+        let host = crate::gpu::translate(src.va, src.size() as u64) as usize;
+        let depth = self.targets.get(&host).map(|t| t.surface).filter(|d| {
+            d.depth && (d.width, d.height, d.layout) == (src.width, src.height, src.layout) && d.bpp() == src.bpp()
+        });
+        let (src, dst) = match depth {
+            Some(d) if dst.bpp() == d.bpp() && !linear => (d, Surface { depth: true, format: d.format, ..dst }),
+            Some(d) => fatal(format!(
+                "a blit of depth buffer {:#x} to format {:#x}{}",
+                d.va,
+                dst.format,
+                if linear { " with linear filtering" } else { "" }
+            )),
+            None => (src, dst),
+        };
+        let host = self.target(src).host;
+        let d = self.target(dst);
+        d.newer = true;
+        d.version = write_count();
+        let (dimg, dformat, dw, dh, aspect) =
+            (d.image.image, d.image.format, d.image.width, d.image.height, d.image.aspect);
+        let Some(s) = self.targets.get(&host).filter(|t| t.surface == src) else {
+            fatal(format!("a blit from {:#x} to {:#x}, which overlap", src.va, dst.va))
+        };
+        let (simg, sformat, sw, sh) = (s.image.image, s.image.format, s.image.width, s.image.height);
+        let inside = |r: [i32; 4], w: u32, h: u32| {
+            r[0].min(r[2]) >= 0 && r[1].min(r[3]) >= 0 && r[0].max(r[2]) <= w as i32 && r[1].max(r[3]) <= h as i32
+        };
+        if !inside(from, sw, sh) || !inside(to, dw, dh) {
+            fatal(format!("a blit of {from:?} in {sw}x{sh} to {to:?} in {dw}x{dh} leaves its surfaces"));
+        }
+        let f = vk::FormatFeatureFlags::BLIT_SRC
+            | if linear {
+                vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+            } else {
+                vk::FormatFeatureFlags::empty()
+            };
+        if !self.gpu.format_features(sformat).contains(f)
+            || !self.gpu.format_features(dformat).contains(vk::FormatFeatureFlags::BLIT_DST)
+        {
+            fatal(format!("{} cannot blit {sformat:?} to {dformat:?}", self.gpu.name));
+        }
+        let layers = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
+        let corners = |r: [i32; 4]| [vk::Offset3D { x: r[0], y: r[1], z: 0 }, vk::Offset3D { x: r[2], y: r[3], z: 1 }];
+        let region = vk::ImageBlit::default()
+            .src_subresource(layers)
+            .src_offsets(corners(from))
+            .dst_subresource(layers)
+            .dst_offsets(corners(to));
+        let filter = if linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+        self.barrier();
+        let c = self.cmd();
+        // SAFETY: recording; both images are in GENERAL and the rectangles inside them.
+        unsafe {
+            self.gpu.device.cmd_blit_image(
+                c,
+                simg,
+                vk::ImageLayout::GENERAL,
+                dimg,
+                vk::ImageLayout::GENERAL,
+                &[region],
+                filter,
+            )
+        };
     }
 
     /// `len` bytes of the slot's stream buffers: the buffer, the offset, and the bytes to fill.
@@ -688,6 +823,11 @@ impl Renderer {
     /// The GPU wrote `len` bytes of guest memory at host address `host`: copies of it are stale.
     pub fn written(&mut self, host: usize, len: usize) {
         self.uploads.retain(|&(h, l), _| h >= host + len || host >= h + l);
+        for t in self.textures.values_mut() {
+            if t.host < host + len && host < t.host + t.size {
+                t.checked = 0;
+            }
+        }
     }
 
     /// The program at `va`, translated for `stage` with `opts` if it was not.
@@ -697,8 +837,10 @@ impl Renderer {
         if let Some(&i) = known.iter().find(|&&i| self.shaders[i].opts == *opts && self.shaders[i].code == code) {
             return i;
         }
-        let shader = shader::translate(stage, &code, opts)
-            .unwrap_or_else(|e| fatal(format!("the {stage:?} program at {va:#x}: {e}")));
+        let shader = match shader::translate(stage, &code, opts) {
+            Ok(s) => s,
+            Err(e) => fatal(format!("the {stage:?} program at {va:#x}: {e}")),
+        };
         // SAFETY: valid device; the code is SPIR-V.
         let module = check(
             unsafe {
@@ -721,7 +863,7 @@ impl Renderer {
                 let sizes = [
                     vk::DescriptorPoolSize::default()
                         .ty(vk::DescriptorType::STORAGE_BUFFER)
-                        .descriptor_count(SETS * shader::CBUFS),
+                        .descriptor_count(SETS * (shader::CBUFS + pipeline::STORAGE)),
                     vk::DescriptorPoolSize::default()
                         .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                         .descriptor_count(SETS * pipeline::TEXTURES),
@@ -741,8 +883,13 @@ impl Renderer {
         }
     }
 
-    /// The descriptor set of program `i`, with the constant buffers it reads.
-    fn descriptors(&mut self, i: usize, cbufs: &[(u64, u32)]) -> vk::DescriptorSet {
+    /// The descriptor set of program `i`, with the constant buffers it reads and its textures.
+    fn descriptors(
+        &mut self,
+        i: usize,
+        cbufs: &[(u64, u32)],
+        textures: &[(vk::ImageView, vk::Sampler)],
+    ) -> vk::DescriptorSet {
         let set = self.descriptor_set();
         let mask = self.shaders[i].shader.cbufs;
         let mut infos = vec![];
@@ -762,7 +909,38 @@ impl Renderer {
             let (buffer, offset) = self.guest(host, size as usize);
             infos.push((n as u32, [vk::DescriptorBufferInfo { buffer, offset, range: size as u64 }]));
         }
-        let writes: Vec<_> = infos
+        // Global memory: the storage buffers whose descriptors (address, size) the program finds
+        // in constant buffer 0. One not set (or not mapped) is bound as a zeroed word, which the
+        // program's address checks never select.
+        let storage = self.shaders[i].shader.storage.clone();
+        for (j, &off) in storage.iter().enumerate() {
+            let [lo, hi, size, _] = read::<4>(cbufs[0].0 + off as u64);
+            let va = (hi as u64) << 32 | lo as u64;
+            if !va.is_multiple_of(4) {
+                fatal(format!("a storage buffer at {va:#x}, not 4-byte aligned, is not implemented"));
+            }
+            let len = if va == 0 { 0 } else { crate::gpu::mapped(va, size as u64) & !3 };
+            let (buffer, offset, range) = if len == 0 {
+                let (buffer, offset, dst) = self.stream(4);
+                dst.fill(0);
+                (buffer, offset, 4)
+            } else {
+                let host = crate::gpu::translate(va, len) as usize;
+                let (buffer, offset) = self.guest(host, len as usize);
+                (buffer, offset, len)
+            };
+            infos.push((
+                shader::CBUFS + pipeline::TEXTURES + j as u32,
+                [vk::DescriptorBufferInfo { buffer, offset, range }],
+            ));
+        }
+        let images: Vec<_> = textures
+            .iter()
+            .map(|&(image_view, sampler)| {
+                [vk::DescriptorImageInfo { sampler, image_view, image_layout: vk::ImageLayout::GENERAL }]
+            })
+            .collect();
+        let mut writes: Vec<_> = infos
             .iter()
             .map(|(n, info)| {
                 vk::WriteDescriptorSet::default()
@@ -772,9 +950,326 @@ impl Renderer {
                     .buffer_info(info)
             })
             .collect();
+        for (n, info) in images.iter().enumerate() {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(shader::CBUFS + n as u32)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(info),
+            );
+        }
         // SAFETY: a set not in use yet; valid buffers.
         unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
         set
+    }
+
+    /// The sampler of entry `w`, made if it was not.
+    fn sampler(&mut self, w: &[u32; 8]) -> vk::Sampler {
+        if let Some(&s) = self.samplers.get(w) {
+            return s;
+        }
+        let tsc = Tsc::decode(w);
+        let info = textures::sampler(&self.gpu, &tsc)
+            .unwrap_or_else(|e| fatal(format!("a sampler ({tsc:?}) with {e} is not implemented")));
+        // SAFETY: valid device and create info.
+        let s = check(unsafe { self.gpu.device.create_sampler(&info, None) }, "vkCreateSampler");
+        self.samplers.insert(*w, s);
+        s
+    }
+
+    /// The view and sampler of texture `t` of the program of `stage` (0 vertex, 1 fragment).
+    fn sampled(&mut self, d: &Draw, stage: usize, t: &shader::Texture) -> (vk::ImageView, vk::Sampler) {
+        let r = d.regs;
+        let slot = r[0x982] as usize;
+        let (cva, csize) = d.cbufs[stage][slot.min(shader::CBUFS as usize - 1)];
+        if slot >= shader::CBUFS as usize || cva == 0 || t.handle_offset + 4 > csize {
+            fatal(format!("a texture handle at {:#x} of constant buffer {slot}, which is not bound", t.handle_offset));
+        }
+        let raw = read::<1>(cva + t.handle_offset as u64)[0];
+        let (ti, si) = tex::handle(raw, r[0x48d] & 1 != 0);
+        if ti > r[0x55f] || si > r[0x559] {
+            fatal(format!(
+                "texture handle {raw:#x} is past its pools ({:#x} headers, {:#x} samplers)",
+                r[0x55f], r[0x559]
+            ));
+        }
+        let tw = read::<8>(va_of(r[0x55d], r[0x55e]) + ti as u64 * 32);
+        let sw = read::<8>(va_of(r[0x557], r[0x558]) + si as u64 * 32);
+        let tic = Tic::decode(&tw).unwrap_or_else(|e| fatal(format!("texture header {ti:#x}: {e}")));
+        if !tic.normalized || tic.msaa != 0 {
+            fatal(format!("a texture of unnormalized coordinates or multisamples ({tic:x?}) is not implemented"));
+        }
+        if t.depth != Tsc::decode(&sw).compare.is_some() {
+            fatal(format!(
+                "a texture sampled {} depth comparison by a sampler {} it",
+                if t.depth { "with" } else { "without" },
+                if t.depth { "without" } else { "with" }
+            ));
+        }
+        if d.trace {
+            let live = self.targets.contains_key(&(crate::gpu::translate(tic.address, 1) as usize));
+            let nonzero = textures::format(&tic).and_then(|f| {
+                let (_, size) = tex::levels(&tic, f.bytes, f.block, 1).ok()?;
+                let host = crate::gpu::translate(tic.address, size as u64) as usize;
+                Some((size, Self::mem(host, size).iter().filter(|&&b| b != 0).count()))
+            });
+            eprintln!(
+                "[gpu]   texture stage {stage} header {ti:#x} sampler {si:#x} {:#x} {}x{} {:?} fmt {:#x} types {:?} swizzle {:?} target {live} bytes/nonzero {nonzero:?}",
+                tic.address, tic.width, tic.height, tic.kind, tic.format, tic.types, tic.swizzle
+            );
+        }
+        let sampler = self.sampler(&sw);
+        let ty = match t.kind {
+            shader::TextureKind::D2 => vk::ImageViewType::TYPE_2D,
+            shader::TextureKind::D2Array => vk::ImageViewType::TYPE_2D_ARRAY,
+            shader::TextureKind::Cube => vk::ImageViewType::CUBE,
+            k => fatal(format!("{k:?} textures are not implemented")),
+        };
+        (self.texture(&tw, &tic, ty, t.depth), sampler)
+    }
+
+    /// A view of the texture of header `tw` (`tic`) of type `ty`, sampled with depth comparison
+    /// if `compare`.
+    fn texture(&mut self, tw: &[u32; 8], tic: &Tic, ty: vk::ImageViewType, compare: bool) -> vk::ImageView {
+        use tex::Kind;
+        let layers = match tic.kind {
+            Kind::D2 | Kind::D2NoMipmap if tic.depth == 1 => 1,
+            Kind::D2Array => tic.depth,
+            Kind::Cube if tic.depth == 1 => 6,
+            Kind::CubeArray => 6 * tic.depth,
+            _ => fatal(format!("a texture of type {:?} and depth {} is not implemented", tic.kind, tic.depth)),
+        };
+        if tic.base_layer != 0 {
+            fatal(format!("a texture from layer {} is not implemented", tic.base_layer));
+        }
+        let view_layers = match ty {
+            vk::ImageViewType::TYPE_2D => (0, 1),
+            vk::ImageViewType::CUBE => (0, 6),
+            _ => (0, layers),
+        };
+        if view_layers.1 > layers {
+            fatal(format!("a {ty:?} view of a texture of {layers} layers"));
+        }
+        let levels = |n: u32| {
+            let first = tic.min_level.min(n - 1);
+            (first, (tic.max_level.min(n - 1) + 1).saturating_sub(first).max(1))
+        };
+
+        // A target the GPU rendered there.
+        let host = crate::gpu::translate(tic.address, 1) as usize;
+        // A texture of another shape than the color target at its address reads the target's
+        // memory as the GPU would (below), with what the GPU rendered written back first.
+        let shaped = |s: &Surface| {
+            (tic.levels, layers) == (1, 1)
+                && ((s.width, s.height) == (tic.width, tic.height) || inside(s, s.bpp(), tic))
+        };
+        if let Some(target) = self.targets.get(&host).filter(|t| t.surface.depth || shaped(&t.surface)) {
+            let s = target.surface;
+            let whole = (s.width, s.height) == (tic.width, tic.height);
+            if !shaped(&s) {
+                fatal(format!("a texture ({tic:x?}) of a depth buffer ({s:x?}) of another shape"));
+            }
+            let image = if whole { &mut self.targets.get_mut(&host).unwrap().image } else { self.part(tw, host, tic) };
+            let (format, aspect, swizzle) = if s.depth {
+                if !textures::is_z24s8(tic)
+                    || image.aspect != vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+                {
+                    fatal(format!("a texture ({tic:x?}) of depth buffer {s:x?} is not implemented"));
+                }
+                (image.format, vk::ImageAspectFlags::DEPTH, textures::swizzle(tic, true))
+            } else {
+                let f = textures::format(tic).filter(|f| !f.z24s8 && f.block == (1, 1) && f.bytes == s.bpp());
+                let Some(f) = f else { fatal(format!("a texture ({tic:x?}) of target {s:x?} is not implemented")) };
+                (f.vk, vk::ImageAspectFlags::COLOR, textures::swizzle(tic, false))
+            };
+            let v = View { ty, format, swizzle, aspect, levels: (0, 1), layers: view_layers };
+            return image.view_of(&v).unwrap_or_else(|e| fatal(e));
+        }
+
+        // Guest memory.
+        let Some(f) = textures::format(tic) else {
+            fatal(format!(
+                "texture format {:#x} with components {:?}{} (at {:#x}) is not implemented",
+                tic.format,
+                tic.types,
+                if tic.srgb { ", sRGB" } else { "" },
+                tic.address
+            ))
+        };
+        if f.z24s8 && compare {
+            fatal(format!("depth comparison with a depth texture ({tic:x?}) no target holds is not implemented"));
+        }
+        let (list, size) = tex::levels(tic, f.bytes, f.block, layers)
+            .unwrap_or_else(|e| fatal(format!("a texture with {e} is not implemented")));
+        let host = crate::gpu::translate(tic.address, size as u64) as usize;
+        if self.targets.values().any(|t| t.host < host + size && host < t.host + t.size) {
+            if self.targets.values().any(|t| t.surface.depth && t.host < host + size && host < t.host + t.size) {
+                fatal(format!("a texture ({tic:x?}) over part of a depth buffer is not implemented"));
+            }
+            self.flush(host, size);
+        }
+        let mem = Self::mem(host, size);
+        let epoch = self.epoch;
+        let fresh = !self.textures.contains_key(tw);
+        if fresh {
+            let g = self.gpu.clone();
+            if !g.format_features(f.vk).contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+                fatal(format!("{} cannot sample texture format {:?}", g.name, f.vk));
+            }
+            let cube = matches!(tic.kind, Kind::Cube | Kind::CubeArray);
+            let image = Image::with(
+                &g,
+                &ImageInfo {
+                    format: f.vk,
+                    aspect: vk::ImageAspectFlags::COLOR,
+                    width: tic.width,
+                    height: tic.height,
+                    levels: tic.levels,
+                    layers,
+                    usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                    flags: if cube { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() },
+                },
+            )
+            .unwrap_or_else(|e| fatal(e));
+            self.textures.insert(*tw, Texture { image, host, size, hash: 0, checked: 0 });
+        }
+        let t = &self.textures[tw];
+        if t.checked != epoch {
+            let h = tex::hash(mem);
+            if fresh || h != t.hash {
+                self.upload(tw, tic, f.z24s8, &list, mem, fresh);
+            }
+            let t = self.textures.get_mut(tw).unwrap();
+            (t.hash, t.checked) = (h, epoch);
+        }
+        let t = self.textures.get_mut(tw).unwrap();
+        let v = View {
+            ty,
+            format: f.vk,
+            swizzle: textures::swizzle(tic, f.z24s8),
+            aspect: vk::ImageAspectFlags::COLOR,
+            levels: levels(tic.levels),
+            layers: view_layers,
+        };
+        t.image.view_of(&v).unwrap_or_else(|e| fatal(e))
+    }
+
+    /// The image of the top left of the target at `host` that texture header `tw` (`tic`)
+    /// describes, copied again if the GPU wrote the target since.
+    fn part(&mut self, tw: &[u32; 8], host: usize, tic: &Tic) -> &mut Image {
+        let t = &self.targets[&host];
+        let (version, src, format, aspect) = (t.version, t.image.image, t.image.format, t.image.aspect);
+        let current = self.parts.get(tw).is_some_and(|p| p.host == host && p.image.format == format);
+        if current && self.parts[tw].version == version {
+            return &mut self.parts.get_mut(tw).unwrap().image;
+        }
+        if !current {
+            let color = aspect == vk::ImageAspectFlags::COLOR;
+            let image = Image::with(
+                &self.gpu,
+                &ImageInfo {
+                    format,
+                    aspect,
+                    width: tic.width,
+                    height: tic.height,
+                    levels: 1,
+                    layers: 1,
+                    usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                    flags: if color { vk::ImageCreateFlags::MUTABLE_FORMAT } else { vk::ImageCreateFlags::empty() },
+                },
+            )
+            .unwrap_or_else(|e| fatal(e));
+            let c = self.cmd();
+            self.to_general(c, &image);
+            if let Some(old) = self.parts.insert(*tw, Part { image, host, version: 0 }) {
+                self.slots[self.current].images.push(old.image);
+            }
+        }
+        self.barrier();
+        let c = self.cmd();
+        let layers = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
+        let region = vk::ImageCopy::default().src_subresource(layers).dst_subresource(layers).extent(vk::Extent3D {
+            width: tic.width,
+            height: tic.height,
+            depth: 1,
+        });
+        let p = self.parts.get_mut(tw).unwrap();
+        p.version = version;
+        // SAFETY: recording, outside rendering; both images are in GENERAL.
+        unsafe {
+            self.gpu.device.cmd_copy_image(
+                c,
+                src,
+                vk::ImageLayout::GENERAL,
+                p.image.image,
+                vk::ImageLayout::GENERAL,
+                &[region],
+            )
+        };
+        &mut p.image
+    }
+
+    /// Records putting a new image into GENERAL into `c`.
+    fn to_general(&self, c: vk::CommandBuffer, image: &Image) {
+        let b = vk::ImageMemoryBarrier::default()
+            .image(image.image)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .subresource_range(image.range());
+        let stage = (vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS);
+        // SAFETY: recording; the image is new.
+        unsafe {
+            self.gpu.device.cmd_pipeline_barrier(c, stage.0, stage.1, vk::DependencyFlags::empty(), &[], &[], &[b])
+        };
+    }
+
+    /// Copies the levels `list` of a texture out of guest memory `mem` into its image, Z24S8
+    /// converted to floats if `z24s8`; a `fresh` image is put into GENERAL first.
+    fn upload(&mut self, tw: &[u32; 8], tic: &Tic, z24s8: bool, list: &[tex::Level], mem: &[u8], fresh: bool) {
+        let total: usize = list.iter().map(|l| l.row_bytes * l.rows).sum();
+        let mut staging =
+            Buffer::new(&self.gpu, total as u64, vk::BufferUsageFlags::TRANSFER_SRC).unwrap_or_else(|e| fatal(e));
+        let bytes = staging.bytes();
+        let mut regions = vec![];
+        let mut at = 0;
+        for (n, l) in list.iter().enumerate() {
+            let len = l.row_bytes * l.rows;
+            tex::read_level(tic, l, mem, &mut bytes[at..at + len]);
+            if z24s8 {
+                textures::z24s8_to_float(&mut bytes[at..at + len]);
+            }
+            regions.push(
+                vk::BufferImageCopy::default()
+                    .buffer_offset(at as u64)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(n as u32 % tic.levels)
+                            .base_array_layer(n as u32 / tic.levels)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D { width: l.width, height: l.height, depth: 1 }),
+            );
+            at += len;
+        }
+        if !fresh {
+            self.barrier();
+        }
+        let c = self.cmd();
+        let image = &self.textures[tw].image;
+        if fresh {
+            self.to_general(c, image);
+        }
+        // SAFETY: recording; the image is the texture's, the staging buffer lives until the slot
+        // is done.
+        unsafe {
+            self.gpu.device.cmd_copy_buffer_to_image(c, staging.buffer, image.image, vk::ImageLayout::GENERAL, &regions)
+        };
+        self.slots[self.current].keep.push(staging);
     }
 
     pub fn draw(&mut self, d: &Draw) {
@@ -788,7 +1283,7 @@ impl Renderer {
             fatal(format!("viewport swizzle {:#x} is not implemented", r[0x286]));
         }
 
-        // Programs. Textures are not implemented: such draws are skipped.
+        // Programs.
         let mut attribs = [AttribType::Float; 32];
         for (i, t) in attribs.iter_mut().enumerate() {
             *t = match r[0x458 + i] >> 27 & 7 {
@@ -802,13 +1297,6 @@ impl Renderer {
         let vi = self.shader(Stage::Vertex, d.vertex, &vo);
         let fo = Options { descriptor_set: 1, ..Default::default() };
         let fi = d.fragment.map(|va| self.shader(Stage::Fragment, va, &fo));
-        let textured = |i: usize| !self.shaders[i].shader.textures.is_empty();
-        if textured(vi) || fi.is_some_and(textured) {
-            if d.trace {
-                eprintln!("[gpu] draw skipped: its programs sample textures");
-            }
-            return;
-        }
 
         // Attachments.
         let mut area = (u32::MAX, u32::MAX);
@@ -819,6 +1307,7 @@ impl Renderer {
                     let (_, _, kind) = color_format(s.format).unwrap();
                     let t = self.target(s);
                     t.newer = true;
+                    t.version = write_count();
                     area = (area.0.min(t.image.width), area.1.min(t.image.height));
                     (t.image.view, t.image.format, kind)
                 }
@@ -828,6 +1317,7 @@ impl Renderer {
         let depth = d.depth.map(|s| {
             let t = self.target(s);
             t.newer = true;
+            t.version = write_count();
             area = (area.0.min(t.image.width), area.1.min(t.image.height));
             (t.image.view, t.image.format, t.image.aspect)
         });
@@ -835,6 +1325,18 @@ impl Renderer {
             fatal("a draw without color or depth targets is not implemented".into());
         }
         let has = |a| depth.is_some_and(|d| d.2.contains(a));
+
+        // Textures, after the attachments (a draw may sample its depth buffer) and before what is
+        // copied into the stream (finding one may submit what was recorded).
+        let programs: Vec<_> = [Some((vi, 0)), fi.map(|f| (f, 1))].into_iter().flatten().collect();
+        let mut sampled = vec![];
+        for &(i, stage) in &programs {
+            let list = self.shaders[i].shader.textures.clone();
+            if list.len() > pipeline::TEXTURES as usize {
+                fatal(format!("a program samples {} textures", list.len()));
+            }
+            sampled.push(list.iter().map(|t| self.sampled(d, stage, t)).collect::<Vec<_>>());
+        }
 
         // Indices: copied, u8 widened to u16, the restart index made all ones; their range.
         let topology = pipeline::topology(r[0x586] & 0xffff);
@@ -958,11 +1460,8 @@ impl Renderer {
             strides.push(stride);
         }
 
-        let sets: Vec<_> = [Some((vi, 0)), fi.map(|f| (f, 1))]
-            .into_iter()
-            .flatten()
-            .map(|(i, stage)| self.descriptors(i, &d.cbufs[stage]))
-            .collect();
+        let sets: Vec<_> =
+            programs.iter().zip(&sampled).map(|(&(i, stage), t)| self.descriptors(i, &d.cbufs[stage], t)).collect();
 
         // The pipeline.
         let mut key = Key {
@@ -1037,6 +1536,12 @@ impl Renderer {
             } else {
                 y += clip_h;
             }
+            h = -h;
+        }
+        // FlipY (bit 4 of 0x4eb) negates the position's Y (Eden's `y_negate`): a viewport with
+        // a negative height does the same.
+        if r[0x4eb] & 0x10 != 0 {
+            y += h;
             h = -h;
         }
         let reduce = if minus_one { 1.0 } else { 0.0 };
@@ -1148,12 +1653,138 @@ impl Renderer {
         }
         if d.trace {
             eprintln!(
-                "[gpu] draw {topology:?} {count} x{} {} vertices {lo}..{hi}, area {area:?}",
+                "[gpu] draw {} {topology:?} {count} x{} {} vertices {lo}..{hi}, area {area:?}, programs {:#x} {:x?}",
+                self.draws,
                 d.instances,
-                if d.indexed { "indexed" } else { "direct" }
+                if d.indexed { "indexed" } else { "direct" },
+                d.vertex,
+                d.fragment
+            );
+            eprintln!(
+                "[gpu]   regs scale {:?} translate {:?} origin {} clipheight {} reduce {} front {:#x}",
+                (sx, sy, sz),
+                (tx, ty, tz),
+                r[0x4eb],
+                r[0x3fe] >> 16,
+                minus_one,
+                r[0x647]
+            );
+            eprintln!(
+                "[gpu]   viewport {:?} scissor {:?} cull {:#x}/{:#x}/{:#x} colors {:?} blend {:?} depth {depth_test}",
+                (viewport.x, viewport.y, viewport.width, viewport.height),
+                (scissor.offset.x, scissor.offset.y, scissor.extent.width, scissor.extent.height),
+                r[0x646],
+                r[0x647],
+                r[0x648],
+                blends.iter().map(|b| b.color_write_mask.as_raw()).collect::<Vec<_>>(),
+                blends
+                    .iter()
+                    .map(|b| (b.blend_enable, b.src_color_blend_factor.as_raw(), b.dst_color_blend_factor.as_raw()))
+                    .collect::<Vec<_>>(),
             );
         }
+        // THESEUS_DUMP_AREA=<width>x<height> keeps only the draws of that area.
+        let only = std::env::var("THESEUS_DUMP_AREA").map_or(true, |v| v == format!("{}x{}", area.0, area.1))
+            && std::env::var("THESEUS_DUMP_PROG").map_or(true, |v| v == format!("{:x}", d.vertex & 0xf_ffff_ffff));
+        if let Some((dir, range)) = self.dump.clone()
+            && range.contains(&self.draws)
+            && only
+        {
+            for (i, s) in d.colors.iter().enumerate() {
+                if let Some(s) = s {
+                    self.write_out(
+                        s,
+                        &dir.join(format!("draw-{:06}-{i}-{:x}-v{:x}.png", self.draws, s.va, d.vertex & 0xf_ffff_ffff)),
+                    );
+                }
+            }
+        }
+        self.draws += 1;
     }
+
+    /// Writes color target `s` to a PNG file at `path`, for debugging.
+    fn write_out(&mut self, s: &Surface, path: &std::path::Path) {
+        let host = crate::gpu::translate(s.va, 1) as usize;
+        let t = &self.targets[&host];
+        let (img, format, w, h) = (t.image.image, t.image.format, t.image.width, t.image.height);
+        let bpp = s.bpp() as u64;
+        let mut buf = Buffer::new(&self.gpu, w as u64 * h as u64 * bpp, vk::BufferUsageFlags::TRANSFER_DST)
+            .unwrap_or_else(|e| fatal(e));
+        self.barrier();
+        let c = self.cmd();
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1),
+            )
+            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+        // SAFETY: recording; the buffer is read once the work is done.
+        unsafe { self.gpu.device.cmd_copy_image_to_buffer(c, img, vk::ImageLayout::GENERAL, buf.buffer, &[region]) };
+        self.barrier();
+        self.finish();
+        let Some(rgba) = to_rgba(format, buf.bytes()) else {
+            eprintln!("[gpu] cannot write out {format:?}");
+            return;
+        };
+        std::fs::write(path, crate::png::encode(&rgba, w, h))
+            .unwrap_or_else(|e| fatal(format!("{}: {e}", path.display())));
+    }
+}
+
+/// `THESEUS_DUMP_DRAWS=<dir>:<first>-<last>`: the directory and the draws whose color targets are
+/// written out after them.
+fn dump_draws() -> Option<(std::path::PathBuf, std::ops::Range<u64>)> {
+    let v = std::env::var("THESEUS_DUMP_DRAWS").ok()?;
+    let parse = || {
+        let (dir, range) = v.rsplit_once(':')?;
+        let (a, b) = range.split_once('-')?;
+        Some((dir, a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))
+    };
+    let Some((dir, a, b)) = parse() else { fatal(format!("THESEUS_DUMP_DRAWS={v}: expected <dir>:<first>-<last>")) };
+    std::fs::create_dir_all(dir).unwrap_or_else(|e| fatal(format!("{dir}: {e}")));
+    Some((dir.into(), a..b + 1))
+}
+
+/// Pixels of `format` as RGBA8 (floats clamped to 0-1), for writing out.
+fn to_rgba(format: vk::Format, bytes: &[u8]) -> Option<Vec<u8>> {
+    use vk::Format as F;
+    let unorm = |x: f32| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    // An unsigned float of `m` mantissa bits and 5 exponent bits.
+    let small = |v: u32, m: u32| {
+        let (e, f) = ((v >> m) as i32, (v & ((1 << m) - 1)) as f32 / (1 << m) as f32);
+        if e == 0 { f * 2f32.powi(-14) } else { (1.0 + f) * 2f32.powi(e - 15) }
+    };
+    Some(match format {
+        F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB | F::A8B8G8R8_UNORM_PACK32 => bytes.to_vec(),
+        F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB => bytes.chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect(),
+        F::R8_UNORM => bytes.iter().flat_map(|&x| [x, x, x, 255]).collect(),
+        F::B10G11R11_UFLOAT_PACK32 => bytes
+            .chunks(4)
+            .flat_map(|p| {
+                let v = u32::from_le_bytes(p.try_into().unwrap());
+                [unorm(small(v & 0x7ff, 6)), unorm(small(v >> 11 & 0x7ff, 6)), unorm(small(v >> 22, 5)), 255]
+            })
+            .collect(),
+        F::R16G16B16A16_SFLOAT => bytes
+            .chunks(8)
+            .flat_map(|p| {
+                let h = |i: usize| {
+                    let v = u16::from_le_bytes([p[2 * i], p[2 * i + 1]]) as u32;
+                    let (s, e, m) = (v >> 15, (v >> 10 & 0x1f) as i32, (v & 0x3ff) as f32 / 1024.0);
+                    let x = if e == 0 { m * 2f32.powi(-14) } else { (1.0 + m) * 2f32.powi(e - 15) };
+                    if s != 0 { -x } else { x }
+                };
+                [unorm(h(0)), unorm(h(1)), unorm(h(2)), unorm(h(3))]
+            })
+            .collect(),
+        _ => return None,
+    })
+}
+
+/// `N` words of guest memory at GPU address `va`.
+fn read<const N: usize>(va: u64) -> [u32; N] {
+    let host = crate::gpu::translate(va, 4 * N as u64);
+    // SAFETY: mapped guest memory; words may be unaligned.
+    unsafe { std::ptr::read_unaligned(host as *const [u32; N]) }
 }
 
 fn va_of(hi: u32, lo: u32) -> u64 {
@@ -1164,10 +1795,15 @@ impl Drop for Renderer {
     fn drop(&mut self) {
         self.finish();
         self.targets.clear();
+        self.textures.clear();
+        self.parts.clear();
         let g = self.gpu.clone();
         self.pipelines.destroy(&g);
         // SAFETY: the GPU is done with everything.
         unsafe {
+            for (_, s) in self.samplers.drain() {
+                g.device.destroy_sampler(s, None);
+            }
             for c in self.shaders.drain(..) {
                 g.device.destroy_shader_module(c.module, None);
             }

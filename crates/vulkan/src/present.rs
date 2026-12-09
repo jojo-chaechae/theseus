@@ -1,10 +1,17 @@
-//! Frames on a window's surface: each frame is uploaded as RGBA8 pixels and scaled, keeping its
-//! aspect ratio, onto the swapchain image with a blit.
+//! Frames on a window's surface: each frame is uploaded as RGBA8 pixels (or copied from an image
+//! on the device) and scaled, keeping its aspect ratio, onto the swapchain image with a blit.
 
 use crate::{Buffer, Gpu, Image, Result, vkerr};
 use ash::vk::Handle;
 use ash::{khr, vk};
 use std::sync::Arc;
+
+/// What a frame comes from.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Pixels(&'a [u8]),
+    Image(vk::Image, i32, i32),
+}
 
 /// Shows frames on a window's surface.
 pub struct Presenter {
@@ -197,6 +204,26 @@ impl Presenter {
         if pixels.len() as u64 != width as u64 * height as u64 * 4 {
             return Err(format!("frame of {} bytes for {width}x{height}", pixels.len()));
         }
+        self.show(Source::Pixels(pixels), width, height, window)
+    }
+
+    /// Shows `width` x `height` texels at (`x`, `y`) of `image`, a color image of four bytes per
+    /// texel in GENERAL layout that earlier submissions to the queue wrote; its bytes are shown
+    /// as RGBA8. Returns once the image has been read.
+    pub fn present_image(
+        &mut self,
+        image: vk::Image,
+        (x, y): (u32, u32),
+        width: u32,
+        height: u32,
+        window: (u32, u32),
+    ) -> Result<()> {
+        self.show(Source::Image(image, x as i32, y as i32), width, height, window)?;
+        // SAFETY: a valid fence.
+        unsafe { self.gpu.device.wait_for_fences(&[self.fence], true, u64::MAX) }.map_err(vkerr("vkWaitForFences"))
+    }
+
+    fn show(&mut self, source: Source, width: u32, height: u32, window: (u32, u32)) -> Result<()> {
         if window.0 == 0 || window.1 == 0 {
             return Ok(());
         }
@@ -223,7 +250,9 @@ impl Presenter {
         let (dst, extent) = (self.images[index as usize], self.extent);
         let rendered = self.rendered[index as usize];
         let (b, i) = self.upload_for(width, height)?;
-        b.bytes().copy_from_slice(pixels);
+        if let Source::Pixels(pixels) = source {
+            b.bytes().copy_from_slice(pixels);
+        }
         let (src, buffer) = (i.image, b.buffer);
 
         // The frame, scaled to fit and centred; the rest of the window is black.
@@ -254,12 +283,16 @@ impl Presenter {
                 &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(vkerr("vkBeginCommandBuffer"))?;
+            // After everything submitted before: a source image is written by earlier submissions.
+            let written = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
             d.cmd_pipeline_barrier(
                 c,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::ALL_COMMANDS,
                 t,
                 vk::DependencyFlags::empty(),
-                &[],
+                &[written],
                 &[],
                 &[
                     barrier(
@@ -278,17 +311,29 @@ impl Presenter {
                     ),
                 ],
             );
-            d.cmd_copy_buffer_to_image(
-                c,
-                buffer,
-                src,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[vk::BufferImageCopy::default().image_subresource(layers).image_extent(vk::Extent3D {
-                    width,
-                    height,
-                    depth: 1,
-                })],
-            );
+            let size = vk::Extent3D { width, height, depth: 1 };
+            match source {
+                Source::Pixels(_) => d.cmd_copy_buffer_to_image(
+                    c,
+                    buffer,
+                    src,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[vk::BufferImageCopy::default().image_subresource(layers).image_extent(size)],
+                ),
+                // A copy keeps the bytes (an sRGB image's are not decoded), unlike a blit.
+                Source::Image(image, sx, sy) => d.cmd_copy_image(
+                    c,
+                    image,
+                    vk::ImageLayout::GENERAL,
+                    src,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[vk::ImageCopy::default()
+                        .src_subresource(layers)
+                        .src_offset(vk::Offset3D { x: sx, y: sy, z: 0 })
+                        .dst_subresource(layers)
+                        .extent(size)],
+                ),
+            }
             d.cmd_clear_color_image(
                 c,
                 dst,

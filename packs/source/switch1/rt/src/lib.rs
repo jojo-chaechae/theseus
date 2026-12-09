@@ -7,7 +7,8 @@
 //! shared. The keyboard stands in for player 1's controller ([`switch1_keyboard`]).
 //!
 //! `THESEUS_HEADLESS=1` opens no window. `THESEUS_SCREENSHOT=<dir>` writes each second's frame to
-//! `<dir>/frame-<second>.png` when it differs from the last one written.
+//! `<dir>/frame-<second>.png` when it differs from the second before's. Frames the GPU rendered
+//! are shown from its images; only a screenshot reads one back.
 
 extern crate theseus_rt;
 
@@ -22,6 +23,7 @@ mod gpu;
 mod pipeline;
 mod png;
 mod render;
+mod textures;
 
 unsafe extern "C" {
     fn rt_fatal(fmt: *const c_char, ...) -> !;
@@ -164,11 +166,12 @@ const LAYOUT_PITCH: u32 = 1;
 const LAYOUT_BLOCK_LINEAR: u32 = 3;
 const FORMAT_A8B8G8R8: u64 = 0x1_0053_2120;
 
-/// Shows one frame: `size` bytes of guest memory at `mem` holding a `width` x `height` surface
-/// with rows of `pitch` bytes, laid out as `layout` (an NvGraphicBuffer's layout field).
+/// Shows one frame: the `crop` (left, top, right, bottom; all zero for the whole surface) of
+/// `size` bytes of guest memory at `mem` holding a `width` x `height` surface with rows of `pitch`
+/// bytes, laid out as `layout` (an NvGraphicBuffer's layout field).
 ///
 /// # Safety
-/// `mem` points to `size` readable bytes.
+/// `mem` points to `size` readable bytes, `crop` to four i32.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn switch1_display_frame(
     mem: *const u8,
@@ -179,11 +182,21 @@ pub unsafe extern "C" fn switch1_display_frame(
     layout: u32,
     block_height_log2: u32,
     format: u64,
+    crop: *const i32,
 ) {
     if format != FORMAT_A8B8G8R8 {
         fatal(format!("frames in color format {format:#x} are not supported"));
     }
-    let (w, h, row) = (width as usize, height as usize, width as usize * 4);
+    // SAFETY: the caller's four i32.
+    let crop = unsafe { std::slice::from_raw_parts(crop, 4) };
+    let (x, y, cw, ch) = match crop {
+        [0, 0, 0, 0] => (0, 0, width as usize, height as usize),
+        &[l, t, r, b] if 0 <= l && l < r && r as u32 <= width && 0 <= t && t < b && b as u32 <= height => {
+            (l as usize, t as usize, (r - l) as usize, (b - t) as usize)
+        }
+        _ => fatal(format!("a frame cropped to {crop:?} of {width}x{height}")),
+    };
+    let (h, row) = (height as usize, width as usize * 4);
     let need = match layout {
         LAYOUT_PITCH => pitch as usize * (h - 1) + row,
         LAYOUT_BLOCK_LINEAR => surface::block_linear_size(pitch as usize, h, block_height_log2),
@@ -192,40 +205,56 @@ pub unsafe extern "C" fn switch1_display_frame(
     if (pitch as usize) < row || need as u64 > size {
         fatal(format!("a {width}x{height} frame of pitch {pitch} does not fit its {size:#x} bytes"));
     }
+    let mut guard = display();
+    let d = guard.as_mut().unwrap();
+    // A frame the GPU rendered is shown from its image, without reading it back, unless a
+    // screenshot is due; without a window and a screenshot nothing is done.
+    let second = d.started.elapsed().as_secs();
+    let shot = d.shots.is_some() && d.last_shot.is_none_or(|(s, _)| s != second);
+    if !shot {
+        let Some(s) = d.screen.as_mut() else { return };
+        let area = [x as u32, y as u32, cw as u32, ch as u32];
+        let shown = gpu::with_frame(mem as usize, area, |image| {
+            pump(s);
+            let size = s.size;
+            s.presenter.present_image(image, (area[0], area[1]), area[2], area[3], size)
+        });
+        if let Some(r) = shown {
+            return r.unwrap_or_else(|e| fatal(e));
+        }
+    }
     gpu::flush(mem as usize, need);
     // SAFETY: the caller's memory, `size` >= `need` bytes.
     let src = unsafe { std::slice::from_raw_parts(mem, need) };
-    let mut guard = display();
-    let d = guard.as_mut().unwrap();
-    d.pixels.resize(row * h, 0);
-    match layout {
-        LAYOUT_PITCH => {
-            for y in 0..h {
-                d.pixels[y * row..(y + 1) * row].copy_from_slice(&src[y * pitch as usize..][..row]);
-            }
-        }
+    let wide;
+    let rows = match layout {
+        LAYOUT_PITCH => src,
         _ => {
-            let mut wide = vec![0u8; pitch as usize * h];
-            surface::deswizzle(src, pitch as usize, h, block_height_log2, &mut wide);
-            for y in 0..h {
-                d.pixels[y * row..(y + 1) * row].copy_from_slice(&wide[y * pitch as usize..][..row]);
-            }
+            let mut w = vec![0u8; pitch as usize * h];
+            surface::deswizzle(src, pitch as usize, h, block_height_log2, &mut w);
+            wide = w;
+            &wide[..]
         }
+    };
+    let out = cw * 4;
+    d.pixels.resize(out * ch, 0);
+    for (i, line) in d.pixels.chunks_exact_mut(out).enumerate() {
+        line.copy_from_slice(&rows[(y + i) * pitch as usize + x * 4..][..out]);
     }
+    let (width, height) = (cw as u32, ch as u32);
     if let Some(dir) = &d.shots {
-        let second = d.started.elapsed().as_secs();
         let hash = fnv(&d.pixels);
         if d.last_shot.is_none_or(|(s, h)| s != second && h != hash) {
             let p = dir.join(format!("frame-{second:05}.png"));
             std::fs::write(&p, png::encode(&d.pixels, width, height))
                 .unwrap_or_else(|e| fatal(format!("{}: {e}", p.display())));
-            d.last_shot = Some((second, hash));
         }
+        d.last_shot = Some((second, hash));
     }
     if let Some(s) = d.screen.as_mut() {
         pump(s);
         let size = s.size;
-        s.presenter.present(&d.pixels, w as u32, h as u32, size).unwrap_or_else(|e| fatal(e));
+        s.presenter.present(&d.pixels, width, height, size).unwrap_or_else(|e| fatal(e));
     }
 }
 
