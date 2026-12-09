@@ -117,6 +117,8 @@ struct T<'o> {
     /// Constant buffer 0 offsets of the storage buffers global memory reads may go to.
     storage: Vec<u32>,
     storage_vars: HashMap<usize, Id>,
+    /// The thread's local memory (LDL, STL), made on first use.
+    local_mem: Option<Id>,
     interface: Vec<Id>,
     pc: Id,
     stacks: [Option<(Id, Id)>; 3],
@@ -156,6 +158,7 @@ impl<'o> T<'o> {
             cc: [None; 4],
             storage: Vec::new(),
             storage_vars: HashMap::new(),
+            local_mem: None,
             interface: Vec::new(),
             pc,
             stacks: [None; 3],
@@ -1602,6 +1605,53 @@ impl<'o> T<'o> {
 
     /// LDG: a global memory read, from whichever of the program's storage buffers holds the
     /// address (0 if none does). Encoding after Eden's `load_store_memory.cpp`.
+    /// LDL and STL: 32, 64 or 128 bits of the thread's local memory at register + offset. The
+    /// memory is a fixed array of words, indexed modulo its size.
+    fn local_access(&mut self, insn: u64, store: bool) -> Result<(), String> {
+        const WORDS: u32 = 1024;
+        let (u, size) = (self.u, bits(insn, 48, 3));
+        let words = match size {
+            4 => 1,
+            5 => 2,
+            6 => 4,
+            _ => return Err(self.err(format!("LDL/STL of size {size}"))),
+        };
+        let reg = bits(insn, 0, 8);
+        if words > 1 && !(reg + words - 1 < RZ && reg.is_multiple_of(words)) {
+            return Err(self.err(format!("LDL/STL of {words} words at R{reg}")));
+        }
+        let mem = match self.local_mem {
+            Some(m) => m,
+            None => {
+                let arr = self.m.array(u, WORDS);
+                let m = self.m.local(arr);
+                self.local_mem = Some(m);
+                m
+            }
+        };
+        let base = self.reg8(insn);
+        let off = self.cu(sext(bits(insn, 20, 24), 24) as u32);
+        let addr = self.m.op(OP_I_ADD, u, &[base, off]);
+        let two = self.cu(2);
+        let word = self.m.op(OP_SHIFT_RIGHT_LOGICAL, u, &[addr, two]);
+        let p = self.m.ptr(SC_FUNCTION, u);
+        for k in 0..words {
+            let kc = self.cu(k);
+            let i = self.m.op(OP_I_ADD, u, &[word, kc]);
+            let mask = self.cu(WORDS - 1);
+            let i = self.m.op(OP_BITWISE_AND, u, &[i, mask]);
+            let ptr = self.m.op(OP_ACCESS_CHAIN, p, &[mem, i]);
+            if store {
+                let v = self.x(reg + k);
+                self.m.emit(OP_STORE, &[ptr, v]);
+            } else {
+                let v = self.m.op(OP_LOAD, u, &[ptr]);
+                self.set_x(reg + k, v);
+            }
+        }
+        Ok(())
+    }
+
     fn ldg(&mut self, insn: u64) -> Result<(), String> {
         let (u, b) = (self.u, self.b);
         let (dest, a, size) = (bits(insn, 0, 8), bits(insn, 8, 8), bits(insn, 48, 3));
@@ -2431,6 +2481,8 @@ impl<'o> T<'o> {
             }
             Op::LDC => self.ldc(insn)?,
             Op::LDG => self.ldg(insn)?,
+            Op::LDL => self.local_access(insn, false)?,
+            Op::STL => self.local_access(insn, true)?,
             Op::ALD => self.ald(insn)?,
             Op::AST => self.ast(insn)?,
             Op::IPA => self.ipa(insn)?,
