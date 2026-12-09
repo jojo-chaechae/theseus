@@ -1015,12 +1015,18 @@ impl Renderer {
     /// The view and sampler of texture `t` of the program of `stage` (0 vertex, 1 fragment).
     fn sampled(&mut self, d: &Draw, stage: usize, t: &shader::Texture) -> (vk::ImageView, vk::Sampler) {
         let r = d.regs;
-        let slot = r[0x982] as usize;
-        let (cva, csize) = d.cbufs[stage][slot.min(shader::CBUFS as usize - 1)];
-        if slot >= shader::CBUFS as usize || cva == 0 || t.handle_offset + 4 > csize {
-            fatal(format!("a texture handle at {:#x} of constant buffer {slot}, which is not bound", t.handle_offset));
+        let slot = if t.cbuf == shader::TEXTURE_CBUF { r[0x982] as usize } else { t.cbuf as usize };
+        let word = |slot: usize, offset: u32| {
+            let (cva, csize) = d.cbufs[stage][slot.min(shader::CBUFS as usize - 1)];
+            if slot >= shader::CBUFS as usize || cva == 0 || offset + 4 > csize {
+                fatal(format!("a texture handle at {offset:#x} of constant buffer {slot}, which is not bound"));
+            }
+            read::<1>(cva + offset as u64)[0]
+        };
+        let mut raw = word(slot, t.handle_offset);
+        if let Some((slot, offset)) = t.or {
+            raw |= word(slot as usize, offset);
         }
-        let raw = read::<1>(cva + t.handle_offset as u64)[0];
         let (ti, si) = tex::handle(raw, r[0x48d] & 1 != 0);
         if ti > r[0x55f] || si > r[0x559] {
             fatal(format!(
@@ -1391,9 +1397,12 @@ impl Renderer {
         // Indices: copied, u8 widened to u16, the restart index made all ones; their range.
         let topology = pipeline::topology(r[0x586] & 0xffff);
         let restart = r[0x591] & 1 != 0 && pipeline::restartable(topology);
-        let (count, lo, hi, index) = if d.indexed {
-            let (count, first) = (r[0x5f8], r[0x5f7] as u64);
+        // Quads (topology 7) are drawn as two triangles each, through an index buffer.
+        let quads = r[0x586] & 0xffff == 7;
+        let (count, lo, hi, index) = if d.indexed || quads {
+            let (count, first) = if d.indexed { (r[0x5f8], r[0x5f7] as u64) } else { (r[0x35e], r[0x35d] as u64) };
             let size = match r[0x5f6] {
+                _ if !d.indexed => 4,
                 0 => 1,
                 1 => 2,
                 2 => 4,
@@ -1402,18 +1411,34 @@ impl Renderer {
             if count == 0 {
                 return;
             }
-            let bytes = count as u64 * size;
-            let src = crate::gpu::translate(va_of(r[0x5f2], r[0x5f3]) + first * size, bytes) as usize;
-            let src = Self::mem(src, bytes as usize);
-            let wide = size.max(2) as usize;
-            let (buf, off, dst) = self.stream(count as u64 * wide as u64);
+            let out_count = if quads { count / 4 * 6 } else { count };
+            if out_count == 0 {
+                return;
+            }
+            let src: &[u8] = if d.indexed {
+                let bytes = count as u64 * size;
+                let src = crate::gpu::translate(va_of(r[0x5f2], r[0x5f3]) + first * size, bytes) as usize;
+                Self::mem(src, bytes as usize)
+            } else {
+                &[]
+            };
+            let wide = if d.indexed { size.max(2) as usize } else { 4 };
+            let (buf, off, dst) = self.stream(out_count as u64 * wide as u64);
             let (mut min, mut max) = (u32::MAX, 0);
-            for (i, out) in dst.chunks_exact_mut(wide).take(count as usize).enumerate() {
-                let mut v = match size {
+            let at = |i: usize| -> u32 {
+                if !d.indexed {
+                    return (first as u32).wrapping_add(i as u32);
+                }
+                match size {
                     1 => src[i] as u32,
                     2 => u16::from_le_bytes([src[2 * i], src[2 * i + 1]]) as u32,
                     _ => u32::from_le_bytes(src[4 * i..4 * i + 4].try_into().unwrap()),
-                };
+                }
+            };
+            for (k, out) in dst.chunks_exact_mut(wide).take(out_count as usize).enumerate() {
+                // A quad's vertices 0 1 2 3 make the triangles 0 1 2 and 0 2 3.
+                let i = if quads { k / 6 * 4 + [0, 1, 2, 0, 2, 3][k % 6] } else { k };
+                let mut v = at(i);
                 if restart && v == r[0x592] {
                     v = u32::MAX;
                 } else {
@@ -1425,9 +1450,9 @@ impl Renderer {
             if min > max {
                 return;
             }
-            let base = r[0x50d] as i32 as i64;
+            let base = if d.indexed { r[0x50d] as i32 as i64 } else { 0 };
             let ty = if wide == 2 { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 };
-            (count, min as i64 + base, max as i64 + base + 1, Some((buf, off, ty, -(min as i32))))
+            (out_count, min as i64 + base, max as i64 + base + 1, Some((buf, off, ty, -(min as i32))))
         } else {
             let (first, count) = (r[0x35d] as i64, r[0x35e]);
             if count == 0 {

@@ -82,11 +82,19 @@ pub enum TextureKind {
     Cube,
 }
 
-/// A texture a program samples: its handle's byte offset in the bindless constant buffer, and
-/// how it is sampled. Bound at binding `CBUFS + index` in the program's set.
+/// `Texture::cbuf` of a texture whose handle is in the draw's texture constant buffer.
+pub const TEXTURE_CBUF: u32 = u32::MAX;
+
+/// A texture a program samples: its handle's byte offset in a constant buffer (the draw's
+/// texture constant buffer, or the one `cbuf` names, where a bindless sample's handle came from),
+/// and how it is sampled. Bound at binding `CBUFS + index` in the program's set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Texture {
+    pub cbuf: u32,
     pub handle_offset: u32,
+    /// A second constant buffer word the handle is ORed with (the sampler half of a bindless
+    /// handle, as (buffer, byte offset)).
+    pub or: Option<(u32, u32)>,
     pub kind: TextureKind,
     pub depth: bool,
 }

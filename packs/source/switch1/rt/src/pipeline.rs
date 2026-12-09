@@ -20,6 +20,7 @@ pub fn topology(t: u32) -> vk::PrimitiveTopology {
         4 => T::TRIANGLE_LIST,
         5 => T::TRIANGLE_STRIP,
         6 => T::TRIANGLE_FAN,
+        7 => T::TRIANGLE_LIST, // quads: drawn as two triangles each (render.rs)
         0xa => T::LINE_LIST_WITH_ADJACENCY,
         0xb => T::LINE_STRIP_WITH_ADJACENCY,
         0xc => T::TRIANGLE_LIST_WITH_ADJACENCY,

@@ -13,7 +13,9 @@
 use std::collections::{BTreeSet, HashMap};
 
 use super::spirv::*;
-use super::{AttribType, CBUFS, Op, Options, STORAGE, Shader, Stage, TEXTURES, Texture, TextureKind, decode};
+use super::{
+    AttribType, CBUFS, Op, Options, STORAGE, Shader, Stage, TEXTURE_CBUF, TEXTURES, Texture, TextureKind, decode,
+};
 
 const DONE: u32 = u32::MAX;
 const RZ: u32 = 255;
@@ -31,6 +33,9 @@ fn sext(v: u32, n: u32) -> i32 {
 }
 
 /// The address of the instruction after the one at `a` (scheduling words skipped).
+/// A bindless handle's constant buffer words: (buffer, byte offset, a second word ORed in).
+type HandleSource = (u32, u32, Option<(u32, u32)>);
+
 fn next(a: u32) -> u32 {
     if (a + 8).is_multiple_of(32) { a + 16 } else { a + 8 }
 }
@@ -1307,7 +1312,7 @@ impl<'o> T<'o> {
     /// value for depth textures.
     fn sample_texture(
         &mut self,
-        handle: u32,
+        (cbuf, handle, or): (u32, u32, Option<(u32, u32)>),
         kind: TextureKind,
         cs: Vec<Id>,
         lod: Option<Id>,
@@ -1316,7 +1321,7 @@ impl<'o> T<'o> {
     ) -> Result<Id, String> {
         use TextureKind::*;
         let depth = dref.is_some();
-        let var = self.texture_var(Texture { handle_offset: handle, kind, depth });
+        let var = self.texture_var(Texture { cbuf, handle_offset: handle, or, kind, depth });
         let si_ty = {
             let dim = match kind {
                 D1 => 0,
@@ -1387,7 +1392,7 @@ impl<'o> T<'o> {
         let Some((kind, depth)) = self.sampled_shape(handle) else {
             return Err(self.err("TXQ of a texture the program does not sample"));
         };
-        let tex = Texture { handle_offset: handle, kind, depth };
+        let tex = Texture { cbuf: TEXTURE_CBUF, handle_offset: handle, or: None, kind, depth };
         let var = self.texture_var(tex);
         let dim = match tex.kind {
             D1 => 0,
@@ -1430,11 +1435,71 @@ impl<'o> T<'o> {
         Ok(())
     }
 
-    fn tex(&mut self, insn: u64) -> Result<(), String> {
+    /// Where the bindless texture handle in register `reg` at address `at` came from: the
+    /// constant buffer word (buffer, byte offset) a straight-line run of instructions before it
+    /// loaded, or ORed from two such words. Blocks are not tracked across branches (a program
+    /// with BRX makes every instruction its own block), so this looks at the code itself.
+    fn handle_source(&self, at: u32, reg: u32) -> Option<HandleSource> {
+        let mut a = at;
+        for _ in 0..512 {
+            a = a.checked_sub(if a % 32 == 8 { 16 } else { 8 })?;
+            if a < 8 {
+                return None;
+            }
+            let insn = self.insn(a);
+            let op = decode(insn)?;
+            // (KIL ends only the killed lanes: the run goes on for the others.)
+            if matches!(op, Op::BRA | Op::BRX | Op::EXIT | Op::SYNC | Op::BRK | Op::CONT) {
+                return None;
+            }
+            if bits(insn, 0, 8) != reg || matches!(op, Op::SSY | Op::PBK | Op::PCNT) {
+                continue;
+            }
+            if bits(insn, 16, 3) != PT || bit(insn, 19) {
+                return None;
+            }
+            return match op {
+                Op::MOV_cbuf if bits(insn, 39, 4) == 0xf => Some((bits(insn, 34, 5), bits(insn, 20, 14) * 4, None)),
+                Op::LDC if bits(insn, 44, 2) == 0 && bits(insn, 48, 3) == 4 && bits(insn, 8, 8) == RZ => {
+                    Some((bits(insn, 36, 5), sext(bits(insn, 20, 16), 16) as u32, None))
+                }
+                Op::LOP_cbuf
+                    if bits(insn, 41, 2) == 1
+                        && !bit(insn, 39)
+                        && !bit(insn, 40)
+                        && !bit(insn, 43)
+                        && bits(insn, 44, 2) == 0 =>
+                {
+                    let (index, offset, none) = self.handle_source(a, bits(insn, 8, 8))?;
+                    none.is_none().then_some((index, offset, Some((bits(insn, 34, 5), bits(insn, 20, 14) * 4))))
+                }
+                _ => None,
+            };
+        }
+        None
+    }
+
+    /// TEX and TEX_b: the latter takes its handle from a register, which must have been read
+    /// straight from a constant buffer (the handle's place there is what the program is bound to).
+    fn tex(&mut self, insn: u64, bindless: bool) -> Result<(), String> {
         use TextureKind::*;
-        let (dest, ra, rb) = (bits(insn, 0, 8), bits(insn, 8, 8), bits(insn, 20, 8));
-        let (mask, handle, blod) = (bits(insn, 31, 4), bits(insn, 36, 13) * 4, bits(insn, 55, 3));
-        let (dc, sparse, aoffi, lc) = (bit(insn, 50), bits(insn, 51, 3), bit(insn, 54), bit(insn, 58));
+        let (dest, ra, mut rb) = (bits(insn, 0, 8), bits(insn, 8, 8), bits(insn, 20, 8));
+        let mask = bits(insn, 31, 4);
+        // TEX_b has no constant buffer offset: its options sit where the offset would be.
+        let (mut handle, blod, aoffi, lc) = if bindless {
+            (0, bits(insn, 37, 3), bit(insn, 36), bit(insn, 40))
+        } else {
+            (bits(insn, 36, 13) * 4, bits(insn, 55, 3), bit(insn, 54), bit(insn, 58))
+        };
+        let (mut cbuf, mut or) = (TEXTURE_CBUF, None);
+        if bindless {
+            let Some((index, offset, second)) = self.handle_source(self.at, rb) else {
+                return Err(self.err(format!("TEX_b with a handle (R{rb}) that is not read from a constant buffer")));
+            };
+            (cbuf, handle, or) = (index, offset, second);
+            rb += 1;
+        }
+        let (dc, sparse) = (bit(insn, 50), bits(insn, 51, 3));
         if lc || sparse != PT || !matches!(blod, 0 | 1 | 3) {
             return Err(self.err("TEX with LOD clamp, bias, a sparse predicate or a level adjustment"));
         }
@@ -1473,7 +1538,7 @@ impl<'o> T<'o> {
             let layer = self.m.op(OP_BIT_FIELD_U_EXTRACT, self.u, &[layer, zero, n]);
             cs.push(self.m.op(OP_CONVERT_U_TO_F, self.f, &[layer]));
         }
-        let sample = self.sample_texture(handle, kind, cs, lod, dref, offset)?;
+        let sample = self.sample_texture((cbuf, handle, or), kind, cs, lod, dref, offset)?;
         let mut d = dest;
         for c in 0..4 {
             if mask >> c & 1 != 0 {
@@ -1532,7 +1597,7 @@ impl<'o> T<'o> {
         };
         let dref = dref.map(|d| self.fx(d));
         let depth = dref.is_some();
-        let sample = self.sample_texture(handle, kind, cs, lod, dref, None)?;
+        let sample = self.sample_texture((TEXTURE_CBUF, handle, None), kind, cs, lod, dref, None)?;
         let comps: u32 = if dest_b == RZ {
             *[1, 2, 4, 8, 3, 9, 10, 12].get(swizzle as usize).ok_or_else(|| self.err("TEXS swizzle"))?
         } else {
@@ -2130,8 +2195,11 @@ impl<'o> T<'o> {
             Op::SHFL => {
                 // Only the quad forms fragment programs use for derivatives: the mask is the quad
                 // mask and the lane is an immediate.
+                // The lane may be RZ for lane 0.
                 let (lane, mask) = (bits(insn, 20, 5), bits(insn, 34, 13));
-                if self.stage != Stage::Fragment || !bit(insn, 28) || !bit(insn, 29) || mask != (28 << 8 | 3) {
+                let lane_known = bit(insn, 28) || bits(insn, 20, 8) == RZ;
+                let lane = if bit(insn, 28) { lane } else { 0 };
+                if self.stage != Stage::Fragment || !lane_known || !bit(insn, 29) || mask != (28 << 8 | 3) {
                     return Err(self.err("SHFL other than a quad shuffle with immediate operands"));
                 }
                 let src = self.reg8(insn);
@@ -2490,7 +2558,8 @@ impl<'o> T<'o> {
             Op::AST => self.ast(insn)?,
             Op::IPA => self.ipa(insn)?,
             Op::TEXS => self.texs(insn)?,
-            Op::TEX => self.tex(insn)?,
+            Op::TEX => self.tex(insn, false)?,
+            Op::TEX_b => self.tex(insn, true)?,
             Op::TXQ => self.txq(insn)?,
             _ => return Err(self.err(format!("{op:?} is not implemented"))),
         }

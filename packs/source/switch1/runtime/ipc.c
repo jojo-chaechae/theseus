@@ -282,6 +282,7 @@ void svc_send_sync_request(ThCtx *c, uint64_t msg, uint32_t handle) {
     if (trace) fprintf(stderr, "[ipc] %s%s %u\n", is_control ? "control " : "", target->name, r.cmd);
     if (is_control) control(s, &r);
     else target->handle(target, &r);
+    if (trace && r.rc) fprintf(stderr, "[ipc]   -> result %#x\n", r.rc);
 
     // The reply. Objects go into the domain, or out as sessions (before other moved handles).
     uint32_t objs[8];

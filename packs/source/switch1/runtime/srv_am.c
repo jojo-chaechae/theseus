@@ -448,6 +448,12 @@ static void self_controller(SObj *self, Req *r) {
     case 40: // CreateManagedDisplayLayer -> layer
         out_u64(r, vi_layer_new());
         return;
+    case 44: { // CreateManagedDisplaySeparableLayer -> display layer, recording layer
+        uint64_t *l = out_reserve(r, 16);
+        l[0] = vi_layer_new();
+        l[1] = vi_layer_new();
+        return;
+    }
     case 69: // IsAutoSleepDisabled
         out_reserve(r, 1);
         return;

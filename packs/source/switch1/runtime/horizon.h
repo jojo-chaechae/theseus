@@ -96,6 +96,10 @@ struct KObj {
     KObj **sync;        // W_SYNC: the objects waited on
     int nsync;
     int sync_cancel;    // CancelSynchronization pending
+    ThCtx *ctx;         // the live context, as of the last svc
+    int pause_req;      // SetThreadActivity(paused): park at the next svc boundary
+    int parked, in_svc; // parked in a safepoint; between a svc's entry and exit safepoints
+    pthread_cond_t pcond;
 
     // K_EVENT_R: signaled; K_EVENT_W: peer is the readable end
     int signaled;
@@ -132,6 +136,11 @@ void event_clear(KObj *readable);
 
 // SVC handlers in kernel.c.
 void svc_create_thread(ThCtx *c);
+void svc_set_thread_activity(ThCtx *c);
+void svc_get_thread_context(ThCtx *c);
+// Called around every svc: a paused thread parks at these.
+void kernel_svc_enter(ThCtx *c);
+void kernel_svc_leave(void);
 void svc_start_thread(ThCtx *c);
 _Noreturn void svc_exit_thread(void);
 void svc_sleep_thread(ThCtx *c);
@@ -253,6 +262,9 @@ SObj *srv_set_open(void);
 SObj *srv_hid_open(void);
 SObj *srv_vi_open(void);
 SObj *srv_pl_open(void);
+SObj *srv_nifm_open(void);
+SObj *srv_bsd_open(void);
+SObj *srv_ssl_open(void);
 // Audio output (sink.c): frames of interleaved 16-bit samples; sink_queued is the frames put and
 // not yet played.
 typedef struct Sink Sink;

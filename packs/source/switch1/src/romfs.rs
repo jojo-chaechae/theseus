@@ -95,13 +95,10 @@ impl Patch {
         let upper = nca.counter_upper(idx)?;
         let ex_table = nca.read(idx, ex_off, ex_size.next_multiple_of(0x200) as usize)?;
         let (ex, data_end) = bucket_entries(&ex_table, &h[0x130..0x140], 0x10)?;
-        // The table covers the patch data up to the indirect table; the indirect table itself
-        // (up to the AES-CTR-extended table) is plain AES-CTR with the section's counter.
-        if data_end > ind_off {
-            return err(format!(
-                "AES-CTR-extended table ends at {data_end:#x}, past the indirect table at {ind_off:#x}"
-            ));
-        }
+        // The table covers the patch data up to the indirect table; some updates' tables run on
+        // over the indirect and AES-CTR-extended tables, which are read on their own (plain
+        // AES-CTR with the section's counter), so the patch data ends there.
+        let data_end = data_end.min(ind_off);
         let ctr_ex = ex.iter().map(|e| (u64le(e, 0), e[8] == 0, u32le(e, 12))).collect();
         let mut p = Patch { nca, idx, upper, indirect: Vec::new(), end: 0, ctr_ex, data_end };
         let ind_table = p.nca.read(idx, ind_off, ind_size as usize)?;

@@ -4,6 +4,14 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` runs Doki Doki Literature Club Plus (Unity, IL2CPP) to its title screen. Added
+  MapPhysicalMemory/UnmapPhysicalMemory, SetThreadActivity and GetThreadContext3 (threads pause
+  at their next svc, which is what the Unity garbage collector needs), offline `nifm`, `bsd` and
+  `ssl`, `am` CreateManagedDisplaySeparableLayer, bindless `TEX_b` (handles read from constant
+  buffer words, ORed halves included), a SHFL lane in RZ, and quad draws (two triangles per
+  quad). Update patches whose AES-CTR-extended table runs past the indirect table now load.
+  `THESEUS_TRACE_IPC=1` also prints failing results.
+
 - `switch1` video: the host1x command buffers of `nvhost-nvdec` and `nvhost-vic` run when they are
   submitted. NVDEC decodes VP9 (the frame headers are rebuilt from the picture info and the
   probability tables, libavcodec decodes), VIC converts the decoded frame to the output surface

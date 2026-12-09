@@ -93,6 +93,7 @@ static void thread_init(KObj *t) {
     pthread_condattr_init(&a);
     pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
     pthread_cond_init(&t->cond, &a);
+    pthread_cond_init(&t->pcond, &a);
     pthread_condattr_destroy(&a);
     if (nthreads == MAX_THREADS) rt_fatal("switch1: more than %d threads", MAX_THREADS);
     threads[nthreads++] = t;
@@ -653,4 +654,89 @@ void svc_close_handle(ThCtx *c) {
     }
     pthread_mutex_unlock(&klock);
     c->x[0] = o ? RC_SUCCESS : RC_INVALID_HANDLE;
+}
+
+// ---- pausing threads -------------------------------------------------------------------------
+
+// SetThreadActivity pauses a thread cooperatively: it parks at the next svc boundary (a thread
+// inside a svc, blocked or not, parks on the way out), where its context is whole. A thread that
+// runs on without a svc for a while is waited for, then given up on.
+static void park_if_paused(KObj *t) {
+    pthread_mutex_lock(&klock);
+    while (t->pause_req) {
+        t->parked = 1;
+        pthread_cond_broadcast(&t->pcond);
+        pthread_cond_wait(&t->pcond, &klock);
+    }
+    t->parked = 0;
+    pthread_mutex_unlock(&klock);
+}
+
+void kernel_svc_enter(ThCtx *c) {
+    KObj *t = self();
+    t->ctx = c;
+    for (;;) {
+        if (__atomic_load_n(&t->pause_req, __ATOMIC_SEQ_CST)) park_if_paused(t);
+        __atomic_store_n(&t->in_svc, 1, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&t->pause_req, __ATOMIC_SEQ_CST)) return;
+        __atomic_store_n(&t->in_svc, 0, __ATOMIC_SEQ_CST);
+    }
+}
+
+void kernel_svc_leave(void) {
+    KObj *t = self();
+    __atomic_store_n(&t->in_svc, 0, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&t->pause_req, __ATOMIC_SEQ_CST)) park_if_paused(t);
+}
+
+// SetThreadActivity(thread, activity): 0 runnable, 1 paused.
+void svc_set_thread_activity(ThCtx *c) {
+    uint32_t activity = (uint32_t)c->x[1];
+    if (activity > 1) {
+        c->x[0] = RC_INVALID_ENUM;
+        return;
+    }
+    pthread_mutex_lock(&klock);
+    KObj *t = thread_get((uint32_t)c->x[0]);
+    if (!t || t == self()) {
+        pthread_mutex_unlock(&klock);
+        c->x[0] = t ? RC_INVALID_STATE : RC_INVALID_HANDLE;
+        return;
+    }
+    if (activity == 0) {
+        __atomic_store_n(&t->pause_req, 0, __ATOMIC_SEQ_CST);
+        pthread_cond_broadcast(&t->pcond);
+    } else {
+        __atomic_store_n(&t->pause_req, 1, __ATOMIC_SEQ_CST);
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        ts.tv_sec += 5;
+        while (!t->parked && !t->exited && !__atomic_load_n(&t->in_svc, __ATOMIC_SEQ_CST) && t->started)
+            if (pthread_cond_timedwait(&t->pcond, &klock, &ts)) break;
+    }
+    pthread_mutex_unlock(&klock);
+    c->x[0] = RC_SUCCESS;
+}
+
+// GetThreadContext3(out, thread): the registers as of the thread's last svc, as a ThreadContext
+// (r[29], fp, lr, sp, pc, psr, fpu[32], fpcr, fpsr, tpidr).
+void svc_get_thread_context(ThCtx *c) {
+    uint8_t *o = (uint8_t *)c->x[0];
+    pthread_mutex_lock(&klock);
+    KObj *t = thread_get((uint32_t)c->x[1]);
+    const ThCtx *s = t ? (t->ctx ? t->ctx : &t->init) : NULL;
+    if (s) {
+        memset(o, 0, 0x320);
+        memcpy(o, s->x, 31 * 8); // r0-r28, fp, lr
+        memcpy(o + 0xf8, &s->sp, 8);
+        memcpy(o + 0x100, &s->pc, 8);
+        uint32_t psr = (uint32_t)s->n << 31 | (uint32_t)s->z << 30 | (uint32_t)s->c << 29 | (uint32_t)s->v << 28;
+        memcpy(o + 0x108, &psr, 4);
+        memcpy(o + 0x110, s->vreg, 32 * 16);
+        memcpy(o + 0x310, &s->fpcr, 4);
+        memcpy(o + 0x314, &s->fpsr, 4);
+        memcpy(o + 0x318, &s->tpidr, 8);
+    }
+    pthread_mutex_unlock(&klock);
+    c->x[0] = s ? RC_SUCCESS : RC_INVALID_HANDLE;
 }

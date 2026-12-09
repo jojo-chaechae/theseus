@@ -78,6 +78,7 @@ static uint64_t heap_size;
 
 #define MAX_REGIONS 4096
 #define ATTR_LOCKED 1
+#define ATTR_PHYS 0x80000000u
 
 // Sets [addr, addr + size) to one region (MS_FREE: none), splitting what it overlaps.
 static void region_set(uint64_t addr, uint64_t size, uint32_t state, uint32_t attr, uint32_t perm) {
@@ -212,7 +213,8 @@ static void svc_query_memory(ThCtx *c) {
     memcpy(o, &r.addr, 8);
     memcpy(o + 8, &r.size, 8);
     memcpy(o + 16, &r.state, 4);
-    memcpy(o + 20, &r.attr, 4);
+    uint32_t attr = r.attr & ~ATTR_PHYS;
+    memcpy(o + 20, &attr, 4);
     memcpy(o + 24, &r.perm, 4);
     memcpy(o + 28, &zero, 4);
     memcpy(o + 32, &zero, 4);
@@ -249,7 +251,7 @@ static uint32_t check_map(uint64_t dst, uint64_t src, uint64_t size, int unmap) 
     if (dst < STACK_BASE || dst + size > STACK_BASE + STACK_SIZE || dst + size < dst) return RC_INVALID_MEMORY_REGION;
     Region d = query(dst), s = query(src);
     if (d.addr + d.size < dst + size || s.addr + s.size < src + size) return RC_INVALID_CURRENT_MEMORY;
-    if (unmap ? d.state != MS_STACK || !(s.attr & ATTR_LOCKED) : d.state != MS_FREE || s.attr || !(s.perm & PERM_W))
+    if (unmap ? d.state != MS_STACK || !(s.attr & ATTR_LOCKED) : d.state != MS_FREE || (s.attr & ~ATTR_PHYS) || !(s.perm & PERM_W))
         return RC_INVALID_CURRENT_MEMORY;
     return RC_SUCCESS;
 }
@@ -270,15 +272,50 @@ static void svc_map_memory(ThCtx *c, int unmap) {
         if (mmap((void *)src, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
             rt_fatal("switch1: cannot reserve %#llx: %s", (unsigned long long)src, strerror(errno));
         region_set(dst, size, MS_STACK, 0, PERM_R | PERM_W);
-        region_set(src, size, s.state, ATTR_LOCKED, 0);
+        region_set(src, size, s.state, ATTR_LOCKED | (s.attr & ATTR_PHYS), 0);
     } else if (rc == RC_SUCCESS) {
         Region s = query(src);
         move_pages(dst, src, size); // replaces the reservation
         region_set(dst, size, MS_FREE, 0, 0);
-        region_set(src, size, s.state, 0, PERM_R | PERM_W);
+        region_set(src, size, s.state, s.attr & ATTR_PHYS, PERM_R | PERM_W);
     }
     pthread_mutex_unlock(&mem_lock);
     c->x[0] = rc;
+}
+
+// MapPhysicalMemory / UnmapPhysicalMemory: the free pages of a range in the alias region get
+// fresh zeroed memory (the title's system resource pool) and are returned on unmap. Pages
+// mapped this way carry ATTR_PHYS so an unmap leaves the title's other mappings alone.
+static void svc_map_physical_memory(ThCtx *c, int unmap) {
+    uint64_t addr = c->x[0], size = c->x[1];
+    if (addr & 0xfff) {
+        c->x[0] = RC_INVALID_ADDRESS;
+        return;
+    }
+    if (!size || size & 0xfff) {
+        c->x[0] = RC_INVALID_SIZE;
+        return;
+    }
+    if (addr < ALIAS_BASE || addr + size > ALIAS_BASE + ALIAS_SIZE || addr + size < addr) {
+        c->x[0] = RC_INVALID_MEMORY_REGION;
+        return;
+    }
+    pthread_mutex_lock(&mem_lock);
+    uint64_t end = addr + size;
+    for (uint64_t a = addr; a < end;) {
+        Region r = query(a);
+        uint64_t n = r.addr + r.size < end ? r.addr + r.size - a : end - a;
+        if (!unmap && r.state == MS_FREE) {
+            map_fixed(a, n);
+            region_set(a, n, MS_NORMAL, ATTR_PHYS, PERM_R | PERM_W);
+        } else if (unmap && r.state != MS_FREE && (r.attr & ATTR_PHYS)) {
+            munmap((void *)a, n);
+            region_set(a, n, MS_FREE, 0, 0);
+        }
+        a += n;
+    }
+    pthread_mutex_unlock(&mem_lock);
+    c->x[0] = RC_SUCCESS;
 }
 
 // SetMemoryAttribute(addr, size, mask, attribute): only "uncached" (8), which the host's
@@ -406,7 +443,7 @@ static void break_frames(const ThCtx *c) {
     }
 }
 
-void plat_svc(ThCtx *c, uint32_t imm) {
+static void svc_dispatch(ThCtx *c, uint32_t imm) {
     switch (imm) {
     case 0x01: svc_set_heap_size(c); return;
     case 0x03: svc_set_memory_attribute(c); return;
@@ -455,11 +492,21 @@ void plat_svc(ThCtx *c, uint32_t imm) {
         c->x[0] = RC_SUCCESS;
         return;
     case 0x29: svc_get_info(c, imm); return;
+    case 0x2c: svc_map_physical_memory(c, 0); return;
+    case 0x2d: svc_map_physical_memory(c, 1); return;
+    case 0x32: svc_set_thread_activity(c); return;
+    case 0x33: svc_get_thread_context(c); return;
     case 0x34: svc_wait_for_address(c); return;
     case 0x35: svc_signal_to_address(c); return;
     case 0x45: svc_create_event(c); return;
     }
     unimplemented(c, imm, NULL);
+}
+
+void plat_svc(ThCtx *c, uint32_t imm) {
+    kernel_svc_enter(c);
+    svc_dispatch(c, imm);
+    kernel_svc_leave();
 }
 
 int plat_sysread(ThCtx *c, uint32_t reg, uint64_t *out) {

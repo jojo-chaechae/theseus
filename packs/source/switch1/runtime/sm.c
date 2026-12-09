@@ -36,6 +36,13 @@ static const Service services[] = {
     {"audren:u", srv_audren_open},
     {"audout:u", srv_audout_open},
     {"mm:u", srv_mm_open},
+    {"ssl", srv_ssl_open},
+    {"bsd:u", srv_bsd_open},
+    {"bsd:s", srv_bsd_open},
+    {"bsd:a", srv_bsd_open},
+    {"nifm:u", srv_nifm_open},
+    {"nifm:a", srv_nifm_open},
+    {"nifm:s", srv_nifm_open},
     {NULL, NULL},
 };
 
