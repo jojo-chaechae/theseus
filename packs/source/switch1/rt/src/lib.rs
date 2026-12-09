@@ -232,7 +232,10 @@ pub unsafe extern "C" fn switch1_display_frame(
     }
     // The draws of the frame after F10 are dumped: on from this frame's end, off at the next.
     let was_on = DUMP_ON.swap(false, Ordering::Relaxed);
-    if !was_on && DUMP_ARM.swap(false, Ordering::Relaxed) {
+    if was_on {
+        eprintln!("theseus: switch1: draw dump done; the window is responsive again");
+    } else if DUMP_ARM.swap(false, Ordering::Relaxed) {
+        eprintln!("theseus: switch1: dumping the next frame's draws; the window freezes until it is done");
         DUMP_ON.store(true, Ordering::Relaxed);
     }
     let mut guard = display();
