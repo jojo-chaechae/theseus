@@ -8,13 +8,14 @@
 //!
 //! `THESEUS_HEADLESS=1` opens no window. `THESEUS_SCREENSHOT=<dir>` writes each second's frame to
 //! `<dir>/frame-<second>.png` when it differs from the second before's. Frames the GPU rendered
-//! are shown from its images; only a screenshot reads one back.
+//! are shown from its images; only a screenshot reads one back. With it set, F9 writes the next
+//! 40 frames as `<dir>/burst-<n>.png`.
 
 extern crate theseus_rt;
 
 use std::ffi::{CString, c_char};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use switch1_gpu::surface;
@@ -89,6 +90,12 @@ fn open_screen() -> Result<Screen, String> {
 /// Player 1's buttons from the keyboard (NpadButton bits) and the left stick.
 static KEYS: AtomicU64 = AtomicU64::new(0);
 
+/// F9 with `THESEUS_SCREENSHOT` set: the next frames to write as `burst-<n>.png`, one per frame.
+static BURST: AtomicU32 = AtomicU32::new(0);
+static BURST_N: AtomicU32 = AtomicU32::new(0);
+const BURST_FRAMES: u32 = 40;
+const KEY_F9: u32 = 66;
+
 /// The NpadButton bit for an SDL scancode, or the arrow keys' stick directions as 16..20.
 fn key_bit(scancode: u32) -> Option<u32> {
     Some(match scancode {
@@ -122,6 +129,9 @@ fn pump(screen: &mut Screen) {
                 std::process::exit(0);
             }
             sdl::Event::Key { scancode, down } => {
+                if scancode == KEY_F9 && down {
+                    BURST.store(BURST_FRAMES, Ordering::Relaxed);
+                }
                 if let Some(b) = key_bit(scancode) {
                     if down {
                         KEYS.fetch_or(1 << b, Ordering::Relaxed);
@@ -217,7 +227,8 @@ pub unsafe extern "C" fn switch1_display_frame(
     // A frame the GPU rendered is shown from its image, without reading it back, unless a
     // screenshot is due; without a window and a screenshot nothing is done.
     let second = d.started.elapsed().as_secs();
-    let shot = d.shots.is_some() && d.last_shot.is_none_or(|(s, _)| s != second);
+    let burst = d.shots.is_some() && BURST.load(Ordering::Relaxed) > 0;
+    let shot = d.shots.is_some() && (burst || d.last_shot.is_none_or(|(s, _)| s != second));
     if !shot {
         let Some(s) = d.screen.as_mut() else { return };
         let area = [x as u32, y as u32, cw as u32, ch as u32];
@@ -252,7 +263,13 @@ pub unsafe extern "C" fn switch1_display_frame(
     let (width, height) = (cw as u32, ch as u32);
     if let Some(dir) = &d.shots {
         let hash = fnv(&d.pixels);
-        if d.last_shot.is_none_or(|(s, h)| s != second && h != hash) {
+        if burst {
+            BURST.fetch_sub(1, Ordering::Relaxed);
+            let n = BURST_N.fetch_add(1, Ordering::Relaxed);
+            let p = dir.join(format!("burst-{n:05}.png"));
+            std::fs::write(&p, png::encode(&d.pixels, width, height))
+                .unwrap_or_else(|e| fatal(format!("{}: {e}", p.display())));
+        } else if d.last_shot.is_none_or(|(s, h)| s != second && h != hash) {
             let p = dir.join(format!("frame-{second:05}.png"));
             std::fs::write(&p, png::encode(&d.pixels, width, height))
                 .unwrap_or_else(|e| fatal(format!("{}: {e}", p.display())));
