@@ -12,7 +12,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   lists them. Also TLD4, TLDS, TMML, FCMP, FLO, POPC, VMNMX, VOTE and conditional branches on the
   condition codes; depth array textures; unmapped guest pages read as zero for the GPU; render
   target write-back through cached readback memory (about 3 times faster); a faster texture hash;
-  an audren splitter chain that looped on itself no longer hangs the mixer.
+  an audren splitter chain that looped on itself no longer hangs the mixer. Render targets into
+  mip levels, cube faces and array layers are copied on the GPU instead of through guest memory,
+  and staging buffers and target images are pooled, which removes the multi-second freezes.
 
 - `switch1` runs Doki Doki Literature Club Plus (Unity, IL2CPP) to its title screen. Added
   MapPhysicalMemory/UnmapPhysicalMemory, SetThreadActivity and GetThreadContext3 (threads pause

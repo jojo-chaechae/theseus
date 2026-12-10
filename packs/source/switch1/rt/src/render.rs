@@ -183,6 +183,24 @@ impl Surface {
 }
 
 /// A surface the GPU renders to and its host image.
+/// How many pooled buffers and images to keep.
+const POOL: usize = 48;
+
+/// A staging (or readback) buffer of at least `need` bytes: a pooled one, or a new one rounded up
+/// to a power of two so that it fits similar later requests.
+fn pooled(pool: &mut Vec<Buffer>, gpu: &Arc<Gpu>, need: u64, readback: bool) -> Buffer {
+    if let Some(i) = pool.iter().position(|b| b.size >= need && b.size <= need.max(1 << 16) * 2) {
+        return pool.swap_remove(i);
+    }
+    let size = need.next_power_of_two().max(1 << 16);
+    let b = if readback {
+        Buffer::readback(gpu, size, vk::BufferUsageFlags::TRANSFER_DST)
+    } else {
+        Buffer::new(gpu, size, vk::BufferUsageFlags::TRANSFER_SRC)
+    };
+    b.unwrap_or_else(|e| fatal(e))
+}
+
 struct Target {
     surface: Surface,
     /// The host address of its guest memory, and the memory's size.
@@ -230,6 +248,9 @@ struct Texture {
     size: usize,
     hash: u64,
     checked: u64,
+    /// Levels (and layers, as indexes into the level list) holding a copy of a target: its host
+    /// address and version.
+    copied: HashMap<usize, (usize, u64)>,
 }
 
 /// A command buffer, its fence, and what it uses that has to live until it is done: buffers and
@@ -239,6 +260,9 @@ struct Slot {
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
     keep: Vec<Buffer>,
+    /// Pooled staging buffers and dropped targets' images in use until the slot is done.
+    stage: Vec<Buffer>,
+    dead: Vec<Image>,
     images: Vec<Image>,
     streams: Vec<Buffer>,
     cursor: (usize, u64),
@@ -307,6 +331,10 @@ pub struct Renderer {
     /// Textures by header, samplers by entry.
     textures: HashMap<[u32; 8], Texture>,
     parts: HashMap<[u32; 8], Part>,
+    /// Buffers and target images to reuse: allocating is slow.
+    stage_pool: Vec<Buffer>,
+    read_pool: Vec<Buffer>,
+    spare: Vec<Image>,
     samplers: HashMap<[u32; 8], vk::Sampler>,
     /// Submissions so far.
     epoch: u64,
@@ -370,6 +398,8 @@ impl Renderer {
                         "vkCreateFence",
                     ),
                     keep: vec![],
+                    stage: vec![],
+                    dead: vec![],
                     images: vec![],
                     streams: vec![],
                     cursor: (0, 0),
@@ -397,6 +427,9 @@ impl Renderer {
             zero,
             textures: HashMap::new(),
             parts: HashMap::new(),
+            stage_pool: vec![],
+            read_pool: vec![],
+            spare: vec![],
             samplers: HashMap::new(),
             epoch: 1,
             draws: 0,
@@ -432,6 +465,10 @@ impl Renderer {
             unsafe {
                 check(d.wait_for_fences(&[s.fence], true, u64::MAX), "vkWaitForFences");
                 s.keep.clear();
+                self.stage_pool.append(&mut s.stage);
+                self.stage_pool.truncate(POOL);
+                self.spare.append(&mut s.dead);
+                self.spare.truncate(POOL);
                 s.images.clear();
                 s.cursor = (0, 0);
                 for &p in &s.pools {
@@ -504,44 +541,66 @@ impl Renderer {
         let stale: Vec<usize> =
             self.targets.values().filter(|t| t.host < host + size && host < t.host + t.size).map(|t| t.host).collect();
         if !stale.is_empty() {
+            if std::env::var_os("THESEUS_TRACE_FLUSH").is_some() {
+                eprintln!(
+                    "[retarget] {}x{} fmt {:#x} at {host:#x} over {} targets",
+                    s.width,
+                    s.height,
+                    s.format,
+                    stale.len()
+                );
+            }
             self.flush(host, size);
             self.cmd();
             for h in stale {
                 // Recorded work may still use the image.
                 let t = self.targets.remove(&h).unwrap();
-                self.slots[self.current].images.push(t.image);
+                self.slots[self.current].dead.push(t.image);
             }
         }
         let g = self.gpu.clone();
         let usage =
             vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
+        let spare = |pool: &mut Vec<Image>, f: vk::Format, a: vk::ImageAspectFlags| {
+            let i = pool.iter().position(|i| (i.format, i.aspect, i.width, i.height) == (f, a, s.width, s.height))?;
+            Some(pool.swap_remove(i))
+        };
         let image = if s.depth {
             let (formats, _, aspect) = depth_format(s.format).unwrap();
             let want = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT;
             let Some(&f) = formats.iter().find(|&&f| g.format_features(f).contains(want)) else {
                 fatal(format!("{} cannot render depth format {:#x}", g.name, s.format))
             };
-            Image::new(&g, f, aspect, s.width, s.height, usage | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+            match spare(&mut self.spare, f, aspect) {
+                Some(i) => Ok(i),
+                None => {
+                    Image::new(&g, f, aspect, s.width, s.height, usage | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+                }
+            }
         } else {
             let (f, _, _) = color_format(s.format).unwrap();
             if !g.format_features(f).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
                 fatal(format!("{} cannot render color format {:#x} ({f:?})", g.name, s.format));
             }
             // Textures may read it with another format of the same size.
-            Image::with(
-                &g,
-                &ImageInfo {
-                    format: f,
-                    aspect: vk::ImageAspectFlags::COLOR,
-                    width: s.width,
-                    height: s.height,
-                    depth: 1,
-                    levels: 1,
-                    layers: 1,
-                    usage: usage | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-                    flags: vk::ImageCreateFlags::MUTABLE_FORMAT,
-                },
-            )
+            if let Some(i) = spare(&mut self.spare, f, vk::ImageAspectFlags::COLOR) {
+                Ok(i)
+            } else {
+                Image::with(
+                    &g,
+                    &ImageInfo {
+                        format: f,
+                        aspect: vk::ImageAspectFlags::COLOR,
+                        width: s.width,
+                        height: s.height,
+                        depth: 1,
+                        levels: 1,
+                        layers: 1,
+                        usage: usage | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                        flags: vk::ImageCreateFlags::MUTABLE_FORMAT,
+                    },
+                )
+            }
         }
         .unwrap_or_else(|e| fatal(e));
         let (img, aspect) = (image.image, image.aspect);
@@ -553,15 +612,14 @@ impl Renderer {
         let d = &self.gpu.device;
         if !s.depth {
             let rows = s.width as usize * s.bpp() as usize * s.height as usize;
-            let mut staging =
-                Buffer::new(&g, rows as u64, vk::BufferUsageFlags::TRANSFER_SRC).unwrap_or_else(|e| fatal(e));
-            s.read(Self::mem(host, size), staging.bytes());
+            let mut staging = pooled(&mut self.stage_pool, &g, rows as u64, false);
+            s.read(Self::mem(host, size), &mut staging.bytes()[..rows]);
             let region = vk::BufferImageCopy::default()
                 .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
                 .image_extent(vk::Extent3D { width: s.width, height: s.height, depth: 1 });
             // SAFETY: recording; the staging buffer lives until the slot is done.
             unsafe { d.cmd_copy_buffer_to_image(c, staging.buffer, img, vk::ImageLayout::GENERAL, &[region]) };
-            self.slots[self.current].keep.push(staging);
+            self.slots[self.current].stage.push(staging);
         }
         self.targets.insert(host, Target { surface: s, host, size, image, newer: false, version: write_count() });
         self.targets.get_mut(&host).unwrap()
@@ -584,8 +642,7 @@ impl Renderer {
             let t = &self.targets[&h];
             let s = t.surface;
             let rows = s.width as u64 * s.bpp() as u64 * s.height as u64;
-            let buf =
-                Buffer::readback(&self.gpu, rows, vk::BufferUsageFlags::TRANSFER_DST).unwrap_or_else(|e| fatal(e));
+            let buf = pooled(&mut self.read_pool, &self.gpu, rows, true);
             let (img, aspect) = (t.image.image, t.image.aspect);
             self.barrier();
             let c = self.cmd();
@@ -608,8 +665,12 @@ impl Renderer {
                     t.surface.width, t.surface.height, t.surface.format, t.surface.depth, t.host, t.size
                 );
             }
-            t.surface.write(buf.bytes(), Self::mem(t.host, t.size));
+            let rows = t.surface.width as usize * t.surface.bpp() as usize * t.surface.height as usize;
+            t.surface.write(&buf.bytes()[..rows], Self::mem(t.host, t.size));
             t.newer = false;
+            if self.read_pool.len() < POOL {
+                self.read_pool.push(buf);
+            }
         }
     }
 
@@ -1164,11 +1225,37 @@ impl Renderer {
         let (list, size) = tex::levels(tic, f.bytes, f.block, layers)
             .unwrap_or_else(|e| fatal(format!("a texture with {e} is not implemented")));
         let host = crate::gpu::translate(tic.address, size as u64) as usize;
-        if self.targets.values().any(|t| t.host < host + size && host < t.host + t.size) {
+        // Targets over the texture: one that is exactly a level (and layer) of it, with what the GPU
+        // rendered not in guest memory yet, is copied into the texture's image below; the rest are
+        // written back first.
+        let mut overlay = vec![];
+        let over: Vec<usize> =
+            self.targets.values().filter(|t| t.host < host + size && host < t.host + t.size).map(|t| t.host).collect();
+        if !over.is_empty() {
             if self.targets.values().any(|t| t.surface.depth && t.host < host + size && host < t.host + t.size) {
                 fatal(format!("a texture ({tic:x?}) over part of a depth buffer is not implemented"));
             }
-            self.flush(host, size);
+            let plain = f.astc.is_none() && !f.z24s8 && f.block == (1, 1) && tic.kind != Kind::D3;
+            for h in over {
+                let t = &self.targets[&h];
+                if !t.newer {
+                    continue;
+                }
+                let s = t.surface;
+                let at = plain
+                    .then(|| {
+                        list.iter().position(|l| {
+                            host + l.offset == t.host
+                                && (l.width, l.height) == (s.width, s.height)
+                                && f.bytes == s.bpp()
+                        })
+                    })
+                    .flatten();
+                match at {
+                    Some(i) => overlay.push((i, h)),
+                    None => self.flush(t.host, t.size),
+                }
+            }
         }
         let mem = Self::mem(host, size);
         let epoch = self.epoch;
@@ -1194,7 +1281,7 @@ impl Renderer {
                 },
             )
             .unwrap_or_else(|e| fatal(e));
-            self.textures.insert(*tw, Texture { image, host, size, hash: 0, checked: 0 });
+            self.textures.insert(*tw, Texture { image, host, size, hash: 0, checked: 0, copied: HashMap::new() });
         }
         let t = &self.textures[tw];
         if t.checked != epoch {
@@ -1203,7 +1290,46 @@ impl Renderer {
                 self.upload(tw, tic, &f, &list, mem, fresh);
             }
             let t = self.textures.get_mut(tw).unwrap();
+            if fresh || h != t.hash {
+                t.copied.clear();
+            }
             (t.hash, t.checked) = (h, epoch);
+        }
+        for (i, h) in overlay {
+            let t = &self.targets[&h];
+            if !t.newer {
+                continue;
+            }
+            let (version, src, aspect) = (t.version, t.image.image, t.image.aspect);
+            let (w, hh) = (t.surface.width, t.surface.height);
+            if self.textures[tw].copied.get(&i) == Some(&(h, version)) {
+                continue;
+            }
+            self.barrier();
+            let c = self.cmd();
+            let region = vk::ImageCopy::default()
+                .src_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
+                .dst_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(i as u32 % tic.levels)
+                        .base_array_layer(i as u32 / tic.levels)
+                        .layer_count(1),
+                )
+                .extent(vk::Extent3D { width: w, height: hh, depth: 1 });
+            let t = self.textures.get_mut(tw).unwrap();
+            t.copied.insert(i, (h, version));
+            // SAFETY: recording, outside rendering; both images are in GENERAL.
+            unsafe {
+                self.gpu.device.cmd_copy_image(
+                    c,
+                    src,
+                    vk::ImageLayout::GENERAL,
+                    t.image.image,
+                    vk::ImageLayout::GENERAL,
+                    &[region],
+                )
+            };
         }
         let t = self.textures.get_mut(tw).unwrap();
         let v = View {
@@ -1301,8 +1427,7 @@ impl Renderer {
             }
         };
         let total: usize = list.iter().map(size).sum();
-        let mut staging =
-            Buffer::new(&self.gpu, total as u64, vk::BufferUsageFlags::TRANSFER_SRC).unwrap_or_else(|e| fatal(e));
+        let mut staging = pooled(&mut self.stage_pool, &self.gpu.clone(), total as u64, false);
         let bytes = staging.bytes();
         let mut regions = vec![];
         let mut at = 0;
@@ -1345,7 +1470,7 @@ impl Renderer {
         unsafe {
             self.gpu.device.cmd_copy_buffer_to_image(c, staging.buffer, image.image, vk::ImageLayout::GENERAL, &regions)
         };
-        self.slots[self.current].keep.push(staging);
+        self.slots[self.current].stage.push(staging);
     }
 
     pub fn draw(&mut self, d: &Draw) {
