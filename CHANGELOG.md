@@ -4,6 +4,12 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` renders Tears of the Kingdom about 30% faster: textures are re-hashed once per guest
+  submission (and less often when unchanged) instead of at every host submission, the hash is
+  vectorized, the stale-copy bookkeeping no longer scans every texture and upload on each write, a
+  draw waits for a compute program only where it reads what the program wrote, and indirect calls
+  in lifted code go through a per-thread cache. Lifted code uses hardware FMA, and FRSQRTE is
+  tabulated. `THESEUS_TRACE_PERF=1` prints per-second renderer counters.
 - `switch1` audren reads a splitter's destination ids at the right offset: voices routed through splitters (most of Tears of the Kingdom's music and effects) were silent. `THESEUS_TRACE_AUDIO=1` prints per-second voice, mix and level statistics.
 - `switch1` runs compute dispatches (QMD launch, constant buffers, textures, shared memory,
   barriers) and translates global stores, reductions and atomics in compute shaders; their buffer

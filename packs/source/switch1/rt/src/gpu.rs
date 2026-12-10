@@ -115,15 +115,20 @@ pub(crate) fn read_program(va: u64) -> Vec<u8> {
 /// for a graphics program, 0 for a compute one.
 pub(crate) fn read_code(va: u64, header: usize) -> Vec<u8> {
     const SELF_BRANCH: [u64; 2] = [0xe240_0fff_ff87_000f, 0xe240_0fff_ff07_000f];
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(0x400);
     while out.len() < 1 << 20 {
         // SAFETY: mapped guest memory (an unmapped page stops the program).
         let block = unsafe { std::slice::from_raw_parts(translate(va + out.len() as u64, 0x100), 0x100) };
-        for w in block.chunks(8) {
-            out.extend_from_slice(w);
-            if out.len() > header && SELF_BRANCH.contains(&u64::from_le_bytes(w.try_into().unwrap())) {
+        let at = out.len();
+        let end = block.chunks_exact(8).enumerate().position(|(i, w)| {
+            at + i * 8 + 8 > header && SELF_BRANCH.contains(&u64::from_le_bytes(w.try_into().unwrap()))
+        });
+        match end {
+            Some(i) => {
+                out.extend_from_slice(&block[..i * 8 + 8]);
                 return out;
             }
+            None => out.extend_from_slice(block),
         }
     }
     fatal(format!("a shader program at {va:#x} has no end within 1 MiB"))
@@ -798,7 +803,7 @@ pub unsafe extern "C" fn gpu_submit(entries: *const u64, n: u32) {
     }
     s.dirty.clear();
     if let Some(r) = RENDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        r.submit();
+        r.end_guest_submission();
         r.sync();
     }
 }

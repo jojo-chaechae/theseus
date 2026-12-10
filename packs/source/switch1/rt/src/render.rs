@@ -15,7 +15,7 @@
 //! A texture a draw samples is the target at its address, if the GPU rendered one there, through
 //! a view with the texture header's format and swizzle. Otherwise it is a host image made from
 //! guest memory ([`Texture`]), kept by its header and made again from memory when a hash of that
-//! memory changes, checked once a submission (docs/dev/debt.md).
+//! memory changes, checked once a guest submission (less often when unchanged) (docs/dev/debt.md).
 //!
 //! Work is recorded into a command buffer and submitted at the end of each submission, or when a
 //! flush needs it done. Every target stays in the GENERAL layout. Draws to the same attachments
@@ -23,6 +23,7 @@
 //! memory barrier.
 
 use crate::gpu::fatal;
+use crate::perf;
 use crate::pipeline::{self, Key, Pipelines};
 use crate::textures;
 use std::collections::HashMap;
@@ -184,6 +185,14 @@ impl Surface {
 
 /// A surface the GPU renders to and its host image.
 /// How many pooled buffers and images to keep.
+/// Whether an environment variable is set, read once per call site (these are asked in hot paths).
+macro_rules! env_flag {
+    ($name:literal) => {{
+        static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *FLAG.get_or_init(|| std::env::var_os($name).is_some())
+    }};
+}
+
 const POOL: usize = 48;
 
 /// A staging (or readback) buffer of at least `need` bytes: a pooled one, or a new one rounded up
@@ -258,6 +267,8 @@ struct Texture {
     size: usize,
     hash: u64,
     checked: u64,
+    /// How many checks in a row found it unchanged: the longer, the less often it is checked.
+    stable: u64,
     /// Levels (and layers, as indexes into the level list) holding a copy of a target: its host
     /// address and version.
     copied: HashMap<usize, (usize, u64)>,
@@ -342,7 +353,10 @@ pub struct Dispatch<'a> {
 struct Writeback {
     slot: usize,
     host: usize,
-    ptr: *const u8,
+    /// The program's copy (stream memory is write-combined: slow to read) and where it is copied
+    /// to once the program is done, in memory the CPU reads fast.
+    src: (vk::Buffer, u64),
+    back: Option<Buffer>,
     before: Vec<u8>,
 }
 
@@ -360,7 +374,12 @@ pub struct Renderer {
     /// Programs that did not translate, with THESEUS_SKIP_BAD_SHADERS set.
     bad_programs: std::collections::HashSet<u64>,
     /// Guest memory copied into the stream this submission, by host address and size.
-    uploads: HashMap<(usize, usize), (vk::Buffer, u64)>,
+    uploads: std::collections::BTreeMap<(usize, usize), (vk::Buffer, u64)>,
+    /// The longest upload in `uploads`, to bound a search of it by address.
+    upload_longest: usize,
+    /// The 64 KiB pages of host memory some texture covers: a write elsewhere needs no scan of
+    /// the textures.
+    texture_pages: std::collections::HashSet<usize>,
     pass: Option<Pass>,
     /// Zeros, for attributes that read no vertex buffer.
     zero: Buffer,
@@ -462,7 +481,9 @@ impl Renderer {
             shaders: vec![],
             programs: HashMap::new(),
             bad_programs: Default::default(),
-            uploads: HashMap::new(),
+            uploads: Default::default(),
+            upload_longest: 0,
+            texture_pages: Default::default(),
             pass: None,
             zero,
             textures: HashMap::new(),
@@ -502,8 +523,10 @@ impl Renderer {
     fn begin(&mut self) -> vk::CommandBuffer {
         if !self.recording {
             let (slot, fence) = (self.current, self.slots[self.current].fence);
+            let t = std::time::Instant::now();
             // SAFETY: the slot's last submission is waited for before its buffer is reused.
             unsafe { check(self.gpu.device.wait_for_fences(&[fence], true, u64::MAX), "vkWaitForFences") };
+            perf::since(&perf::SLOT_WAITS_NS, t);
             // What compute programs wrote is in the slot's buffers, which are reused now.
             self.apply_writebacks(|w| w.slot == slot);
         }
@@ -567,33 +590,47 @@ impl Renderer {
         self.writebacks = later;
         for w in now {
             let len = w.before.len();
-            // SAFETY: the stream buffer holds `len` bytes, and the GPU is done with it.
-            let after = unsafe { std::slice::from_raw_parts(w.ptr, len) };
+            let Some(mut back) = w.back else { continue };
+            let after = &back.bytes()[..len];
             let mem = Self::mem(w.host, len);
-            let (mut i, mut changed) = (0, false);
-            while i < len {
-                if after[i..i + 4] == w.before[i..i + 4] {
-                    i += 4;
+            let mut changed = false;
+            // Blocks that are equal compare as one; the words of the others one by one.
+            const BLOCK: usize = 4096;
+            for start in (0..len).step_by(BLOCK) {
+                let end = (start + BLOCK).min(len);
+                if after[start..end] == w.before[start..end] {
                     continue;
                 }
-                let start = i;
-                while i < len && after[i..i + 4] != w.before[i..i + 4] {
-                    i += 4;
+                let mut i = start;
+                while i < end {
+                    if after[i..i + 4] == w.before[i..i + 4] {
+                        i += 4;
+                        continue;
+                    }
+                    let first = i;
+                    while i < end && after[i..i + 4] != w.before[i..i + 4] {
+                        i += 4;
+                    }
+                    mem[first..i].copy_from_slice(&after[first..i]);
+                    changed = true;
                 }
-                mem[start..i].copy_from_slice(&after[start..i]);
-                changed = true;
             }
             if changed {
                 self.written(w.host, len);
+            }
+            if self.read_pool.len() < POOL {
+                self.read_pool.push(back);
             }
         }
     }
 
     /// Makes guest memory current over `size` bytes at `host` for a reader of it.
     fn settle(&mut self, host: usize, size: usize) {
-        if self.pending.iter().any(|p| p.host < host + size && host < p.host + p.size)
-            || self.writebacks.iter().any(|w| w.host < host + size && host < w.host + w.before.len())
-        {
+        if self.pending.iter().any(|p| p.host < host + size && host < p.host + p.size) {
+            perf::add(&perf::WHY[0], 1);
+            self.finish();
+        } else if self.writebacks.iter().any(|w| w.host < host + size && host < w.host + w.before.len()) {
+            perf::add(&perf::WHY[1], 1);
             self.finish();
         }
     }
@@ -602,12 +639,14 @@ impl Renderer {
     /// GPU's work.
     pub fn sync(&mut self) {
         if !self.writebacks.is_empty() {
+            perf::add(&perf::WHY[2], 1);
             self.finish();
         }
     }
 
     /// Orders everything recorded before against everything after.
     fn barrier(&mut self) {
+        perf::add(&perf::BARRIERS, 1);
         let c = self.cmd();
         let all = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
         let b = vk::MemoryBarrier::default().src_access_mask(all).dst_access_mask(all);
@@ -616,10 +655,20 @@ impl Renderer {
         unsafe { self.gpu.device.cmd_pipeline_barrier(c, stage, stage, vk::DependencyFlags::empty(), &[b], &[], &[]) };
     }
 
+    /// Ends a guest submission. Guest memory can only change under a texture between the guest's
+    /// submissions (it waits for the GPU's fence before it reuses what the GPU reads), so a texture
+    /// is checked for changes once per epoch, not at each submission to the host GPU (a
+    /// settle or flush makes one of those in the middle of a guest's).
+    pub fn end_guest_submission(&mut self) {
+        self.epoch += 1;
+        self.submit();
+    }
+
     /// Submits what was recorded.
     pub fn submit(&mut self) {
+        perf::add(&perf::SUBMITS, 1);
         self.uploads.clear();
-        self.epoch += 1;
+        self.upload_longest = 0;
         if !self.recording {
             return;
         }
@@ -635,6 +684,13 @@ impl Renderer {
 
     /// Submits what was recorded and waits for all of it.
     fn finish(&mut self) {
+        let t = std::time::Instant::now();
+        self.finish_inner();
+        perf::add(&perf::FINISHES, 1);
+        perf::since(&perf::FINISH_NS, t);
+    }
+
+    fn finish_inner(&mut self) {
         self.submit();
         let fences: Vec<_> = self.slots.iter().map(|s| s.fence).collect();
         // SAFETY: valid fences.
@@ -661,7 +717,7 @@ impl Renderer {
             self.targets.values().filter(|t| t.host < host + size && host < t.host + t.size).map(|t| t.host).collect();
         let (mut covered, mut inherit) = (false, None);
         if !stale.is_empty() {
-            if std::env::var_os("THESEUS_TRACE_FLUSH").is_some() {
+            if env_flag!("THESEUS_TRACE_FLUSH") {
                 eprintln!(
                     "[retarget] {}x{} fmt {:#x} at {host:#x} over {} targets",
                     s.width,
@@ -850,10 +906,11 @@ impl Renderer {
             return;
         }
         self.barrier();
+        perf::add(&perf::WHY[3], 1);
         self.finish();
         for (h, mut buf) in back {
             let t = self.targets.get_mut(&h).unwrap();
-            if std::env::var_os("THESEUS_TRACE_FLUSH").is_some() {
+            if env_flag!("THESEUS_TRACE_FLUSH") {
                 eprintln!(
                     "[flush] {}x{} fmt {:#x} depth {} host {:#x} size {:#x}",
                     t.surface.width, t.surface.height, t.surface.format, t.surface.depth, t.host, t.size
@@ -1051,7 +1108,7 @@ impl Renderer {
         };
         if let Some((dir, _)) = self.dump.clone()
             && self.dump_secs.as_ref().is_some_and(|r| r.contains(&self.started.elapsed().as_secs()))
-            && std::env::var_os("THESEUS_DUMP_BLITS").is_some()
+            && env_flag!("THESEUS_DUMP_BLITS")
         {
             self.write_out(&dst, &dir.join(format!("blit-{:06}-{:x}.png", self.draws, dst.va)));
         }
@@ -1091,18 +1148,37 @@ impl Renderer {
 
     /// `len` bytes of guest memory at host address `host`, in the stream.
     fn guest(&mut self, host: usize, len: usize) -> (vk::Buffer, u64) {
+        // What a compute program wrote there has to be in guest memory first (this may drop the
+        // copies below).
+        self.settle(host, len);
         if let Some(&b) = self.uploads.get(&(host, len)) {
             return b;
         }
         let (buf, off, dst) = self.stream(len as u64);
         copy_guest(&mut dst[..len], host);
         self.uploads.insert((host, len), (buf, off));
+        self.upload_longest = self.upload_longest.max(len);
         (buf, off)
     }
 
     /// The GPU wrote `len` bytes of guest memory at host address `host`: copies of it are stale.
     pub fn written(&mut self, host: usize, len: usize) {
-        self.uploads.retain(|&(h, l), _| h >= host + len || host >= h + l);
+        if !self.uploads.is_empty() {
+            // Uploads starting in [host - longest, host + len) are the candidates.
+            let from = (host.saturating_sub(self.upload_longest), 0);
+            let hit: Vec<_> = self
+                .uploads
+                .range(from..(host + len, 0))
+                .map(|(&k, _)| k)
+                .filter(|&(h, l)| h < host + len && host < h + l)
+                .collect();
+            for k in hit {
+                self.uploads.remove(&k);
+            }
+        }
+        if len == 0 || !(host >> 16..=(host + len - 1) >> 16).any(|p| self.texture_pages.contains(&p)) {
+            return;
+        }
         for t in self.textures.values_mut() {
             if t.host < host + len && host < t.host + t.size {
                 t.checked = 0;
@@ -1119,6 +1195,7 @@ impl Renderer {
             return None;
         }
         // A compute program has no header: it gets an empty one.
+        let t0 = std::time::Instant::now();
         let code = if stage == Stage::Compute {
             let mut code = vec![0u8; 0x50];
             code.extend(crate::gpu::read_code(va, 0));
@@ -1126,6 +1203,7 @@ impl Renderer {
         } else {
             crate::gpu::read_program(va)
         };
+        perf::since(&perf::SHADER_NS, t0);
         let known = self.programs.entry(va).or_default();
         if let Some(&i) = known.iter().find(|&&i| self.shaders[i].opts == *opts && self.shaders[i].code == code) {
             return Some(i);
@@ -1133,7 +1211,7 @@ impl Renderer {
         let shader = match shader::translate(stage, &code, opts) {
             Ok(s) => s,
             // A compute program that does not translate is skipped: its launches are dropped.
-            Err(e) if stage == Stage::Compute || std::env::var_os("THESEUS_SKIP_BAD_SHADERS").is_some() => {
+            Err(e) if stage == Stage::Compute || env_flag!("THESEUS_SKIP_BAD_SHADERS") => {
                 if let Some(dir) = std::env::var_os("THESEUS_DUMP_SHADERS") {
                     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("bad-{va:x}.bin")), &code);
                 }
@@ -1227,7 +1305,7 @@ impl Renderer {
             }
             let host = crate::gpu::translate(va, size as u64) as usize;
             let (buffer, offset) = self.guest(host, size as usize);
-            if std::env::var_os("THESEUS_TRACE_CBUF").is_some() {
+            if env_flag!("THESEUS_TRACE_CBUF") {
                 let words = Self::mem(host, (size as usize).min(0x1c0))
                     .chunks(4)
                     .map(|w| f32::from_le_bytes(w.try_into().unwrap()));
@@ -1254,7 +1332,8 @@ impl Renderer {
                         let (buffer, offset, dst) = self.stream(len as u64);
                         copy_guest(&mut dst[..len], host);
                         let slot = self.current;
-                        self.writebacks.push(Writeback { slot, host, ptr: dst.as_ptr(), before: dst[..len].to_vec() });
+                        let before = Self::mem(host, len).to_vec();
+                        self.writebacks.push(Writeback { slot, host, src: (buffer, offset), back: None, before });
                         (buffer, offset)
                     });
                     (buffer, offset, len as u64)
@@ -1448,7 +1527,7 @@ impl Renderer {
                 (f.vk, vk::ImageAspectFlags::COLOR, textures::swizzle(tic, false))
             };
             let v = View { ty, format, swizzle, aspect, levels: levels(tic.levels), layers: view_layers };
-            if std::env::var_os("THESEUS_TRACE_CBUF").is_some() {
+            if env_flag!("THESEUS_TRACE_CBUF") {
                 eprintln!("[gpu]   target view {format:?} of {:?} swizzle {swizzle:?}", image.format);
             }
             return image.view_of(&v).unwrap_or_else(|e| fatal(e));
@@ -1480,7 +1559,7 @@ impl Renderer {
             if self.targets.values().any(|t| t.surface.depth && t.host < host + size && host < t.host + t.size) {
                 fatal(format!("a texture ({tic:x?}) over part of a depth buffer is not implemented"));
             }
-            let plain = f.astc.is_none() && !f.z24s8 && f.block == (1, 1) && tic.kind != Kind::D3;
+            let plain = f.astc.is_none() && !f.z24s8 && tic.kind != Kind::D3;
             for h in over {
                 let t = &self.targets[&h];
                 if !t.newer {
@@ -1490,15 +1569,40 @@ impl Renderer {
                 let at = plain
                     .then(|| {
                         list.iter().position(|l| {
+                            // A block format's level is a target of one texel per block (the game
+                            // compresses on the GPU): the copy is between size-compatible formats.
+                            let (bw, bh) = f.block;
                             host + l.offset == t.host
-                                && (l.width, l.height) == (s.width, s.height)
+                                && l.width % bw == 0
+                                && l.height % bh == 0
+                                && (l.width / bw, l.height / bh) == (s.width, s.height)
                                 && f.bytes == s.bpp()
                         })
                     })
                     .flatten();
                 match at {
                     Some(i) => overlay.push((i, h)),
-                    None => self.flush(t.host, t.size),
+                    None => {
+                        if env_flag!("THESEUS_TRACE_FLUSH") {
+                            eprintln!(
+                                "[flush] for texture {}x{} fmt {:#x} {:?} levels {} layers {} at {:#x} (offset {:#x}, size {:#x}) over target {}x{} fmt {:#x} at {:#x}",
+                                tic.width,
+                                tic.height,
+                                tic.format,
+                                tic.kind,
+                                tic.levels,
+                                layers,
+                                host,
+                                0,
+                                size,
+                                s.width,
+                                s.height,
+                                s.format,
+                                t.host
+                            );
+                        }
+                        self.flush(t.host, t.size)
+                    }
                 }
             }
         }
@@ -1527,17 +1631,32 @@ impl Renderer {
                 },
             )
             .unwrap_or_else(|e| fatal(e));
-            self.textures.insert(*tw, Texture { image, host, size, hash: 0, checked: 0, copied: HashMap::new() });
+            self.texture_pages.extend((host >> 16)..=((host + size.max(1) - 1) >> 16));
+            self.textures
+                .insert(*tw, Texture { image, host, size, hash: 0, checked: 0, stable: 0, copied: HashMap::new() });
         }
         let t = &self.textures[tw];
-        if t.checked != epoch {
+        // A texture that has not changed for a while is checked every few submissions instead of at
+        // each (up to 24): a change then shows up a fraction of a frame late, and re-hashing the
+        // whole of memory every submission took a fifth of the render thread.
+        if epoch.wrapping_sub(t.checked) > t.stable.min(23) {
+            let t0 = std::time::Instant::now();
             let h = tex::hash(mem);
+            perf::add(&perf::HASHES, 1);
+            perf::add(&perf::HASH_BYTES, mem.len() as u64);
+            perf::since(&perf::HASH_NS, t0);
             if fresh || h != t.hash {
+                let t0 = std::time::Instant::now();
                 self.upload(tw, tic, &f, &list, mem, fresh);
+                perf::add(&perf::UPLOADS, 1);
+                perf::since(&perf::UPLOAD_NS, t0);
             }
             let t = self.textures.get_mut(tw).unwrap();
             if fresh || h != t.hash {
                 t.copied.clear();
+                t.stable = 0;
+            } else {
+                t.stable += 1;
             }
             (t.hash, t.checked) = (h, epoch);
         }
@@ -1722,6 +1841,7 @@ impl Renderer {
     /// Runs a compute launch. What its program writes to global memory reaches guest memory when
     /// the work is done (see [`Renderer::sync`]); programs that do not translate are skipped.
     pub fn dispatch(&mut self, d: &Dispatch) {
+        perf::add(&perf::DISPATCHES, 1);
         let count = d.grid.iter().map(|&n| n as u64).product::<u64>();
         if count == 0 || d.block.contains(&0) {
             return;
@@ -1768,6 +1888,19 @@ impl Renderer {
         }
         if self.shaders[i].shader.writes {
             self.barrier();
+            // Copies of what it wrote, to memory the CPU reads fast.
+            for k in 0..self.writebacks.len() {
+                if self.writebacks[k].back.is_some() {
+                    continue;
+                }
+                let (src, len) = (self.writebacks[k].src, self.writebacks[k].before.len() as u64);
+                let gpu = self.gpu.clone();
+                let back = pooled(&mut self.read_pool, &gpu, len, true);
+                let region = vk::BufferCopy::default().src_offset(src.1).size(len);
+                // SAFETY: recording; the buffers live until the slot is done.
+                unsafe { self.gpu.device.cmd_copy_buffer(c, src.0, back.buffer, &[region]) };
+                self.writebacks[k].back = Some(back);
+            }
         }
         if d.trace {
             eprintln!(
@@ -1778,9 +1911,16 @@ impl Renderer {
     }
 
     pub fn draw(&mut self, d: &Draw) {
+        let t = std::time::Instant::now();
+        self.draw_inner(d);
+        perf::add(&perf::DRAWS, 1);
+        perf::since(&perf::DRAW_NS, t);
+    }
+
+    fn draw_inner(&mut self, d: &Draw) {
         let r = d.regs;
-        // What compute programs wrote may be what this draw reads.
-        self.sync();
+        // What compute programs wrote and this draw reads is waited for where it is read
+        // (`settle`).
         for (reg, what) in [(0x4bb, "the alpha test"), (0x671, "logic operations"), (0x66f, "the depth bounds test")] {
             if r[reg] & 1 != 0 {
                 fatal(format!("a draw with {what} is not implemented"));
@@ -1809,9 +1949,7 @@ impl Renderer {
         };
         let fi = fi.flatten();
 
-        if std::env::var_os("THESEUS_SKIP_SMALL_TARGETS").is_some()
-            && d.colors.iter().flatten().any(|s| s.width * s.height <= 256)
-        {
+        if env_flag!("THESEUS_SKIP_SMALL_TARGETS") && d.colors.iter().flatten().any(|s| s.width * s.height <= 256) {
             return;
         }
         // Attachments.
@@ -1882,6 +2020,7 @@ impl Renderer {
             let src: &[u8] = if d.indexed {
                 let bytes = count as u64 * size;
                 let src = crate::gpu::translate(va_of(r[0x5f2], r[0x5f3]) + first * size, bytes) as usize;
+                self.settle(src, bytes as usize);
                 Self::mem(src, bytes as usize)
             } else {
                 &[]
@@ -2057,6 +2196,7 @@ impl Renderer {
             }
             // SAFETY: recording, with valid attachments in GENERAL.
             unsafe { dev.cmd_begin_rendering(c, &info) };
+            perf::add(&perf::PASSES, 1);
             self.pass = Some(pass);
         }
         let c = self.slots[self.current].cmd;
@@ -2340,6 +2480,7 @@ impl Drop for Renderer {
         self.finish();
         self.targets.clear();
         self.textures.clear();
+        self.texture_pages.clear();
         self.parts.clear();
         let g = self.gpu.clone();
         self.pipelines.destroy(&g);

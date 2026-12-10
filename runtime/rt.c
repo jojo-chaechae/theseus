@@ -40,12 +40,28 @@ _Noreturn void rt_fatal(const char *fmt, ...) {
     _exit(70);
 }
 
+// Indirect calls (virtual calls, returns through function pointers) land here
+// constantly; a binary search over every lifted function costs a dozen cache
+// misses, so each thread keeps a direct-mapped cache in front of it.
+#define LOOKUP_CACHE 4096
+typedef struct {
+    uint64_t addr;
+    ThGuestFn fn;
+} LookupSlot;
+static __thread LookupSlot lookup_cache[LOOKUP_CACHE];
+
 ThGuestFn rt_lookup(ThCtx *c, uint64_t addr) {
+    LookupSlot *slot = &lookup_cache[(addr >> 2) & (LOOKUP_CACHE - 1)];
+    if (slot->addr == addr && slot->fn) return slot->fn;
     size_t lo = 0, hi = theseus_fn_count;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
         uint64_t a = theseus_fn_table[mid].addr;
-        if (a == addr) return theseus_fn_table[mid].fn;
+        if (a == addr) {
+            slot->addr = addr;
+            slot->fn = theseus_fn_table[mid].fn;
+            return slot->fn;
+        }
         if (a < addr) lo = mid + 1;
         else hi = mid;
     }

@@ -280,21 +280,46 @@ pub fn read_level(t: &Tic, l: &Level, mem: &[u8], out: &mut [u8]) {
     }
 }
 
-/// A cheap hash of guest memory, to see whether a texture changed. Four independent lanes, so the
-/// multiplications overlap.
+/// A cheap hash of guest memory, to see whether a texture changed. Sixty-four independent 32-bit
+/// lanes over each 256 bytes, so the compiler vectorizes it and it runs at memory speed; a
+/// scalar four-lane version took a third of the render thread.
 pub fn hash(mem: &[u8]) -> u64 {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-    let mut h = [mem.len() as u64, 1, 2, 3];
-    let (blocks, rest) = mem.as_chunks::<32>();
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the feature was checked.
+        return unsafe { hash_avx2(mem) };
+    }
+    hash_lanes(mem)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn hash_avx2(mem: &[u8]) -> u64 {
+    hash_lanes(mem)
+}
+
+#[inline(always)]
+fn hash_lanes(mem: &[u8]) -> u64 {
+    const K: u32 = 0x9e37_79b1;
+    const K64: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = [0u32; 64];
+    for (i, h) in h.iter_mut().enumerate() {
+        *h = (i as u32 + 1).wrapping_mul(K);
+    }
+    let (blocks, rest) = mem.as_chunks::<256>();
     for b in blocks {
         for (l, h) in h.iter_mut().enumerate() {
-            let w = u64::from_le_bytes(b[l * 8..l * 8 + 8].try_into().unwrap());
-            *h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            let w = u32::from_le_bytes(b[l * 4..l * 4 + 4].try_into().unwrap());
+            let x = (*h ^ w).wrapping_mul(K);
+            *h = x ^ x >> 15;
         }
     }
-    let mut r = h[0] ^ h[1].rotate_left(16) ^ h[2].rotate_left(32) ^ h[3].rotate_left(48);
+    let mut r = mem.len() as u64;
+    for h in h {
+        r = (r.rotate_left(5) ^ h as u64).wrapping_mul(K64);
+    }
     for &b in rest {
-        r = (r.rotate_left(5) ^ b as u64).wrapping_mul(K);
+        r = (r.rotate_left(5) ^ b as u64).wrapping_mul(K64);
     }
     r
 }
@@ -307,6 +332,28 @@ pub fn handle(raw: u32, via_header: bool) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hash_sees_every_byte() {
+        let mut m = vec![0u8; 1000];
+        let base = hash(&m);
+        for i in 0..m.len() {
+            m[i] ^= 1;
+            assert_ne!(hash(&m), base, "byte {i}");
+            m[i] ^= 1;
+        }
+        assert_eq!(hash(&m), base);
+        m.swap(0, 4); // equal bytes: no change
+        m[0] = 1;
+        m[260] = 2;
+        let a = hash(&m);
+        m.swap(0, 260); // same bytes in other places
+        assert_ne!(hash(&m), a);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            assert_eq!(unsafe { hash_avx2(&m) }, hash_lanes(&m));
+        }
+    }
 
     #[test]
     fn decodes_a_block_linear_2d_header() {

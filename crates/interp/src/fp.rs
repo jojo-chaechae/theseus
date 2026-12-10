@@ -295,7 +295,7 @@ fn recip_estimate(a: u64) -> u64 {
     b.div_ceil(2)
 }
 
-fn rsqrt_estimate(a: u64) -> u64 {
+fn rsqrt_estimate_slow(a: u64) -> u64 {
     // In units of 1/512 (below 0.5) or 1/256, rounded to nearest.
     let a = if a < 256 { a * 2 + 1 } else { (((a >> 1) << 1) + 1) * 2 };
     let mut b = 512u64;
@@ -303,6 +303,20 @@ fn rsqrt_estimate(a: u64) -> u64 {
         b += 1;
     }
     b.div_ceil(2)
+}
+
+/// The estimate only has 384 distinct inputs (128..512); the search above is a loop of up to
+/// 256 steps, and guests call FRSQRTE constantly, so it is tabulated once.
+fn rsqrt_estimate(a: u64) -> u64 {
+    static TABLE: std::sync::OnceLock<[u16; 512]> = std::sync::OnceLock::new();
+    let t = TABLE.get_or_init(|| {
+        let mut t = [0u16; 512];
+        for (i, e) in t.iter_mut().enumerate().skip(128) {
+            *e = rsqrt_estimate_slow(i as u64) as u16;
+        }
+        t
+    });
+    t[a as usize] as u64
 }
 
 /// FRECPE on a binary32 (`n` = 32) or binary64 value, round to nearest, no flush to zero.
@@ -414,6 +428,9 @@ mod tests {
         assert_eq!(recpe(3.0f32.to_bits() as u64, 32), 0x3eaa8000);
         assert_eq!(rsqrte(1.0f32.to_bits() as u64, 32), 0x3f7f8000);
         assert_eq!(rsqrte(4.0f32.to_bits() as u64, 32), 0x3eff8000);
+        for a in 128..512 {
+            assert_eq!(rsqrt_estimate(a), rsqrt_estimate_slow(a), "{a}");
+        }
     }
 
     #[test]

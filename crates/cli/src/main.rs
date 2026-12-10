@@ -205,9 +205,9 @@ fn cc_command(a: &Args) -> Command {
     let mut cmd = Command::new(a.value("--cc").unwrap_or("clang"));
     cmd.arg(format!("-{}", a.value("--opt").unwrap_or("O2"))).arg("-g").arg("-Wno-override-module");
     // 16-byte compare-and-exchange (CASP, STXP) inline instead of a libatomic call. The target is
-    // the build host for now.
+    // the build host for now. FMA likewise: without it every FMLA/FMADD is a libm `fmaf` call.
     if cfg!(target_arch = "x86_64") {
-        cmd.arg("-mcx16");
+        cmd.arg("-mcx16").arg("-mfma");
     }
     cmd
 }
@@ -228,7 +228,7 @@ fn compile_lifted(
 ) -> Result<Vec<PathBuf>, String> {
     let dir = work.join("lifted");
     let n = shard_count(funcs.len());
-    let stamp = format!("{} {} {n}\n", a.value("--cc").unwrap_or("clang"), a.value("--opt").unwrap_or("O2"));
+    let stamp = format!("{} {} {n} fma\n", a.value("--cc").unwrap_or("clang"), a.value("--opt").unwrap_or("O2"));
     let stamp_path = dir.join("flags");
     if std::fs::read_to_string(&stamp_path).ok().as_deref() != Some(stamp.as_str()) {
         let _ = std::fs::remove_dir_all(&dir);

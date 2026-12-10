@@ -23,6 +23,7 @@ use switch1_gpu::surface;
 
 mod audio;
 mod gpu;
+mod perf;
 mod pipeline;
 mod png;
 mod render;
@@ -238,6 +239,7 @@ pub unsafe extern "C" fn switch1_display_frame(
         eprintln!("theseus: switch1: dumping the next frame's draws; the window freezes until it is done");
         DUMP_ON.store(true, Ordering::Relaxed);
     }
+    perf::frame();
     let mut guard = display();
     let d = guard.as_mut().unwrap();
     // A frame the GPU rendered is shown from its image, without reading it back, unless a

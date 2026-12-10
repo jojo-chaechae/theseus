@@ -192,8 +192,10 @@ AnyPS5's `TechnicalDebt.md`.
   logic operations, depth bounds, instance divisors other than 1, a non-identity render target
   map or viewport swizzle, quads and line loops are fatal
   ([render.rs](../../packs/source/switch1/rt/src/render.rs)). [silent-stub]
-- Textures: a texture is read from guest memory and compared (hash) once per submission, never
-  evicted, and written by the CPU only between submissions is noticed; formats, kinds (1D, 3D,
+- Textures: a texture is read from guest memory and compared (hash) once per guest submission,
+  and after it has been unchanged for a while only every few (up to 24) submissions, so a CPU
+  write to it shows up that much late; textures are never evicted, and one written by the CPU
+  only between submissions is noticed; formats, kinds (1D, 3D,
   buffer), base layers and depth comparison against a texture no target holds that the host
   cannot sample as the guest says are fatal; a texture over part of a depth buffer is fatal
   ([render.rs](../../packs/source/switch1/rt/src/render.rs),
