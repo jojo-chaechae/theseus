@@ -10,7 +10,7 @@ License rule (from [AGENTS.md](../../AGENTS.md)): GPL-3.0-compatible sources may
 | Project | License | Used for |
 |---|---|---|
 | [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) | MIT | Tears of the Kingdom on a Switch recompiler: Maxwell behaviours TotK depends on (`docs/maxwell.md`: conditional rendering, clears, block height, TXD, BFE/BFI/SHF, border colors, attachment barriers), frame-ahead and write-watch design (`docs/architecture.md`), kernel scheduling model (`runtime/kernel.c`), per-version game patch lists (`recomp/patches-*.txt`) |
-| Eden (https://git.eden-emu.dev/eden-emu/eden.git) | GPL-2.0-or-later | Maxwell opcode table and instruction semantics, texture and surface layouts, audio renderer, host1x/NVDEC/VIC, software keyboard applet |
+| [Eden](https://git.eden-emu.dev/eden-emu/eden/) (clone: https://git.eden-emu.dev/eden-emu/eden.git) | GPL-2.0-or-later | Maxwell opcode table and instruction semantics, compute engine (QMD layout, S2R special registers, global memory and atomics), texture and surface layouts, audio renderer, host1x/NVDEC/VIC, software keyboard applet. Reference only; no code is copied |
 | AnyPS5 | GPL-2.0-only | Technical debt log format, PS5 approach; read only |
 
 ## totk-pc-recomp notes
