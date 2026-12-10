@@ -415,12 +415,13 @@ pub struct Pipelines {
     pub set_layout: vk::DescriptorSetLayout,
     pub layout: vk::PipelineLayout,
     cache: HashMap<Key, vk::Pipeline>,
+    compute: HashMap<vk::ShaderModule, vk::Pipeline>,
 }
 
 impl Pipelines {
     pub fn new(gpu: &Gpu) -> Pipelines {
         let d = &gpu.device;
-        let stages = vk::ShaderStageFlags::ALL_GRAPHICS;
+        let stages = vk::ShaderStageFlags::ALL_GRAPHICS | vk::ShaderStageFlags::COMPUTE;
         let mut bindings = vec![];
         for b in 0..switch1_gpu::shader::CBUFS {
             bindings.push(
@@ -458,7 +459,7 @@ impl Pipelines {
             let layout = d
                 .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets), None)
                 .unwrap_or_else(|e| fatal(format!("vkCreatePipelineLayout: {e}")));
-            Pipelines { set_layout, layout, cache: HashMap::new() }
+            Pipelines { set_layout, layout, cache: HashMap::new(), compute: HashMap::new() }
         }
     }
 
@@ -538,11 +539,31 @@ impl Pipelines {
         p
     }
 
+    /// The pipeline running compute program `module`.
+    pub fn compute(&mut self, gpu: &Gpu, module: vk::ShaderModule) -> vk::Pipeline {
+        if let Some(&p) = self.compute.get(&module) {
+            return p;
+        }
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"main");
+        let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout);
+        // SAFETY: valid device and create info; the module lives as long as the cache.
+        let p = unsafe { gpu.device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None) }
+            .unwrap_or_else(|(_, e)| fatal(format!("vkCreateComputePipelines: {e}")))[0];
+        self.compute.insert(module, p);
+        p
+    }
+
     /// Destroys the pipelines and layouts, once the device is done with them.
     pub fn destroy(&mut self, gpu: &Gpu) {
         // SAFETY: nothing uses them any more.
         unsafe {
             for (_, p) in self.cache.drain() {
+                gpu.device.destroy_pipeline(p, None);
+            }
+            for (_, p) in self.compute.drain() {
                 gpu.device.destroy_pipeline(p, None);
             }
             gpu.device.destroy_pipeline_layout(self.layout, None);

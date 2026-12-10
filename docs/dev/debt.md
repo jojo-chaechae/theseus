@@ -165,8 +165,8 @@ AnyPS5's `TechnicalDebt.md`.
 - GPU: only what the CPU reads back runs: channel semaphores, 3D/compute report semaphores
   (counters report 0), inline-to-memory uploads to pitch-linear memory, pitch-linear copies and
   3D macros, clears of whole color targets (a clear of some channels or of a layer is fatal) and
-  draws (below); compute dispatches and every
-  other engine method only set registers (2D blits run, below); firmware call 4 only sets scratch register 0; copies with a block-linear side are
+  draws (below) and compute dispatches (a launch runs the QMD's program); every
+  other engine method only sets registers (2D blits run, below); firmware call 4 only sets scratch register 0; copies with a block-linear side are
   dropped; syncpoint methods in command lists are ignored (the submission's fence flags count);
   an acquire that memory does not satisfy yet is fatal
   ([gpu.rs](../../packs/source/switch1/rt/src/gpu.rs)). [silent-stub]
@@ -202,8 +202,12 @@ AnyPS5's `TechnicalDebt.md`.
   target and guest memory the CPU wrote) with the engine's filter; rotations, color keys, patterns
   and chroma formats are fatal ([gpu.rs](../../packs/source/switch1/rt/src/gpu.rs)). [correctness]
 - Shader global memory: LDG finds its storage buffers only from descriptors in constant buffer 0
-  at 0x100-0x700 (NVN's layout); STG and atomics are not translated; reads past the end of a
-  buffer return 0 ([translate.rs](../../packs/source/switch1/gpu/src/shader/translate.rs)).
+  at 0x100-0x700 (NVN's layout); reads past the end of a buffer return 0. Compute shaders
+  translate STG, RED, ATOM, LDS/STS, BAR and SHFL; a writing shader's buffers are copied, and
+  changed words are written back to guest memory when the GPU finishes, so every draw after a
+  writing dispatch waits for it (`Renderer::sync`). A storage buffer slot that is not 4-byte
+  aligned is treated as unbound. Compute shaders with multisampled TLDS, surface stores or
+  64-bit atomics are skipped ([translate.rs](../../packs/source/switch1/gpu/src/shader/translate.rs)).
   [correctness]
 - Shader translation: IADD.CC with .X, SHR.X, ISET.X, I2F and F2I other than 32-bit float
   operands are errors naming the instruction
@@ -259,8 +263,8 @@ AnyPS5's `TechnicalDebt.md`.
   function splits it (still correct, as a tail call with a full sync). [perf]
 - Discovery decodes past calls that never return, into padding and data (the `udf` and invalid
   words in `theseus stats`). [builder]
-- STG (global store) and RED (global reduction) in a shader are dropped: storage buffers are
-  bound read-only, so writes to them (counters, feedback) never land; a draw with no color or
+- STG (global store) and RED (global reduction) in a vertex or fragment shader are dropped:
+  their storage buffers are bound read-only; a draw with no color or
   depth target is skipped ([translate.rs](../../packs/source/switch1/gpu/src/shader/translate.rs)).
   [silent-stub]
 - S2R SR_THREAD_KILL always reads 0 (no helper invocations are modelled). [silent-stub]

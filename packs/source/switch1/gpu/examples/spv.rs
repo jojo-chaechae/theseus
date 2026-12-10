@@ -18,7 +18,11 @@ fn main() {
     for path in entries.iter().filter(|p| p.extension().is_some_and(|e| e == "bin")) {
         let program = std::fs::read(path).unwrap();
         let name = path.file_stem().unwrap().to_string_lossy();
+        // Compute programs (dumped as `c-<offset>-<hash>.bin`, with an empty header) are
+        // translated for a 32 x 1 x 1 workgroup with 1 KiB of shared memory.
+        let compute = name.starts_with("c-");
         let stage = match program.first().map(|b| b & 0x1f) {
+            _ if compute => Stage::Compute,
             Some(1) => Stage::Vertex,
             Some(2) => Stage::Fragment,
             other => {
@@ -26,7 +30,11 @@ fn main() {
                 continue;
             }
         };
-        let shader = match translate(stage, &program, &Options::default()) {
+        let shader = match translate(
+            stage,
+            &program,
+            &Options { local_size: [32, 1, 1], shared_size: 0x400, ..Default::default() },
+        ) {
             Ok(s) => s,
             Err(e) => {
                 println!("{name}: {e}");

@@ -57,6 +57,9 @@ pub fn translate(stage: Stage, program: &[u8], opts: &Options) -> Result<Shader,
     let words: Vec<u64> = program[0x50..].chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
     let mut t = T::new(stage, sph, words, opts);
     t.storage = storage_candidates(&t.code);
+    // Only compute programs write global memory (the other stages' stores are dropped).
+    t.writes =
+        stage == Stage::Compute && t.code.iter().any(|&i| matches!(decode(i), Some(Op::STG | Op::RED | Op::ATOM)));
     t.run()?;
     Ok(t.finish())
 }
@@ -69,7 +72,7 @@ const NVN_STORAGE: std::ops::Range<u32> = 0x100..0x700;
 /// reads from constant buffer 0 (an address is built from a slot's words). None if it does not
 /// read global memory.
 fn storage_candidates(code: &[u64]) -> Vec<u32> {
-    if !code.iter().any(|&i| decode(i) == Some(Op::LDG)) {
+    if !code.iter().any(|&i| matches!(decode(i), Some(Op::LDG | Op::STG | Op::RED | Op::ATOM))) {
         return vec![];
     }
     let mut slots = BTreeSet::new();
@@ -122,6 +125,10 @@ struct T<'o> {
     /// Constant buffer 0 offsets of the storage buffers global memory reads may go to.
     storage: Vec<u32>,
     storage_vars: HashMap<usize, Id>,
+    /// The storage buffers are written.
+    writes: bool,
+    /// The workgroup's shared memory (LDS, STS), made on first use.
+    shared: Option<Id>,
     /// The thread's local memory (LDL, STL), made on first use.
     local_mem: Option<Id>,
     interface: Vec<Id>,
@@ -163,6 +170,8 @@ impl<'o> T<'o> {
             cc: [None; 4],
             storage: Vec::new(),
             storage_vars: HashMap::new(),
+            writes: false,
+            shared: None,
             local_mem: None,
             interface: Vec::new(),
             pc,
@@ -399,7 +408,9 @@ impl<'o> T<'o> {
         let st = self.m.distinct_type(OP_TYPE_STRUCT, &[arr]);
         self.m.decorate(st, &[DEC_BLOCK]);
         self.m.member_decorate(st, 0, &[DEC_OFFSET, 0]);
-        self.m.member_decorate(st, 0, &[DEC_NON_WRITABLE]);
+        if !self.writes {
+            self.m.member_decorate(st, 0, &[DEC_NON_WRITABLE]);
+        }
         let v = self.m.global(SC_STORAGE_BUFFER, st);
         self.m.decorate(v, &[DEC_DESCRIPTOR_SET, self.opts.descriptor_set]);
         self.m.decorate(v, &[DEC_BINDING, CBUFS + TEXTURES + j as u32]);
@@ -2044,9 +2055,58 @@ impl<'o> T<'o> {
         Ok(())
     }
 
-    fn ldg(&mut self, insn: u64) -> Result<(), String> {
+    /// The 64-bit address of a global access: a register (a pair with .E) plus a `len`-bit offset
+    /// at bit `at`, signed unless the register is RZ. As (low word, high word).
+    fn global_address(&mut self, insn: u64, at: u32, len: u32, e: u32) -> (Id, Id) {
         let (u, b) = (self.u, self.b);
-        let (dest, a, size) = (bits(insn, 0, 8), bits(insn, 8, 8), bits(insn, 48, 3));
+        let a = bits(insn, 8, 8);
+        let raw = bits(insn, at, len);
+        let offset = if a == RZ { raw as i64 } else { sext(raw, len) as i64 };
+        let lo = self.x(a);
+        let hi = if bit(insn, e) && a != RZ { self.x(a + 1) } else { self.cu(0) };
+        let o = self.cu(offset as u32);
+        let lo2 = self.m.op(OP_I_ADD, u, &[lo, o]);
+        let carried = self.m.op(OP_U_LESS_THAN, b, &[lo2, lo]);
+        let (one, zero) = (self.cu(1), self.cu(0));
+        let c = self.m.op(OP_SELECT, u, &[carried, one, zero]);
+        let ohi = self.cu((offset >> 32) as u32);
+        let hi = self.m.op(OP_I_ADD, u, &[hi, ohi]);
+        let hi = self.m.op(OP_I_ADD, u, &[hi, c]);
+        (lo2, hi)
+    }
+
+    /// Whether the address (`lo`, `hi`) is in storage buffer `j`, and its byte offset into it.
+    fn storage_hit(&mut self, j: usize, lo: Id, hi: Id) -> (Id, Id) {
+        let (u, b) = (self.u, self.b);
+        let (one, zero) = (self.cu(1), self.cu(0));
+        let w = self.storage[j] / 4;
+        let (wl, wh, ws) = (self.cu(w), self.cu(w + 1), self.cu(w + 2));
+        let base_lo = self.cbuf_word(0, wl);
+        let base_hi = self.cbuf_word(0, wh);
+        let len = self.cbuf_word(0, ws);
+        let d_lo = self.m.op(OP_I_SUB, u, &[lo, base_lo]);
+        let borrowed = self.m.op(OP_U_LESS_THAN, b, &[lo, base_lo]);
+        let borrow = self.m.op(OP_SELECT, u, &[borrowed, one, zero]);
+        let d_hi = self.m.op(OP_I_SUB, u, &[hi, base_hi]);
+        let d_hi = self.m.op(OP_I_SUB, u, &[d_hi, borrow]);
+        let same = self.m.op(OP_I_EQUAL, b, &[d_hi, zero]);
+        let within = self.m.op(OP_U_LESS_THAN, b, &[d_lo, len]);
+        (self.m.op(OP_LOGICAL_AND, b, &[same, within]), d_lo)
+    }
+
+    fn check_storage(&self) -> Result<(), String> {
+        if self.storage.is_empty() {
+            return Err(self.err("a global access to an address not built from a storage buffer descriptor"));
+        }
+        if self.storage.len() > STORAGE as usize {
+            return Err(self.err(format!("a global access to {} storage buffers", self.storage.len())));
+        }
+        Ok(())
+    }
+
+    fn ldg(&mut self, insn: u64) -> Result<(), String> {
+        let u = self.u;
+        let (dest, size) = (bits(insn, 0, 8), bits(insn, 48, 3));
         let words = match size {
             0..=4 => 1,
             5 => 2,
@@ -2056,42 +2116,13 @@ impl<'o> T<'o> {
         if words > 1 && !(dest + words - 1 < RZ && dest.is_multiple_of(words)) {
             return Err(self.err(format!("LDG of {words} words into R{dest}")));
         }
-        if self.storage.is_empty() {
-            return Err(self.err("LDG from an address not built from a storage buffer descriptor"));
-        }
-        if self.storage.len() > STORAGE as usize {
-            return Err(self.err(format!("LDG from {} storage buffers", self.storage.len())));
-        }
-        // The address: a register (pair with .E) plus an offset, signed unless the register is RZ.
-        let raw = bits(insn, 20, 24);
-        let offset = if a == RZ { raw as i64 } else { sext(raw, 24) as i64 };
-        let lo = self.x(a);
-        let hi = if bit(insn, 45) && a != RZ { self.x(a + 1) } else { self.cu(0) };
-        let o = self.cu(offset as u32);
-        let lo2 = self.m.op(OP_I_ADD, u, &[lo, o]);
-        let carried = self.m.op(OP_U_LESS_THAN, b, &[lo2, lo]);
+        self.check_storage()?;
+        let (lo, hi) = self.global_address(insn, 20, 24, 45);
         let (one, zero) = (self.cu(1), self.cu(0));
-        let c = self.m.op(OP_SELECT, u, &[carried, one, zero]);
-        let ohi = self.cu((offset >> 32) as u32);
-        let hi = self.m.op(OP_I_ADD, u, &[hi, ohi]);
-        let hi = self.m.op(OP_I_ADD, u, &[hi, c]);
-        let lo = lo2;
 
         let mut result = vec![zero; words as usize];
         for j in (0..self.storage.len()).rev() {
-            let w = self.storage[j] / 4;
-            let (wl, wh, ws) = (self.cu(w), self.cu(w + 1), self.cu(w + 2));
-            let base_lo = self.cbuf_word(0, wl);
-            let base_hi = self.cbuf_word(0, wh);
-            let len = self.cbuf_word(0, ws);
-            let d_lo = self.m.op(OP_I_SUB, u, &[lo, base_lo]);
-            let borrowed = self.m.op(OP_U_LESS_THAN, b, &[lo, base_lo]);
-            let borrow = self.m.op(OP_SELECT, u, &[borrowed, one, zero]);
-            let d_hi = self.m.op(OP_I_SUB, u, &[hi, base_hi]);
-            let d_hi = self.m.op(OP_I_SUB, u, &[d_hi, borrow]);
-            let same = self.m.op(OP_I_EQUAL, b, &[d_hi, zero]);
-            let within = self.m.op(OP_U_LESS_THAN, b, &[d_lo, len]);
-            let inside = self.m.op(OP_LOGICAL_AND, b, &[same, within]);
+            let (inside, d_lo) = self.storage_hit(j, lo, hi);
             let var = self.storage_var(j);
             // The buffer is bound with at least one word; reads past its end read its last word.
             let count = self.m.op(OP_ARRAY_LENGTH, u, &[var, 0]);
@@ -2121,6 +2152,289 @@ impl<'o> T<'o> {
             self.set_x(dest + k as u32, v);
         }
         Ok(())
+    }
+
+    /// Runs `body` only where `cond` holds.
+    fn when(&mut self, cond: Id, body: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        let (then, after) = (self.m.id(), self.m.id());
+        self.m.emit(OP_SELECTION_MERGE, &[after, 0]);
+        self.m.emit(OP_BRANCH_CONDITIONAL, &[cond, then, after]);
+        self.m.label(then);
+        body(self)?;
+        self.m.emit(OP_BRANCH, &[after]);
+        self.m.label(after);
+        Ok(())
+    }
+
+    /// The pointer to the word at word index `i` of storage buffer `j`.
+    fn storage_word(&mut self, j: usize, i: Id) -> Id {
+        let var = self.storage_var(j);
+        let p = self.m.ptr(SC_STORAGE_BUFFER, self.u);
+        let zero = self.cu(0);
+        self.m.op(OP_ACCESS_CHAIN, p, &[var, zero, i])
+    }
+
+    /// Stores the `words` words from `value` (as register ids) at byte `d_lo` of storage buffer
+    /// `j`, whose size in words is `count`. A part word is stored with atomic mask and or.
+    fn store_words(&mut self, ptr_of: &dyn Fn(&mut Self, Id) -> Id, first: Id, count: Id, values: &[Id]) {
+        let u = self.u;
+        for (k, &v) in values.iter().enumerate() {
+            let kk = self.cu(k as u32);
+            let i = self.m.op(OP_I_ADD, u, &[first, kk]);
+            let ok = self.m.op(OP_U_LESS_THAN, self.b, &[i, count]);
+            let _ = self.when(ok, |t| {
+                let ptr = ptr_of(t, i);
+                t.m.emit(OP_STORE, &[ptr, v]);
+                Ok(())
+            });
+        }
+    }
+
+    /// Stores the low `width` bits of `v` at bit `shift` of the word `ptr` points to.
+    fn store_part(&mut self, ptr: Id, scope: u32, v: Id, shift: Id, width: u32) {
+        let u = self.u;
+        let ones = self.cu(if width == 8 { 0xff } else { 0xffff });
+        let mask = self.m.op(OP_SHIFT_LEFT_LOGICAL, u, &[ones, shift]);
+        let keep = self.m.op(OP_NOT, u, &[mask]);
+        let put = self.m.op(OP_SHIFT_LEFT_LOGICAL, u, &[v, shift]);
+        let put = self.m.op(OP_BITWISE_AND, u, &[put, mask]);
+        let (scope, sem) = (self.cu(scope), self.cu(0));
+        self.m.op(OP_ATOMIC_AND, u, &[ptr, scope, sem, keep]);
+        self.m.op(OP_ATOMIC_OR, u, &[ptr, scope, sem, put]);
+    }
+
+    /// STG: a global store to whichever of the program's storage buffers holds the address.
+    fn stg(&mut self, insn: u64) -> Result<(), String> {
+        let u = self.u;
+        let (src, size) = (bits(insn, 0, 8), bits(insn, 48, 3));
+        let words = match size {
+            0..=4 => 1,
+            5 => 2,
+            6 => 4,
+            _ => return Err(self.err(format!("STG of size {size}"))),
+        };
+        // RZ stores zeros.
+        if words > 1 && src != RZ && !(src + words - 1 < RZ && src.is_multiple_of(words)) {
+            return Err(self.err(format!("STG of {words} words from R{src}")));
+        }
+        if !self.writes {
+            return Ok(());
+        }
+        self.check_storage()?;
+        let (lo, hi) = self.global_address(insn, 20, 24, 45);
+        let values: Vec<Id> = (0..words).map(|k| self.x(if src == RZ { RZ } else { src + k })).collect();
+        let (two, three) = (self.cu(2), self.cu(3));
+        for j in 0..self.storage.len() {
+            let (inside, d_lo) = self.storage_hit(j, lo, hi);
+            self.when(inside, |t| {
+                let var = t.storage_var(j);
+                let count = t.m.op(OP_ARRAY_LENGTH, u, &[var, 0]);
+                let first = t.m.op(OP_SHIFT_RIGHT_LOGICAL, u, &[d_lo, two]);
+                if size < 4 {
+                    let ok = t.m.op(OP_U_LESS_THAN, t.b, &[first, count]);
+                    return t.when(ok, |t| {
+                        let ptr = t.storage_word(j, first);
+                        let byte = t.m.op(OP_BITWISE_AND, u, &[d_lo, three]);
+                        let shift = t.m.op(OP_SHIFT_LEFT_LOGICAL, u, &[byte, three]);
+                        t.store_part(ptr, 1, values[0], shift, if size < 2 { 8 } else { 16 });
+                        Ok(())
+                    });
+                }
+                t.store_words(&|t, i| t.storage_word(j, i), first, count, &values);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// RED and ATOM: an integer reduction of global memory (ATOM also returns the old value).
+    fn atomic(&mut self, insn: u64, red: bool) -> Result<(), String> {
+        let u = self.u;
+        let (src, size, op, dest) = if red {
+            (bits(insn, 0, 8), bits(insn, 20, 3), bits(insn, 23, 3), RZ)
+        } else {
+            (bits(insn, 20, 8), bits(insn, 49, 3), bits(insn, 52, 4), bits(insn, 0, 8))
+        };
+        if size > 1 {
+            return Err(self.err(format!("an atomic operation of size {size}")));
+        }
+        let opcode = match op {
+            0 => OP_ATOMIC_I_ADD,
+            1 if size == 0 => OP_ATOMIC_U_MIN,
+            1 => OP_ATOMIC_S_MIN,
+            2 if size == 0 => OP_ATOMIC_U_MAX,
+            2 => OP_ATOMIC_S_MAX,
+            5 => OP_ATOMIC_AND,
+            6 => OP_ATOMIC_OR,
+            7 => OP_ATOMIC_XOR,
+            8 => OP_ATOMIC_EXCHANGE,
+            n => return Err(self.err(format!("atomic operation {n}"))),
+        };
+        if !self.writes {
+            return Ok(());
+        }
+        self.check_storage()?;
+        let (lo, hi) = self.global_address(insn, 28, 20, 48);
+        let value = self.x(src);
+        let (zero, two) = (self.cu(0), self.cu(2));
+        let old = self.var(u, zero);
+        for j in 0..self.storage.len() {
+            let (inside, d_lo) = self.storage_hit(j, lo, hi);
+            self.when(inside, |t| {
+                let var = t.storage_var(j);
+                let count = t.m.op(OP_ARRAY_LENGTH, u, &[var, 0]);
+                let first = t.m.op(OP_SHIFT_RIGHT_LOGICAL, u, &[d_lo, two]);
+                let ok = t.m.op(OP_U_LESS_THAN, t.b, &[first, count]);
+                t.when(ok, |t| {
+                    let ptr = t.storage_word(j, first);
+                    let (scope, sem) = (t.cu(1), t.cu(0));
+                    let v = t.m.op(opcode, u, &[ptr, scope, sem, value]);
+                    t.m.emit(OP_STORE, &[old, v]);
+                    Ok(())
+                })
+            })?;
+        }
+        if dest != RZ {
+            let v = self.m.op(OP_LOAD, u, &[old]);
+            self.set_x(dest, v);
+        }
+        Ok(())
+    }
+
+    /// The shared memory, a variable of `shared_size` bytes in words, and its length in words.
+    fn shared_mem(&mut self) -> (Id, u32) {
+        let words = self.opts.shared_size.div_ceil(4).max(1);
+        if let Some(v) = self.shared {
+            return (v, words);
+        }
+        let arr = self.m.array(self.u, words);
+        let v = self.m.global(SC_WORKGROUP, arr);
+        self.shared = Some(v);
+        (v, words)
+    }
+
+    /// LDS and STS: 8 to 128 bits of the workgroup's shared memory at register + offset.
+    fn shared_access(&mut self, insn: u64, store: bool) -> Result<(), String> {
+        let (u, size) = (self.u, bits(insn, 48, 3));
+        let words = match size {
+            0..=4 => 1,
+            5 => 2,
+            6 => 4,
+            _ => return Err(self.err(format!("LDS/STS of size {size}"))),
+        };
+        let reg = bits(insn, 0, 8);
+        if words > 1 && !(reg + words - 1 < RZ && reg.is_multiple_of(words)) {
+            return Err(self.err(format!("LDS/STS of {words} words at R{reg}")));
+        }
+        let (mem, n) = self.shared_mem();
+        let a = bits(insn, 8, 8);
+        let raw = bits(insn, 20, 24);
+        let off = if a == RZ { raw } else { sext(raw, 24) as u32 };
+        let base = self.x(a);
+        let o = self.cu(off);
+        let addr = self.m.op(OP_I_ADD, u, &[base, o]);
+        let two = self.cu(2);
+        let word = self.m.op(OP_SHIFT_RIGHT_LOGICAL, u, &[addr, two]);
+        let last = self.cu(n - 1);
+        let p = self.m.ptr(SC_WORKGROUP, u);
+        let three = self.cu(3);
+        for k in 0..words {
+            let kc = self.cu(k);
+            let i = self.m.op(OP_I_ADD, u, &[word, kc]);
+            let i = self.m.ext(u, GLSL_U_MIN, &[i, last]);
+            let ptr = self.m.op(OP_ACCESS_CHAIN, p, &[mem, i]);
+            if size < 4 {
+                let byte = self.m.op(OP_BITWISE_AND, u, &[addr, three]);
+                let shift = self.m.op(OP_SHIFT_LEFT_LOGICAL, u, &[byte, three]);
+                if store {
+                    let v = self.x(reg);
+                    self.store_part(ptr, 2, v, shift, if size < 2 { 8 } else { 16 });
+                } else {
+                    let w = self.m.op(OP_LOAD, u, &[ptr]);
+                    let width = self.cu(if size < 2 { 8 } else { 16 });
+                    let e = if size % 2 == 1 { OP_BIT_FIELD_S_EXTRACT } else { OP_BIT_FIELD_U_EXTRACT };
+                    let v = self.m.op(e, u, &[w, shift, width]);
+                    self.set_x(reg, v);
+                }
+            } else if store {
+                let v = self.x(reg + k);
+                self.m.emit(OP_STORE, &[ptr, v]);
+            } else {
+                let v = self.m.op(OP_LOAD, u, &[ptr]);
+                self.set_x(reg + k, v);
+            }
+        }
+        Ok(())
+    }
+
+    /// SHFL: a read of another lane's register in the subgroup, as Eden's `warp_shuffle.cpp` and
+    /// the PTX `shfl` describe it. The index is a register or a 5-bit immediate, the clamp and
+    /// segment mask a register or a 13-bit immediate; the predicate says the source lane was in
+    /// range (an out of range lane reads its own value).
+    fn shfl(&mut self, insn: u64) -> Result<(), String> {
+        let (u, b) = (self.u, self.b);
+        self.m.capability(61); // GroupNonUniform
+        self.m.capability(65); // GroupNonUniformShuffle
+        let (dest, src, mode) = (bits(insn, 0, 8), bits(insn, 8, 8), bits(insn, 30, 2));
+        let index = if bit(insn, 28) { self.cu(bits(insn, 20, 5)) } else { self.reg20(insn) };
+        let mask = if bit(insn, 29) { self.cu(bits(insn, 34, 13)) } else { self.reg39(insn) };
+        let (zero, five) = (self.cu(0), self.cu(5));
+        let eight = self.cu(8);
+        let clamp = self.m.op(OP_BIT_FIELD_U_EXTRACT, u, &[mask, zero, five]);
+        let seg = self.m.op(OP_BIT_FIELD_U_EXTRACT, u, &[mask, eight, five]);
+        let lane_var = self.builtin_flat_u32(BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID);
+        let lane = self.m.op(OP_LOAD, u, &[lane_var]);
+        let min = self.m.op(OP_BITWISE_AND, u, &[lane, seg]);
+        let nseg = self.m.op(OP_NOT, u, &[seg]);
+        let free = self.m.op(OP_BITWISE_AND, u, &[clamp, nseg]);
+        let max = self.m.op(OP_BITWISE_OR, u, &[min, free]);
+        let (from, ok) = match mode {
+            0 => {
+                let hi = self.m.op(OP_BITWISE_AND, u, &[index, nseg]);
+                let from = self.m.op(OP_BITWISE_OR, u, &[hi, min]);
+                let ok = self.m.op(OP_U_LESS_THAN_EQUAL, b, &[from, max]);
+                (from, ok)
+            }
+            1 => {
+                let from = self.m.op(OP_I_SUB, u, &[lane, index]);
+                let below = self.m.op(OP_U_LESS_THAN, b, &[lane, index]);
+                let ge = self.m.op(OP_U_GREATER_THAN_EQUAL, b, &[from, min]);
+                let nb = self.m.op(OP_LOGICAL_NOT, b, &[below]);
+                (from, self.m.op(OP_LOGICAL_AND, b, &[ge, nb]))
+            }
+            2 => {
+                let from = self.m.op(OP_I_ADD, u, &[lane, index]);
+                (from, self.m.op(OP_U_LESS_THAN_EQUAL, b, &[from, max]))
+            }
+            _ => {
+                let from = self.m.op(OP_BITWISE_XOR, u, &[lane, index]);
+                (from, self.m.op(OP_U_LESS_THAN_EQUAL, b, &[from, max]))
+            }
+        };
+        let own = self.x(src);
+        let scope = self.cu(3); // Subgroup
+        let got = self.m.op(OP_GROUP_NON_UNIFORM_SHUFFLE, u, &[scope, own, from]);
+        let v = self.m.op(OP_SELECT, u, &[ok, got, own]);
+        self.set_x(dest, v);
+        let p = bits(insn, 48, 3);
+        self.set_pred(p, ok);
+        Ok(())
+    }
+
+    /// A component of a compute built-in (a vector of 3 words).
+    fn compute_builtin(&mut self, which: u32, comp: u32) -> Id {
+        let u = self.u;
+        let v3 = self.m.vec(u, 3);
+        let var = match self.builtins.get(&which) {
+            Some(&v) => v,
+            None => {
+                let v = self.io_var(SC_INPUT, v3, &[&[DEC_BUILT_IN, which]]);
+                self.builtins.insert(which, v);
+                v
+            }
+        };
+        let all = self.m.op(OP_LOAD, v3, &[var]);
+        self.m.op(OP_COMPOSITE_EXTRACT, u, &[all, comp])
     }
 
     /// Clamps a bitfield's offset and count (from bits 0-7 and 8-15 of `src`) to the register.
@@ -2748,7 +3062,7 @@ impl<'o> T<'o> {
                 let lane_known = bit(insn, 28) || bits(insn, 20, 8) == RZ;
                 let lane = if bit(insn, 28) { lane } else { 0 };
                 if self.stage != Stage::Fragment || !lane_known || !bit(insn, 29) || mask != (28 << 8 | 3) {
-                    return Err(self.err("SHFL other than a quad shuffle with immediate operands"));
+                    return self.shfl(insn);
                 }
                 let src = self.reg8(insn);
                 self.m.capability(68); // GroupNonUniformQuad
@@ -2866,6 +3180,24 @@ impl<'o> T<'o> {
                         self.m.capability(61); // GroupNonUniform
                         let var = self.builtin_flat_u32(BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID);
                         self.m.op(OP_LOAD, self.u, &[var])
+                    }
+                    // SR_TID.X/Y/Z and SR_CTAID.X/Y/Z, and TID packed as x | y << 16 | z << 26.
+                    n @ (33..=35 | 37..=39) if self.stage == Stage::Compute => {
+                        let (which, c) =
+                            if n < 36 { (BUILTIN_LOCAL_INVOCATION_ID, n - 33) } else { (BUILTIN_WORKGROUP_ID, n - 37) };
+                        self.compute_builtin(which, c)
+                    }
+                    32 if self.stage == Stage::Compute => {
+                        let (x, y, z) = (
+                            self.compute_builtin(BUILTIN_LOCAL_INVOCATION_ID, 0),
+                            self.compute_builtin(BUILTIN_LOCAL_INVOCATION_ID, 1),
+                            self.compute_builtin(BUILTIN_LOCAL_INVOCATION_ID, 2),
+                        );
+                        let (s16, s26) = (self.cu(16), self.cu(26));
+                        let y = self.m.op(OP_SHIFT_LEFT_LOGICAL, self.u, &[y, s16]);
+                        let z = self.m.op(OP_SHIFT_LEFT_LOGICAL, self.u, &[z, s26]);
+                        let xy = self.m.op(OP_BITWISE_OR, self.u, &[x, y]);
+                        self.m.op(OP_BITWISE_OR, self.u, &[xy, z])
                     }
                     18 => self.cu(1.0f32.to_bits()),
                     // SR_THREAD_KILL: no helper invocations are modelled.
@@ -3105,10 +3437,69 @@ impl<'o> T<'o> {
                 let v = self.m.op(OP_BIT_FIELD_INSERT, u, &[base, insert, off, cnt]);
                 self.set_x(dest, v);
             }
+            Op::SHF_l_reg | Op::SHF_l_imm | Op::SHF_r_reg | Op::SHF_r_imm => {
+                // A funnel shift: the 64-bit value (high word R39, low word R8) shifted, and the
+                // high (left) or low (right) word of the result.
+                let (cc, x_mode, max) = (bit(insn, 47), bits(insn, 48, 2), bits(insn, 37, 2));
+                if cc || x_mode != 0 || max == 1 {
+                    return Err(self.err("SHF with .CC, .X or an undefined maximum shift"));
+                }
+                let right = matches!(op, Op::SHF_r_reg | Op::SHF_r_imm);
+                let shift = match op {
+                    Op::SHF_l_reg | Op::SHF_r_reg => self.reg20(insn),
+                    _ => self.imm20(insn),
+                };
+                let (lo, hi) = (self.reg8(insn), self.reg39(insn));
+                let top = self.cu(if max == 0 { 32 } else { 63 });
+                let s = if bit(insn, 50) {
+                    let m = self.cu(if max == 0 { 31 } else { 62 });
+                    self.m.op(OP_BITWISE_AND, u, &[shift, m])
+                } else {
+                    self.m.ext(u, GLSL_U_MIN, &[shift, top])
+                };
+                let (c31, c32, zero) = (self.cu(31), self.cu(32), self.cu(0));
+                let s31 = self.m.op(OP_BITWISE_AND, u, &[s, c31]);
+                let inv = self.m.op(OP_I_SUB, u, &[c32, s31]);
+                let inv = self.m.op(OP_BITWISE_AND, u, &[inv, c31]);
+                let none = self.m.op(OP_I_EQUAL, self.b, &[s31, zero]);
+                let wide = self.m.op(OP_U_LESS_THAN, self.b, &[s, c32]);
+                let wide = self.m.op(OP_LOGICAL_NOT, self.b, &[wide]);
+                let v = if right {
+                    let a = self.m.op(OP_SHIFT_RIGHT_LOGICAL, u, &[lo, s31]);
+                    let c = self.m.op(OP_SHIFT_LEFT_LOGICAL, u, &[hi, inv]);
+                    let c = self.m.op(OP_SELECT, u, &[none, zero, c]);
+                    let narrow = self.m.op(OP_BITWISE_OR, u, &[a, c]);
+                    let sh = if max == 3 { OP_SHIFT_RIGHT_ARITHMETIC } else { OP_SHIFT_RIGHT_LOGICAL };
+                    let big = self.m.op(sh, u, &[hi, s31]);
+                    self.m.op(OP_SELECT, u, &[wide, big, narrow])
+                } else {
+                    let a = self.m.op(OP_SHIFT_LEFT_LOGICAL, u, &[hi, s31]);
+                    let c = self.m.op(OP_SHIFT_RIGHT_LOGICAL, u, &[lo, inv]);
+                    let c = self.m.op(OP_SELECT, u, &[none, zero, c]);
+                    let narrow = self.m.op(OP_BITWISE_OR, u, &[a, c]);
+                    let big = self.m.op(OP_SHIFT_LEFT_LOGICAL, u, &[lo, s31]);
+                    self.m.op(OP_SELECT, u, &[wide, big, narrow])
+                };
+                self.set_x(dest, v);
+            }
             Op::LDC => self.ldc(insn)?,
-            // Global stores and reductions are dropped: the storage buffers are bound read-only
+            // The other stages' storage buffers are bound read-only: their stores are dropped
             // (see debt.md).
-            Op::STG | Op::RED => {}
+            Op::STG => self.stg(insn)?,
+            Op::RED => self.atomic(insn, true)?,
+            Op::ATOM => self.atomic(insn, false)?,
+            Op::LDS => self.shared_access(insn, false)?,
+            Op::STS => self.shared_access(insn, true)?,
+            Op::BAR => {
+                // Only the synchronizing form is used: a barrier over the whole workgroup.
+                let (workgroup, sem) = (self.cu(2), self.cu(0x8 | 0x100));
+                self.m.emit(OP_CONTROL_BARRIER, &[workgroup, workgroup, sem]);
+            }
+            Op::MEMBAR => {
+                let scope = self.cu(if bits(insn, 8, 2) == 0 { 2 } else { 1 });
+                let sem = self.cu(0x8 | 0x40 | 0x100);
+                self.m.emit(OP_MEMORY_BARRIER, &[scope, sem]);
+            }
             Op::LDG => self.ldg(insn)?,
             Op::LDL => self.local_access(insn, false)?,
             Op::STL => self.local_access(insn, true)?,
@@ -3135,7 +3526,15 @@ impl<'o> T<'o> {
         let model = match self.stage {
             Stage::Vertex => MODEL_VERTEX,
             Stage::Fragment => MODEL_FRAGMENT,
+            Stage::Compute => MODEL_GL_COMPUTE,
         };
+        if self.stage == Stage::Compute {
+            let [x, y, z] = self.opts.local_size.map(|n| n.max(1));
+            self.m.execution_mode_args(func, MODE_LOCAL_SIZE, &[x, y, z]);
+            if self.shared.is_none() && self.opts.shared_size != 0 {
+                self.shared_mem();
+            }
+        }
         if self.stage == Stage::Fragment {
             self.m.execution_mode(func, MODE_ORIGIN_UPPER_LEFT);
             if self.builtins.contains_key(&BUILTIN_FRAG_DEPTH) {
@@ -3150,11 +3549,13 @@ impl<'o> T<'o> {
         let outputs = match self.stage {
             Stage::Vertex => mask(&mut self.outputs.keys().copied()),
             Stage::Fragment => mask(&mut self.frag_out.keys().copied()),
+            Stage::Compute => 0,
         };
         Shader {
             cbufs: mask(&mut self.cbufs.keys().copied()),
             textures: self.textures.iter().map(|t| t.0).collect(),
             storage: if self.storage_vars.is_empty() { vec![] } else { self.storage },
+            writes: self.writes,
             inputs: mask(&mut self.inputs.keys().copied()),
             outputs,
             spirv: self.m.finish(header, first),
@@ -3229,6 +3630,15 @@ mod tests {
         let code = [mov32i(0, one), mov32i(1, 0), mov32i(2, 0), mov32i(3, one), EXIT, SELF_BRANCH];
         let s = translate(Stage::Fragment, &program(&code), &Options::default()).unwrap();
         assert_eq!((s.outputs, s.inputs, s.cbufs), (1, 0, 0));
+        validate(&s.spirv);
+    }
+
+    #[test]
+    fn compute_empty() {
+        let code = [EXIT, SELF_BRANCH];
+        let o = Options { local_size: [8, 4, 1], shared_size: 0x100, ..Options::default() };
+        let s = translate(Stage::Compute, &program(&code), &o).unwrap();
+        assert!(!s.writes);
         validate(&s.spirv);
     }
 

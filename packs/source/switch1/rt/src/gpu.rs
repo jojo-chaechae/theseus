@@ -10,12 +10,13 @@
 //! [`crate::render`] does on the host GPU. Compute, 2D and every other engine method only set
 //! registers; the work they start is not done (docs/dev/debt.md).
 
-use crate::render::{self, ColorClear, DepthClear, Draw, Layout, Renderer, Surface};
+use crate::render::{self, ColorClear, DepthClear, Dispatch, Draw, Layout, Renderer, Surface};
 use std::ffi::{CString, c_char, c_void};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 use switch1_gpu::mme::{self, Mme};
+use switch1_gpu::shader;
 
 unsafe extern "C" {
     fn gpu_translate(va: u64, size: u64) -> *mut c_void;
@@ -55,6 +56,14 @@ pub fn with_frame<R>(host: usize, area: [u32; 4], f: impl FnOnce(vulkan::ash::vk
     let mut r = RENDER.lock().unwrap_or_else(|e| e.into_inner());
     let image = r.as_mut()?.frame(host, area)?;
     Some(f(image))
+}
+
+/// Waits for what compute programs wrote to reach guest memory, before the guest can see that the
+/// work is done (a semaphore) or a copy reads it.
+fn sync_compute() {
+    if let Some(r) = RENDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        r.sync();
+    }
 }
 
 const CLASS_2D: u32 = 0x902d;
@@ -99,6 +108,12 @@ struct DrawState {
 
 /// A shader program: its header and code, up to the branch to itself that ends it (at most 1 MiB).
 pub(crate) fn read_program(va: u64) -> Vec<u8> {
+    read_code(va, 0x50)
+}
+
+/// The program at `va` up to its end marker, which comes after its first `header` bytes: 0x50
+/// for a graphics program, 0 for a compute one.
+pub(crate) fn read_code(va: u64, header: usize) -> Vec<u8> {
     const SELF_BRANCH: [u64; 2] = [0xe240_0fff_ff87_000f, 0xe240_0fff_ff07_000f];
     let mut out = Vec::new();
     while out.len() < 1 << 20 {
@@ -106,7 +121,7 @@ pub(crate) fn read_program(va: u64) -> Vec<u8> {
         let block = unsafe { std::slice::from_raw_parts(translate(va + out.len() as u64, 0x100), 0x100) };
         for w in block.chunks(8) {
             out.extend_from_slice(w);
-            if out.len() > 0x50 && SELF_BRANCH.contains(&u64::from_le_bytes(w.try_into().unwrap())) {
+            if out.len() > header && SELF_BRANCH.contains(&u64::from_le_bytes(w.try_into().unwrap())) {
                 return out;
             }
         }
@@ -280,6 +295,7 @@ impl State {
     /// 3D and compute ReportSemaphore (0x6c0-0x6c3): address, payload, then the operation:
     /// bits 0-1 release, acquire, report counter, trap; 28 one word instead of value + timestamp.
     fn report(&mut self, sub: usize, v: u32) {
+        sync_compute();
         let r = &self.regs[sub];
         let va = va_of(r[0x6c0], r[0x6c1]);
         let payload = r[0x6c2];
@@ -305,6 +321,7 @@ impl State {
     /// and out (0x102/0x103), pitches (0x104/0x105), LineLengthIn (0x106), LineCount (0x107);
     /// the semaphore (0x90/0x91, payload 0x92).
     fn dma_launch(&mut self, sub: usize, v: u32) {
+        sync_compute();
         let r = &self.regs[sub];
         let len = r[0x106] as u64;
         let lines = if v >> 9 & 1 != 0 { r[0x107] } else { 1 };
@@ -571,6 +588,46 @@ impl State {
         }
     }
 
+    /// A compute launch (compute class method 0xaf): the launch descriptor at address << 8
+    /// (registers 0xad) says the grid, the workgroup, the shared memory and the constant buffers.
+    fn compute_launch(&mut self, sub: usize) {
+        let r = &self.regs[sub];
+        let q = crate::render::read_words::<64>((r[0xad] as u64) << 8);
+        let program = va_of(r[0x582], r[0x583]) + q[8] as u64;
+        let mut cbufs = [(0u64, 0u32); shader::CBUFS as usize];
+        for (i, c) in cbufs.iter_mut().enumerate().take(8) {
+            if q[20] >> i & 1 != 0 {
+                *c = ((q[30 + 2 * i] as u64 & 0xff) << 32 | q[29 + 2 * i] as u64, q[30 + 2 * i] >> 15);
+            }
+        }
+        if let Some(dir) = &self.dump {
+            let code = read_code(program, 0);
+            let hash = code.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+            if self.dumped.insert(hash) {
+                let mut full = vec![0u8; 0x50];
+                full.extend_from_slice(&code);
+                let path = dir.join(format!("c-{:x}-{hash:016x}.bin", q[8]));
+                std::fs::write(&path, &full).unwrap_or_else(|e| fatal(format!("{}: {e}", path.display())));
+            }
+        }
+        let dispatch = Dispatch {
+            regs: r,
+            program,
+            grid: [q[12] & 0x7fff_ffff, q[13] & 0xffff, q[13] >> 16],
+            block: [q[18] >> 16, q[19] & 0xffff, q[19] >> 16],
+            shared: q[17] & 0x3ffff,
+            cbufs,
+            linked: q[11] >> 30 & 1 != 0,
+            trace: self.trace != 0,
+        };
+        let mut g = renderer();
+        let rd = g.as_mut().unwrap();
+        for (host, len) in self.dirty.drain(..) {
+            rd.written(host, len);
+        }
+        rd.dispatch(&dispatch);
+    }
+
     /// A method of the 3D engine from 0xe00: the even one starts a call of macro (m - 0xe00) / 2
     /// with its first parameter, the odd one adds parameters. The macro runs when the command
     /// list's method header that carried the last parameter ends.
@@ -615,6 +672,7 @@ impl State {
         match cls {
             CLASS_INLINE | CLASS_3D | CLASS_COMPUTE => match m {
                 0x6c => self.inline_launch(sub, v),
+                0xaf if cls == CLASS_COMPUTE => self.compute_launch(sub),
                 0x6d => self.inline_data(sub, v),
                 0x6c3 if cls != CLASS_INLINE => self.report(sub, v),
                 0x45 if cls == CLASS_3D => self.mme.set_code_pointer(v),
@@ -741,5 +799,6 @@ pub unsafe extern "C" fn gpu_submit(entries: *const u64, n: u32) {
     s.dirty.clear();
     if let Some(r) = RENDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         r.submit();
+        r.sync();
     }
 }

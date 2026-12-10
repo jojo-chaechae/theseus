@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` runs compute dispatches (QMD launch, constant buffers, textures, shared memory,
+  barriers) and translates global stores, reductions and atomics in compute shaders; their buffer
+  writes reach guest memory when the GPU finishes.
 - `switch1` boots The Legend of Zelda: Tears of the Kingdom to its intro logo and loading spinner.
   Added 3D textures (block-linear deswizzle, `TYPE_3D` images), Z32/Z16 depth textures, `LOP3`,
   `TLD4S`, audren splitters, FPCR flush-to-zero, `GetInfo` 20/28, SetMemoryPermission,

@@ -113,6 +113,18 @@ pub const OP_BRANCH: u16 = 249;
 pub const OP_BRANCH_CONDITIONAL: u16 = 250;
 pub const OP_SWITCH: u16 = 251;
 pub const OP_KILL: u16 = 252;
+pub const OP_CONTROL_BARRIER: u16 = 224;
+pub const OP_MEMORY_BARRIER: u16 = 225;
+pub const OP_ATOMIC_EXCHANGE: u16 = 229;
+pub const OP_ATOMIC_I_ADD: u16 = 234;
+pub const OP_ATOMIC_S_MIN: u16 = 236;
+pub const OP_ATOMIC_U_MIN: u16 = 237;
+pub const OP_ATOMIC_S_MAX: u16 = 238;
+pub const OP_ATOMIC_U_MAX: u16 = 239;
+pub const OP_ATOMIC_AND: u16 = 240;
+pub const OP_ATOMIC_OR: u16 = 241;
+pub const OP_ATOMIC_XOR: u16 = 242;
+pub const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
 pub const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
 pub const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
 pub const OP_GROUP_NON_UNIFORM_ALL_EQUAL: u16 = 336;
@@ -154,6 +166,7 @@ pub const GLSL_N_CLAMP: u32 = 81;
 pub const SC_UNIFORM_CONSTANT: u32 = 0;
 pub const SC_INPUT: u32 = 1;
 pub const SC_OUTPUT: u32 = 3;
+pub const SC_WORKGROUP: u32 = 4;
 pub const SC_FUNCTION: u32 = 7;
 pub const SC_STORAGE_BUFFER: u32 = 12;
 pub const DEC_BLOCK: u32 = 2;
@@ -168,6 +181,9 @@ pub const DEC_BINDING: u32 = 33;
 pub const DEC_DESCRIPTOR_SET: u32 = 34;
 pub const DEC_OFFSET: u32 = 35;
 pub const BUILTIN_POSITION: u32 = 0;
+pub const BUILTIN_NUM_WORKGROUPS: u32 = 24;
+pub const BUILTIN_WORKGROUP_ID: u32 = 26;
+pub const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 pub const BUILTIN_FRAG_COORD: u32 = 15;
 pub const BUILTIN_FRONT_FACING: u32 = 17;
 pub const BUILTIN_FRAG_DEPTH: u32 = 22;
@@ -178,6 +194,8 @@ pub const BUILTIN_BASE_VERTEX: u32 = 4424;
 pub const BUILTIN_BASE_INSTANCE: u32 = 4425;
 pub const MODEL_VERTEX: u32 = 0;
 pub const MODEL_FRAGMENT: u32 = 4;
+pub const MODEL_GL_COMPUTE: u32 = 5;
+pub const MODE_LOCAL_SIZE: u32 = 17;
 pub const MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 pub const MODE_DEPTH_REPLACING: u32 = 12;
 pub const IMAGE_OPERANDS_LOD: u32 = 2;
@@ -247,6 +265,12 @@ impl Module {
 
     pub fn execution_mode(&mut self, func: Id, mode: u32) {
         push(&mut self.modes, OP_EXECUTION_MODE, &[func, mode]);
+    }
+
+    pub fn execution_mode_args(&mut self, func: Id, mode: u32, args: &[u32]) {
+        let mut ops = vec![func, mode];
+        ops.extend_from_slice(args);
+        push(&mut self.modes, OP_EXECUTION_MODE, &ops);
     }
 
     pub fn decorate(&mut self, target: Id, dec: &[u32]) {

@@ -51,6 +51,7 @@ pub fn decode(insn: u64) -> Option<Op> {
 pub enum Stage {
     Vertex,
     Fragment,
+    Compute,
 }
 
 /// How a vertex attribute reaches the vertex shader: the numeric type of its format.
@@ -71,6 +72,9 @@ pub struct Options {
     pub attribs: [AttribType; 32],
     /// The depth range is -1..1 (the console's OpenGL mode): positions are moved to 0..1.
     pub depth_minus_one_to_one: bool,
+    /// Compute programs: the workgroup's size in invocations, and its shared memory in bytes.
+    pub local_size: [u32; 3],
+    pub shared_size: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -122,4 +126,6 @@ pub struct Shader {
     pub inputs: u32,
     /// Vertex programs: generic attributes written; fragment programs: render targets written.
     pub outputs: u32,
+    /// A compute program that stores to global memory: its storage buffers are writable.
+    pub writes: bool,
 }

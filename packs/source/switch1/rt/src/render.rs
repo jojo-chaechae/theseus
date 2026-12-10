@@ -320,6 +320,32 @@ pub struct Draw<'a> {
     pub trace: bool,
 }
 
+/// A compute launch as the compute engine's registers and the launch descriptor describe it.
+pub struct Dispatch<'a> {
+    /// The compute engine's registers.
+    pub regs: &'a [u32],
+    /// The program's address.
+    pub program: u64,
+    pub grid: [u32; 3],
+    pub block: [u32; 3],
+    /// Shared memory in bytes.
+    pub shared: u32,
+    /// The constant buffers: address and size by slot.
+    pub cbufs: [(u64, u32); shader::CBUFS as usize],
+    /// A texture handle's sampler index is its header index.
+    pub linked: bool,
+    pub trace: bool,
+}
+
+/// What a compute launch's program wrote: a storage buffer's copy in the stream (valid once the
+/// slot is done) and the guest memory it was copied from, as it was then.
+struct Writeback {
+    slot: usize,
+    host: usize,
+    ptr: *const u8,
+    before: Vec<u8>,
+}
+
 pub struct Renderer {
     gpu: Arc<Gpu>,
     pool: vk::CommandPool,
@@ -346,6 +372,8 @@ pub struct Renderer {
     read_pool: Vec<Buffer>,
     /// Writebacks of dropped targets, oldest first.
     pending: Vec<Pending>,
+    /// Storage buffers compute programs wrote, to be written to guest memory when done.
+    writebacks: Vec<Writeback>,
     spare: Vec<Image>,
     samplers: HashMap<[u32; 8], vk::Sampler>,
     /// Submissions so far.
@@ -442,6 +470,7 @@ impl Renderer {
             stage_pool: vec![],
             read_pool: vec![],
             pending: vec![],
+            writebacks: vec![],
             spare: vec![],
             samplers: HashMap::new(),
             epoch: 1,
@@ -471,12 +500,18 @@ impl Renderer {
 
     /// The command buffer being recorded, begun if it was not.
     fn begin(&mut self) -> vk::CommandBuffer {
+        if !self.recording {
+            let (slot, fence) = (self.current, self.slots[self.current].fence);
+            // SAFETY: the slot's last submission is waited for before its buffer is reused.
+            unsafe { check(self.gpu.device.wait_for_fences(&[fence], true, u64::MAX), "vkWaitForFences") };
+            // What compute programs wrote is in the slot's buffers, which are reused now.
+            self.apply_writebacks(|w| w.slot == slot);
+        }
         let d = &self.gpu.device;
         let s = &mut self.slots[self.current];
         if !self.recording {
-            // SAFETY: the slot's last submission is waited for before its buffer is reused.
+            // SAFETY: the slot's last submission was waited for above.
             unsafe {
-                check(d.wait_for_fences(&[s.fence], true, u64::MAX), "vkWaitForFences");
                 s.keep.clear();
                 self.stage_pool.append(&mut s.stage);
                 self.stage_pool.truncate(POOL);
@@ -521,9 +556,52 @@ impl Renderer {
         }
     }
 
+    /// Writes what the compute programs wrote (in the buffers of the submissions `f` selects,
+    /// which must be done) to guest memory: the words that differ from what the program started
+    /// with, so memory the CPU changed meanwhile stays.
+    fn apply_writebacks(&mut self, f: impl Fn(&Writeback) -> bool) {
+        if self.writebacks.is_empty() {
+            return;
+        }
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.writebacks).into_iter().partition(|w| f(w));
+        self.writebacks = later;
+        for w in now {
+            let len = w.before.len();
+            // SAFETY: the stream buffer holds `len` bytes, and the GPU is done with it.
+            let after = unsafe { std::slice::from_raw_parts(w.ptr, len) };
+            let mem = Self::mem(w.host, len);
+            let (mut i, mut changed) = (0, false);
+            while i < len {
+                if after[i..i + 4] == w.before[i..i + 4] {
+                    i += 4;
+                    continue;
+                }
+                let start = i;
+                while i < len && after[i..i + 4] != w.before[i..i + 4] {
+                    i += 4;
+                }
+                mem[start..i].copy_from_slice(&after[start..i]);
+                changed = true;
+            }
+            if changed {
+                self.written(w.host, len);
+            }
+        }
+    }
+
     /// Makes guest memory current over `size` bytes at `host` for a reader of it.
     fn settle(&mut self, host: usize, size: usize) {
-        if self.pending.iter().any(|p| p.host < host + size && host < p.host + p.size) {
+        if self.pending.iter().any(|p| p.host < host + size && host < p.host + p.size)
+            || self.writebacks.iter().any(|w| w.host < host + size && host < w.host + w.before.len())
+        {
+            self.finish();
+        }
+    }
+
+    /// Waits for the compute programs' writes to reach guest memory, for a reader outside the
+    /// GPU's work.
+    pub fn sync(&mut self) {
+        if !self.writebacks.is_empty() {
             self.finish();
         }
     }
@@ -562,6 +640,7 @@ impl Renderer {
         // SAFETY: valid fences.
         unsafe { check(self.gpu.device.wait_for_fences(&fences, true, u64::MAX), "vkWaitForFences") };
         self.apply(|_| true);
+        self.apply_writebacks(|_| true);
     }
 
     /// The host memory of `size` bytes at `host`.
@@ -1039,14 +1118,22 @@ impl Renderer {
         if self.bad_programs.contains(&va) {
             return None;
         }
-        let code = crate::gpu::read_program(va);
+        // A compute program has no header: it gets an empty one.
+        let code = if stage == Stage::Compute {
+            let mut code = vec![0u8; 0x50];
+            code.extend(crate::gpu::read_code(va, 0));
+            code
+        } else {
+            crate::gpu::read_program(va)
+        };
         let known = self.programs.entry(va).or_default();
         if let Some(&i) = known.iter().find(|&&i| self.shaders[i].opts == *opts && self.shaders[i].code == code) {
             return Some(i);
         }
         let shader = match shader::translate(stage, &code, opts) {
             Ok(s) => s,
-            Err(e) if std::env::var_os("THESEUS_SKIP_BAD_SHADERS").is_some() => {
+            // A compute program that does not translate is skipped: its launches are dropped.
+            Err(e) if stage == Stage::Compute || std::env::var_os("THESEUS_SKIP_BAD_SHADERS").is_some() => {
                 if let Some(dir) = std::env::var_os("THESEUS_DUMP_SHADERS") {
                     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("bad-{va:x}.bin")), &code);
                 }
@@ -1103,6 +1190,19 @@ impl Renderer {
         }
     }
 
+    /// The memory (host address and length) of the storage buffer whose descriptor is at byte
+    /// `off` of the constant buffer at `cb0`, if it is set and mapped.
+    fn storage_range(cb0: u64, off: u32) -> Option<(usize, usize)> {
+        let [lo, hi, size, _] = read_words::<4>(cb0 + off as u64);
+        let va = (hi as u64) << 32 | lo as u64;
+        // Slots that are not descriptors (the shader names candidates) hold arbitrary words.
+        if !va.is_multiple_of(4) {
+            return None;
+        }
+        let len = if va == 0 { 0 } else { crate::gpu::mapped(va, size as u64) & !3 };
+        (len != 0).then(|| (crate::gpu::translate(va, len) as usize, len as usize))
+    }
+
     /// The descriptor set of program `i`, with the constant buffers it reads and its textures.
     fn descriptors(
         &mut self,
@@ -1137,23 +1237,32 @@ impl Renderer {
         }
         // Global memory: the storage buffers whose descriptors (address, size) the program finds
         // in constant buffer 0. One not set (or not mapped) is bound as a zeroed word, which the
-        // program's address checks never select.
+        // program's address checks never select. A program that writes gets copies of its own,
+        // whose changes are written to guest memory once it is done.
+        let writes = self.shaders[i].shader.writes;
         let storage = self.shaders[i].shader.storage.clone();
+        let mut own: HashMap<(usize, usize), (vk::Buffer, u64)> = HashMap::new();
         for (j, &off) in storage.iter().enumerate() {
-            let [lo, hi, size, _] = read::<4>(cbufs[0].0 + off as u64);
-            let va = (hi as u64) << 32 | lo as u64;
-            if !va.is_multiple_of(4) {
-                fatal(format!("a storage buffer at {va:#x}, not 4-byte aligned, is not implemented"));
-            }
-            let len = if va == 0 { 0 } else { crate::gpu::mapped(va, size as u64) & !3 };
-            let (buffer, offset, range) = if len == 0 {
-                let (buffer, offset, dst) = self.stream(4);
-                dst.fill(0);
-                (buffer, offset, 4)
-            } else {
-                let host = crate::gpu::translate(va, len) as usize;
-                let (buffer, offset) = self.guest(host, len as usize);
-                (buffer, offset, len)
+            let (buffer, offset, range) = match Self::storage_range(cbufs[0].0, off) {
+                None => {
+                    let (buffer, offset, dst) = self.stream(4);
+                    dst.fill(0);
+                    (buffer, offset, 4)
+                }
+                Some((host, len)) if writes => {
+                    let (buffer, offset) = *own.entry((host, len)).or_insert_with(|| {
+                        let (buffer, offset, dst) = self.stream(len as u64);
+                        copy_guest(&mut dst[..len], host);
+                        let slot = self.current;
+                        self.writebacks.push(Writeback { slot, host, ptr: dst.as_ptr(), before: dst[..len].to_vec() });
+                        (buffer, offset)
+                    });
+                    (buffer, offset, len as u64)
+                }
+                Some((host, len)) => {
+                    let (buffer, offset) = self.guest(host, len);
+                    (buffer, offset, len as u64)
+                }
             };
             infos.push((
                 shader::CBUFS + pipeline::TEXTURES + j as u32,
@@ -1206,28 +1315,41 @@ impl Renderer {
 
     /// The view and sampler of texture `t` of the program of `stage` (0 vertex, 1 fragment).
     fn sampled(&mut self, d: &Draw, stage: usize, t: &shader::Texture) -> (vk::ImageView, vk::Sampler) {
-        let r = d.regs;
+        self.sample(d.regs, &d.cbufs[stage], r_linked(d.regs), d.trace, stage, t)
+    }
+
+    /// The view and sampler of texture `t` of a program whose constant buffers are `cbufs`, with
+    /// the pools the registers `r` point to.
+    fn sample(
+        &mut self,
+        r: &[u32],
+        cbufs: &[(u64, u32)],
+        linked: bool,
+        trace: bool,
+        stage: usize,
+        t: &shader::Texture,
+    ) -> (vk::ImageView, vk::Sampler) {
         let slot = if t.cbuf == shader::TEXTURE_CBUF { r[0x982] as usize } else { t.cbuf as usize };
         let word = |slot: usize, offset: u32| {
-            let (cva, csize) = d.cbufs[stage][slot.min(shader::CBUFS as usize - 1)];
+            let (cva, csize) = cbufs[slot.min(shader::CBUFS as usize - 1)];
             if slot >= shader::CBUFS as usize || cva == 0 || offset + 4 > csize {
                 fatal(format!("a texture handle at {offset:#x} of constant buffer {slot}, which is not bound"));
             }
-            read::<1>(cva + offset as u64)[0]
+            read_words::<1>(cva + offset as u64)[0]
         };
         let mut raw = word(slot, t.handle_offset);
         if let Some((slot, offset)) = t.or {
             raw |= word(slot as usize, offset);
         }
-        let (ti, si) = tex::handle(raw, r[0x48d] & 1 != 0);
+        let (ti, si) = tex::handle(raw, linked);
         if ti > r[0x55f] || si > r[0x559] {
             fatal(format!(
                 "texture handle {raw:#x} is past its pools ({:#x} headers, {:#x} samplers)",
                 r[0x55f], r[0x559]
             ));
         }
-        let tw = read::<8>(va_of(r[0x55d], r[0x55e]) + ti as u64 * 32);
-        let sw = read::<8>(va_of(r[0x557], r[0x558]) + si as u64 * 32);
+        let tw = read_words::<8>(va_of(r[0x55d], r[0x55e]) + ti as u64 * 32);
+        let sw = read_words::<8>(va_of(r[0x557], r[0x558]) + si as u64 * 32);
         let tic = Tic::decode(&tw).unwrap_or_else(|e| fatal(format!("texture header {ti:#x}: {e}")));
         if !tic.normalized || tic.msaa != 0 {
             fatal(format!("a texture of unnormalized coordinates or multisamples ({tic:x?}) is not implemented"));
@@ -1240,7 +1362,7 @@ impl Renderer {
         if t.depth && Tsc::decode(&sw).compare.is_none() {
             fatal("a texture sampled with depth comparison by a sampler without it".to_string());
         }
-        if d.trace {
+        if trace {
             let live = self.targets.contains_key(&(crate::gpu::translate(tic.address, 1) as usize));
             let nonzero = textures::format(&tic).and_then(|f| {
                 let (_, size) = tex::levels(&tic, f.bytes, f.block, 1).ok()?;
@@ -1597,8 +1719,68 @@ impl Renderer {
         self.slots[self.current].stage.push(staging);
     }
 
+    /// Runs a compute launch. What its program writes to global memory reaches guest memory when
+    /// the work is done (see [`Renderer::sync`]); programs that do not translate are skipped.
+    pub fn dispatch(&mut self, d: &Dispatch) {
+        let count = d.grid.iter().map(|&n| n as u64).product::<u64>();
+        if count == 0 || d.block.contains(&0) {
+            return;
+        }
+        let opts = Options { descriptor_set: 0, local_size: d.block, shared_size: d.shared, ..Default::default() };
+        let Some(i) = self.shader(Stage::Compute, d.program, &opts) else { return };
+        if d.grid.iter().any(|&n| n > 65535) || d.block.iter().product::<u32>() > 1024 || d.shared > 32768 {
+            fatal(format!(
+                "a compute launch of {:?} groups of {:?} with {:#x} bytes of shared memory",
+                d.grid, d.block, d.shared
+            ));
+        }
+        // What an earlier launch wrote to what this one reads has to be in guest memory first.
+        let storage = self.shaders[i].shader.storage.clone();
+        for &off in &storage {
+            if let Some((host, len)) = Self::storage_range(d.cbufs[0].0, off) {
+                self.settle(host, len);
+            }
+        }
+        let mask = self.shaders[i].shader.cbufs;
+        for (n, &(va, size)) in d.cbufs.iter().enumerate() {
+            if mask >> n & 1 != 0 && va != 0 && size != 0 {
+                let len = crate::gpu::mapped(va, size as u64) as usize;
+                if len != 0 {
+                    self.settle(crate::gpu::translate(va, len as u64) as usize, len);
+                }
+            }
+        }
+        let list = self.shaders[i].shader.textures.clone();
+        if list.len() > pipeline::TEXTURES as usize {
+            fatal(format!("a compute program samples {} textures", list.len()));
+        }
+        let sampled: Vec<_> = list.iter().map(|t| self.sample(d.regs, &d.cbufs, d.linked, d.trace, 0, t)).collect();
+        let set = self.descriptors(i, &d.cbufs, &sampled);
+        let c = self.cmd();
+        let pipe = self.pipelines.compute(&self.gpu, self.shaders[i].module);
+        // SAFETY: recording outside a rendering; the set and what it binds live until the slot is
+        // done.
+        unsafe {
+            let dev = &self.gpu.device;
+            dev.cmd_bind_pipeline(c, vk::PipelineBindPoint::COMPUTE, pipe);
+            dev.cmd_bind_descriptor_sets(c, vk::PipelineBindPoint::COMPUTE, self.pipelines.layout, 0, &[set], &[]);
+            dev.cmd_dispatch(c, d.grid[0], d.grid[1], d.grid[2]);
+        }
+        if self.shaders[i].shader.writes {
+            self.barrier();
+        }
+        if d.trace {
+            eprintln!(
+                "[gpu] dispatch {:?} x {:?} program {:#x} writes {}",
+                d.grid, d.block, d.program, self.shaders[i].shader.writes
+            );
+        }
+    }
+
     pub fn draw(&mut self, d: &Draw) {
         let r = d.regs;
+        // What compute programs wrote may be what this draw reads.
+        self.sync();
         for (reg, what) in [(0x4bb, "the alpha test"), (0x671, "logic operations"), (0x66f, "the depth bounds test")] {
             if r[reg] & 1 != 0 {
                 fatal(format!("a draw with {what} is not implemented"));
@@ -1618,7 +1800,7 @@ impl Renderer {
             };
         }
         let minus_one = r[0x35f] == 0;
-        let vo = Options { descriptor_set: 0, attribs, depth_minus_one_to_one: minus_one };
+        let vo = Options { descriptor_set: 0, attribs, depth_minus_one_to_one: minus_one, ..Default::default() };
         let vi = self.shader(Stage::Vertex, d.vertex, &vo);
         let fo = Options { descriptor_set: 1, ..Default::default() };
         let fi = d.fragment.map(|va| self.shader(Stage::Fragment, va, &fo));
@@ -2138,10 +2320,15 @@ fn to_rgba(format: vk::Format, bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// `N` words of guest memory at GPU address `va`.
-fn read<const N: usize>(va: u64) -> [u32; N] {
+pub(crate) fn read_words<const N: usize>(va: u64) -> [u32; N] {
     let host = crate::gpu::translate(va, 4 * N as u64);
     // SAFETY: mapped guest memory; words may be unaligned.
     unsafe { std::ptr::read_unaligned(host as *const [u32; N]) }
+}
+
+/// The 3D engine's registers say a texture handle's sampler index is its header index.
+fn r_linked(r: &[u32]) -> bool {
+    r[0x48d] & 1 != 0
 }
 
 fn va_of(hi: u32, lo: u32) -> u64 {
