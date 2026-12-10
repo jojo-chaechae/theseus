@@ -4,6 +4,7 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` audren reads a splitter's destination ids at the right offset: voices routed through splitters (most of Tears of the Kingdom's music and effects) were silent. `THESEUS_TRACE_AUDIO=1` prints per-second voice, mix and level statistics.
 - `switch1` runs compute dispatches (QMD launch, constant buffers, textures, shared memory,
   barriers) and translates global stores, reductions and atomics in compute shaders; their buffer
   writes reach guest memory when the GPU finishes.

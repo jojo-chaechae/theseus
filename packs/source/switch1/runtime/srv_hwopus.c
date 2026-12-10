@@ -114,6 +114,7 @@ static void decoder_handle(SObj *self, Req *r) {
         int n = d->multi ? opus.ms_decode(d->dec, p + 8, (int32_t)size, pcm, (int)d->frame, 0)
                          : opus.decode(d->dec, p + 8, (int32_t)size, pcm, (int)d->frame, 0);
         if (n < 0) {
+            if (getenv("THESEUS_TRACE_AUDIO")) fprintf(stderr, "[opus] decode of %u bytes failed (%d)\n", size, n);
             free(pcm);
             r->rc = RC_OPUS_DECODE_FAILED;
             return;
@@ -128,6 +129,12 @@ static void decoder_handle(SObj *self, Req *r) {
         free(pcm);
         r->rc = RC_OPUS_BUFFER_TOO_SMALL;
         return;
+    }
+    if (getenv("THESEUS_TRACE_AUDIO")) {
+        static unsigned count;
+        int pk = 0;
+        for (int i = 0; i < samples * (int)d->channels; i++) pk = abs(pcm[i]) > pk ? abs(pcm[i]) : pk;
+        if (count++ % 200 == 0) fprintf(stderr, "[opus] decode %u: %u bytes -> %d samples, %u ch, %u Hz, peak %d\n", count, size, samples, d->channels, d->rate, pk);
     }
     memcpy((void *)out.addr, pcm, bytes);
     free(pcm);
@@ -150,6 +157,7 @@ static SObj *decoder_new(uint32_t rate, uint32_t channels, uint32_t streams, uin
                      : opus.create((int32_t)rate, (int)channels, &err);
         if (!d->dec) fprintf(stderr, "switch1: hwopus: libopus refused the decoder (%d)\n", err);
     }
+    if (getenv("THESEUS_TRACE_AUDIO")) fprintf(stderr, "[opus] decoder opened: %u Hz, %u ch, %s\n", rate, channels, map ? "multistream" : "single");
     return sobj_new("hwopus:IHardwareOpusDecoder", decoder_handle, d);
 }
 
