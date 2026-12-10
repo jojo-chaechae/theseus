@@ -280,17 +280,23 @@ pub fn read_level(t: &Tic, l: &Level, mem: &[u8], out: &mut [u8]) {
     }
 }
 
-/// A cheap hash of guest memory, to see whether a texture changed.
+/// A cheap hash of guest memory, to see whether a texture changed. Four independent lanes, so the
+/// multiplications overlap.
 pub fn hash(mem: &[u8]) -> u64 {
-    let mut h = mem.len() as u64;
-    let (words, rest) = mem.as_chunks::<8>();
-    for w in words {
-        h = (h.rotate_left(5) ^ u64::from_le_bytes(*w)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = [mem.len() as u64, 1, 2, 3];
+    let (blocks, rest) = mem.as_chunks::<32>();
+    for b in blocks {
+        for (l, h) in h.iter_mut().enumerate() {
+            let w = u64::from_le_bytes(b[l * 8..l * 8 + 8].try_into().unwrap());
+            *h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+        }
     }
+    let mut r = h[0] ^ h[1].rotate_left(16) ^ h[2].rotate_left(32) ^ h[3].rotate_left(48);
     for &b in rest {
-        h = (h.rotate_left(5) ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        r = (r.rotate_left(5) ^ b as u64).wrapping_mul(K);
     }
-    h
+    r
 }
 
 /// A handle's texture header and sampler indices.

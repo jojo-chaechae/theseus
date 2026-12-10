@@ -368,6 +368,7 @@ static void add_ramp(float *out, const float *in, uint32_t n, float v0, float v1
 static SplitDest *split_at(Renderer *r, int32_t splitter, uint32_t pos) {
     if (splitter < 0 || (uint32_t)splitter >= r->nspl) return NULL;
     int32_t d = r->spl[splitter].first;
+    if (pos > r->nsdst) return NULL; // a chain that loops back on itself
     for (uint32_t i = 0; i < pos && d >= 0; i++) d = r->sdst[d].next;
     return d >= 0 ? &r->sdst[d] : NULL;
 }
@@ -790,6 +791,7 @@ static uint32_t update(Renderer *r, Buf in, Buf out) {
             for (uint32_t k = 0; k < count; k++) {
                 uint32_t di = rd32(p + 0x1c + k * 4);
                 if (di >= r->nsdst) break;
+                r->sdst[di].next = -1;
                 if (prev < 0) si->first = (int32_t)di;
                 else r->sdst[prev].next = (int32_t)di;
                 prev = (int32_t)di;

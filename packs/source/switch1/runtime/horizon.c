@@ -300,16 +300,21 @@ static void svc_map_physical_memory(ThCtx *c, int unmap) {
         c->x[0] = RC_INVALID_MEMORY_REGION;
         return;
     }
+    // The pages the GPU still maps stay readable for it: nvmap pins them, so on the console they
+    // outlive the unmap. They go when the range is mapped again.
+    int keep = unmap && gpu_maps_host(addr, size);
+    if (getenv("THESEUS_TRACE_SVC") && unmap) fprintf(stderr, "[svc]   unmap %#llx keep %d\n", (unsigned long long)addr, keep);
     pthread_mutex_lock(&mem_lock);
     uint64_t end = addr + size;
     for (uint64_t a = addr; a < end;) {
         Region r = query(a);
         uint64_t n = r.addr + r.size < end ? r.addr + r.size - a : end - a;
         if (!unmap && r.state == MS_FREE) {
+            munmap((void *)a, n); // what an earlier unmap left to the GPU, if anything
             map_fixed(a, n);
             region_set(a, n, MS_NORMAL, ATTR_PHYS, PERM_R | PERM_W);
         } else if (unmap && r.state != MS_FREE && (r.attr & ATTR_PHYS)) {
-            munmap((void *)a, n);
+            if (!keep) munmap((void *)a, n);
             region_set(a, n, MS_FREE, 0, 0);
         }
         a += n;

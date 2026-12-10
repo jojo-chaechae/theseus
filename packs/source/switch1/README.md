@@ -128,6 +128,9 @@ Debug aids for rendering: `THESEUS_DUMP_DRAWS=<dir>:<first>-<last>` or `THESEUS_
 that to draws using those program offsets, `THESEUS_DUMP_BLITS=1` writes 2D blit destinations,
 `THESEUS_TRACE_CBUF=1` prints the constant buffer words a draw reads, and
 `THESEUS_SKIP_BAD_SHADERS=1` skips draws whose program does not translate instead of exiting.
+`THESEUS_SKIP_SMALL_TARGETS=1` skips draws into color targets of at most 256 pixels (the slices of 3D
+lookup textures, see docs/dev/debt.md). `THESEUS_TRACE_FLUSH=1` prints each target written back to
+guest memory.
 A vertex shader's position output starts as (0, 0, 0, 1), as on the hardware: the full-screen
 passes only store x and y.
 

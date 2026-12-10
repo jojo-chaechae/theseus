@@ -584,7 +584,8 @@ impl Renderer {
             let t = &self.targets[&h];
             let s = t.surface;
             let rows = s.width as u64 * s.bpp() as u64 * s.height as u64;
-            let buf = Buffer::new(&self.gpu, rows, vk::BufferUsageFlags::TRANSFER_DST).unwrap_or_else(|e| fatal(e));
+            let buf =
+                Buffer::readback(&self.gpu, rows, vk::BufferUsageFlags::TRANSFER_DST).unwrap_or_else(|e| fatal(e));
             let (img, aspect) = (t.image.image, t.image.aspect);
             self.barrier();
             let c = self.cmd();
@@ -601,6 +602,12 @@ impl Renderer {
         self.finish();
         for (h, mut buf) in back {
             let t = self.targets.get_mut(&h).unwrap();
+            if std::env::var_os("THESEUS_TRACE_FLUSH").is_some() {
+                eprintln!(
+                    "[flush] {}x{} fmt {:#x} depth {} host {:#x} size {:#x}",
+                    t.surface.width, t.surface.height, t.surface.format, t.surface.depth, t.host, t.size
+                );
+            }
             t.surface.write(buf.bytes(), Self::mem(t.host, t.size));
             t.newer = false;
         }
@@ -833,7 +840,7 @@ impl Renderer {
             return b;
         }
         let (buf, off, dst) = self.stream(len as u64);
-        dst[..len].copy_from_slice(Self::mem(host, len));
+        copy_guest(&mut dst[..len], host);
         self.uploads.insert((host, len), (buf, off));
         (buf, off)
     }
@@ -1041,12 +1048,13 @@ impl Renderer {
         if !tic.normalized || tic.msaa != 0 {
             fatal(format!("a texture of unnormalized coordinates or multisamples ({tic:x?}) is not implemented"));
         }
-        if t.depth != Tsc::decode(&sw).compare.is_some() {
-            fatal(format!(
-                "a texture sampled {} depth comparison by a sampler {} it",
-                if t.depth { "with" } else { "without" },
-                if t.depth { "without" } else { "with" }
-            ));
+        // The hardware ignores a sampler's comparison for a plain sample; Vulkan does not.
+        let mut sw = sw;
+        if !t.depth {
+            sw[0] &= !(1 << 9);
+        }
+        if t.depth && Tsc::decode(&sw).compare.is_none() {
+            fatal("a texture sampled with depth comparison by a sampler without it".to_string());
         }
         if d.trace {
             let live = self.targets.contains_key(&(crate::gpu::translate(tic.address, 1) as usize));
@@ -1103,17 +1111,21 @@ impl Renderer {
         let host = crate::gpu::translate(tic.address, 1) as usize;
         // A texture of another shape than the color target at its address reads the target's
         // memory as the GPU would (below), with what the GPU rendered written back first.
+        // (A depth buffer of the texture's size is its first layer and level: the rest is not
+        // rendered to, see `part`.)
         let shaped = |s: &Surface| {
-            (tic.levels, layers) == (1, 1)
-                && ((s.width, s.height) == (tic.width, tic.height) || inside(s, s.bpp(), tic))
+            (s.depth && ((s.width, s.height) == (tic.width, tic.height) || inside(s, s.bpp(), tic)))
+                || ((tic.levels, layers) == (1, 1)
+                    && ((s.width, s.height) == (tic.width, tic.height) || inside(s, s.bpp(), tic)))
         };
         if let Some(target) = self.targets.get(&host).filter(|t| t.surface.depth || shaped(&t.surface)) {
             let s = target.surface;
-            let whole = (s.width, s.height) == (tic.width, tic.height);
+            let whole = (s.width, s.height) == (tic.width, tic.height) && (tic.levels, layers) == (1, 1);
             if !shaped(&s) {
                 fatal(format!("a texture ({tic:x?}) of a depth buffer ({s:x?}) of another shape"));
             }
-            let image = if whole { &mut self.targets.get_mut(&host).unwrap().image } else { self.part(tw, host, tic) };
+            let image =
+                if whole { &mut self.targets.get_mut(&host).unwrap().image } else { self.part(tw, host, tic, layers) };
             let (format, aspect, swizzle) = if s.depth {
                 let z32 = (tic.format == 0x2f && image.format == vk::Format::D32_SFLOAT)
                     || (tic.format == 0x3a && image.format == vk::Format::D16_UNORM);
@@ -1129,7 +1141,7 @@ impl Renderer {
                 let Some(f) = f else { fatal(format!("a texture ({tic:x?}) of target {s:x?} is not implemented")) };
                 (f.vk, vk::ImageAspectFlags::COLOR, textures::swizzle(tic, false))
             };
-            let v = View { ty, format, swizzle, aspect, levels: (0, 1), layers: view_layers };
+            let v = View { ty, format, swizzle, aspect, levels: levels(tic.levels), layers: view_layers };
             if std::env::var_os("THESEUS_TRACE_CBUF").is_some() {
                 eprintln!("[gpu]   target view {format:?} of {:?} swizzle {swizzle:?}", image.format);
             }
@@ -1207,7 +1219,7 @@ impl Renderer {
 
     /// The image of the top left of the target at `host` that texture header `tw` (`tic`)
     /// describes, copied again if the GPU wrote the target since.
-    fn part(&mut self, tw: &[u32; 8], host: usize, tic: &Tic) -> &mut Image {
+    fn part(&mut self, tw: &[u32; 8], host: usize, tic: &Tic, layers: u32) -> &mut Image {
         let t = &self.targets[&host];
         let (version, src, format, aspect) = (t.version, t.image.image, t.image.format, t.image.aspect);
         let current = self.parts.get(tw).is_some_and(|p| p.host == host && p.image.format == format);
@@ -1224,8 +1236,8 @@ impl Renderer {
                     width: tic.width,
                     height: tic.height,
                     depth: 1,
-                    levels: 1,
-                    layers: 1,
+                    levels: tic.levels,
+                    layers,
                     usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
                     flags: if color { vk::ImageCreateFlags::MUTABLE_FORMAT } else { vk::ImageCreateFlags::empty() },
                 },
@@ -1239,8 +1251,8 @@ impl Renderer {
         }
         self.barrier();
         let c = self.cmd();
-        let layers = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
-        let region = vk::ImageCopy::default().src_subresource(layers).dst_subresource(layers).extent(vk::Extent3D {
+        let sub = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
+        let region = vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D {
             width: tic.width,
             height: tic.height,
             depth: 1,
@@ -1366,6 +1378,11 @@ impl Renderer {
         };
         let fi = fi.flatten();
 
+        if std::env::var_os("THESEUS_SKIP_SMALL_TARGETS").is_some()
+            && d.colors.iter().flatten().any(|s| s.width * s.height <= 256)
+        {
+            return;
+        }
         // Attachments.
         let mut area = (u32::MAX, u32::MAX);
         let mut colors = vec![];
@@ -1390,7 +1407,11 @@ impl Renderer {
             (t.image.view, t.image.format, t.image.aspect)
         });
         if area.0 == u32::MAX {
-            fatal("a draw without color or depth targets is not implemented".into());
+            // Nothing to rasterize into: such a draw only has side effects through global stores,
+            // which are not implemented (debt.md).
+            static NOTED: std::sync::Once = std::sync::Once::new();
+            NOTED.call_once(|| eprintln!("theseus: switch1: gpu: draws without color or depth targets are skipped"));
+            return;
         }
         let has = |a| depth.is_some_and(|d| d.2.contains(a));
 
@@ -1795,7 +1816,7 @@ impl Renderer {
         let t = &self.targets[&host];
         let (img, format, w, h) = (t.image.image, t.image.format, t.image.width, t.image.height);
         let bpp = s.bpp() as u64;
-        let mut buf = Buffer::new(&self.gpu, w as u64 * h as u64 * bpp, vk::BufferUsageFlags::TRANSFER_DST)
+        let mut buf = Buffer::readback(&self.gpu, w as u64 * h as u64 * bpp, vk::BufferUsageFlags::TRANSFER_DST)
             .unwrap_or_else(|e| fatal(e));
         self.barrier();
         let c = self.cmd();
@@ -1902,5 +1923,42 @@ impl Drop for Renderer {
             }
             self.gpu.device.destroy_command_pool(self.pool, None);
         }
+    }
+}
+
+unsafe extern "C" {
+    fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+}
+
+/// Whether the page at host address `page` is mapped.
+fn page_mapped(page: usize) -> bool {
+    let mut v = 0u8;
+    // SAFETY: mincore only inspects the mapping of the page; `v` takes its one status byte.
+    unsafe { mincore(page as *mut _, 0x1000, &mut v) == 0 }
+}
+
+/// Copies guest memory at host address `host` into `dst`. Pages the guest unmapped (a buffer
+/// the GPU still maps can reach past what the program kept) read as zeros.
+fn copy_guest(dst: &mut [u8], host: usize) {
+    let len = dst.len();
+    let first = host & !0xfff;
+    let span = (host + len).next_multiple_of(0x1000) - first;
+    let mut v = vec![0u8; span / 0x1000];
+    // SAFETY: as above, over the whole range.
+    if unsafe { mincore(first as *mut _, span, v.as_mut_ptr()) } == 0 {
+        // SAFETY: mapped guest memory.
+        dst.copy_from_slice(unsafe { std::slice::from_raw_parts(host as *const u8, len) });
+        return;
+    }
+    let mut at = 0;
+    while at < len {
+        let n = (0x1000 - (host + at) % 0x1000).min(len - at);
+        if page_mapped((host + at) & !0xfff) {
+            // SAFETY: the page is mapped.
+            dst[at..at + n].copy_from_slice(unsafe { std::slice::from_raw_parts((host + at) as *const u8, n) });
+        } else {
+            dst[at..at + n].fill(0);
+        }
+        at += n;
     }
 }

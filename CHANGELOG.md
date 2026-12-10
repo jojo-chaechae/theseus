@@ -9,7 +9,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   `TLD4S`, audren splitters, FPCR flush-to-zero, `GetInfo` 20/28, SetMemoryPermission,
   TIPC messages, `time` clock snapshots, and stubs for `ectx:aw`, `prepo:u`, `nfp:user` and
   `hwopus`. `THESEUS_SKIP_BAD_SHADERS=1` continues past untranslatable shader instructions and
-  lists them.
+  lists them. Also TLD4, TLDS, TMML, FCMP, FLO, POPC, VMNMX, VOTE and conditional branches on the
+  condition codes; depth array textures; unmapped guest pages read as zero for the GPU; render
+  target write-back through cached readback memory (about 3 times faster); a faster texture hash;
+  an audren splitter chain that looped on itself no longer hangs the mixer.
 
 - `switch1` runs Doki Doki Literature Club Plus (Unity, IL2CPP) to its title screen. Added
   MapPhysicalMemory/UnmapPhysicalMemory, SetThreadActivity and GetThreadContext3 (threads pause

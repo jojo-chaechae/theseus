@@ -236,6 +236,8 @@ uint64_t vi_layer_new(void);
 void gpu_submit(const uint64_t *entries, uint32_t n);
 void *gpu_translate(uint64_t va, uint64_t size);
 uint64_t gpu_mapped(uint64_t va, uint64_t size);
+// Whether any GPU mapping covers part of the host range [cpu, cpu + size).
+int gpu_maps_host(uint64_t cpu, uint64_t size);
 
 // The guest memory behind an nvmap handle and its size (srv_nvdrv.c); 0 when it has none.
 uint64_t nvmap_address(uint32_t id, uint64_t *size);

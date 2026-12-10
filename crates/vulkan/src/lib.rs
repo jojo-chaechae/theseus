@@ -231,6 +231,17 @@ unsafe impl Send for Buffer {}
 
 impl Buffer {
     pub fn new(gpu: &Arc<Gpu>, size: u64, usage: vk::BufferUsageFlags) -> Result<Buffer> {
+        Self::with(gpu, size, usage, vk::MemoryPropertyFlags::empty())
+    }
+
+    /// A buffer the CPU reads what the GPU wrote: in cached memory if there is any (uncached
+    /// reads are slow).
+    pub fn readback(gpu: &Arc<Gpu>, size: u64, usage: vk::BufferUsageFlags) -> Result<Buffer> {
+        Self::with(gpu, size, usage, vk::MemoryPropertyFlags::HOST_CACHED)
+            .or_else(|_| Self::with(gpu, size, usage, vk::MemoryPropertyFlags::empty()))
+    }
+
+    fn with(gpu: &Arc<Gpu>, size: u64, usage: vk::BufferUsageFlags, extra: vk::MemoryPropertyFlags) -> Result<Buffer> {
         let d = &gpu.device;
         // SAFETY: valid device and create infos; the memory is bound once and mapped whole.
         unsafe {
@@ -239,7 +250,7 @@ impl Buffer {
                 .map_err(vkerr("vkCreateBuffer"))?;
             let req = d.get_buffer_memory_requirements(buffer);
             let memory = gpu
-                .allocate(req, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
+                .allocate(req, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | extra)
                 .inspect_err(|_| d.destroy_buffer(buffer, None))?;
             let mut b = Buffer { gpu: gpu.clone(), buffer, memory, ptr: std::ptr::null_mut(), size };
             d.bind_buffer_memory(buffer, memory, 0).map_err(vkerr("vkBindBufferMemory"))?;

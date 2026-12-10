@@ -888,7 +888,15 @@ impl<'o> T<'o> {
             }
             // Pushes are not predicated (Eden's control flow analysis ignores the field).
             let push = matches!(op, Op::SSY | Op::PBK | Op::PCNT);
-            let cond = if p == PT || push { None } else { Some(self.pred(p, neg)) };
+            let mut cond = if p == PT || push { None } else { Some(self.pred(p, neg)) };
+            // The flow control instructions also test the condition codes.
+            if matches!(op, Op::BRA | Op::EXIT | Op::KIL | Op::SYNC | Op::BRK | Op::CONT) && bits(insn, 0, 5) != 0xf {
+                let t = self.cc_test(bits(insn, 0, 5))?;
+                cond = Some(match cond {
+                    None => t,
+                    Some(c) => self.m.op(OP_LOGICAL_AND, self.b, &[c, t]),
+                });
+            }
             if self.flow(op, insn, cond, next(a))? {
                 return Ok(());
             }
@@ -924,13 +932,6 @@ impl<'o> T<'o> {
         self.m.emit(OP_BRANCH, &[self.sw_merge]);
     }
 
-    fn flow_test(&self, insn: u64) -> Result<(), String> {
-        if bits(insn, 0, 5) != 0xf {
-            return Err(self.err(format!("condition code test {:#x}", bits(insn, 0, 5))));
-        }
-        Ok(())
-    }
-
     /// Control flow. Returns whether the instruction ended the block.
     fn flow(&mut self, op: Op, insn: u64, cond: Option<Id>, after: u32) -> Result<bool, String> {
         let target = branch_target(self.at, insn);
@@ -942,7 +943,6 @@ impl<'o> T<'o> {
         };
         match op {
             Op::BRA => {
-                self.flow_test(insn)?;
                 if bit(insn, 5) {
                     return Err(self.err("BRA to a constant buffer address"));
                 }
@@ -967,29 +967,25 @@ impl<'o> T<'o> {
                 self.go(None, t, after);
             }
             Op::EXIT => {
-                self.flow_test(insn)?;
                 if self.stage == Stage::Fragment {
                     self.guarded(cond, |t| t.fragment_outputs())?;
                 }
                 let d = self.cu(DONE);
                 self.go(cond, d, after);
             }
-            Op::KIL => {
-                self.flow_test(insn)?;
-                match cond {
-                    None => self.m.emit(OP_KILL, &[]),
-                    Some(c) => {
-                        let (then, merge) = (self.m.id(), self.m.id());
-                        self.m.emit(OP_SELECTION_MERGE, &[merge, 0]);
-                        self.m.emit(OP_BRANCH_CONDITIONAL, &[c, then, merge]);
-                        self.m.label(then);
-                        self.m.emit(OP_KILL, &[]);
-                        self.m.label(merge);
-                        let n = self.cu(after);
-                        self.go(None, n, after);
-                    }
+            Op::KIL => match cond {
+                None => self.m.emit(OP_KILL, &[]),
+                Some(c) => {
+                    let (then, merge) = (self.m.id(), self.m.id());
+                    self.m.emit(OP_SELECTION_MERGE, &[merge, 0]);
+                    self.m.emit(OP_BRANCH_CONDITIONAL, &[c, then, merge]);
+                    self.m.label(then);
+                    self.m.emit(OP_KILL, &[]);
+                    self.m.label(merge);
+                    let n = self.cu(after);
+                    self.go(None, n, after);
                 }
-            }
+            },
             Op::SSY | Op::PBK | Op::PCNT => {
                 let (arr, sp) = self.stack(stack);
                 let s = self.m.op(OP_LOAD, self.u, &[sp]);
@@ -1005,7 +1001,6 @@ impl<'o> T<'o> {
                 return Ok(false);
             }
             Op::SYNC | Op::BRK | Op::CONT => {
-                self.flow_test(insn)?;
                 let (arr, sp) = self.stack(stack);
                 let s = self.m.op(OP_LOAD, self.u, &[sp]);
                 let one = self.cu(1);
@@ -1389,9 +1384,8 @@ impl<'o> T<'o> {
         if bits(insn, 22, 3) != 1 {
             return Err(self.err("TXQ other than the dimension query"));
         }
-        let Some((kind, depth)) = self.sampled_shape(handle) else {
-            return Err(self.err("TXQ of a texture the program does not sample"));
-        };
+        // A texture the program does not sample says nothing of its shape: assume 2D.
+        let (kind, depth) = self.sampled_shape(handle).unwrap_or((D2, false));
         let tex = Texture { cbuf: TEXTURE_CBUF, handle_offset: handle, or: None, kind, depth };
         let var = self.texture_var(tex);
         let dim = match tex.kind {
@@ -1613,6 +1607,13 @@ impl<'o> T<'o> {
                 });
             }
         }
+        self.store_texels(values, dest_a, dest_b, f16);
+        Ok(())
+    }
+
+    /// Texel components out: as floats in `dest_a`, `dest_a + 1`, `dest_b`, `dest_b + 1`, or as
+    /// half precision pairs in `dest_a` and `dest_b`.
+    fn store_texels(&mut self, values: Vec<Id>, dest_a: u32, dest_b: u32, f16: bool) {
         if f16 {
             let zero = self.cf(0.0);
             let v2 = self.m.vec(self.f, 2);
@@ -1630,6 +1631,226 @@ impl<'o> T<'o> {
             let dests = [dest_a, dest_a + 1, dest_b, dest_b + 1];
             for (i, v) in values.into_iter().enumerate() {
                 self.set_f(dests[i], v);
+            }
+        }
+    }
+
+    /// TLDS: fetches a texel by integer coordinates and level.
+    fn tlds(&mut self, insn: u64) -> Result<(), String> {
+        use TextureKind::*;
+        let (dest_a, dest_b) = (bits(insn, 0, 8), bits(insn, 28, 8));
+        let (ra, rb) = (bits(insn, 8, 8), bits(insn, 20, 8));
+        let (handle, encoding, swizzle) = (bits(insn, 36, 13) * 4, bits(insn, 53, 4), bits(insn, 50, 3));
+        let f16 = !bit(insn, 59);
+        if bit(insn, 55) {
+            return Err(self.err("TLDS of a multisampled texture"));
+        }
+        // (kind, coordinate registers, level register, offset register)
+        let (kind, coords, lod, offset): (TextureKind, Vec<u32>, Option<u32>, Option<u32>) = match encoding {
+            0 => (D1, vec![ra], None, None),
+            1 => (D1, vec![ra], Some(rb), None),
+            2 => (D2, vec![ra, rb], None, None),
+            4 => (D2, vec![ra, ra + 1], None, Some(rb)),
+            5 => (D2, vec![ra, ra + 1], Some(rb), None),
+            7 => (D3, vec![ra, ra + 1, rb], None, None),
+            8 => (D2Array, vec![rb, rb + 1], None, None),
+            12 => (D2, vec![ra, ra + 1], Some(rb), Some(rb + 1)),
+            _ => return Err(self.err(format!("TLDS encoding {encoding}"))),
+        };
+        let mut cs: Vec<Id> = coords.iter().map(|&r| self.x(r)).collect();
+        if kind == D2Array {
+            let (layer, zero, n) = (self.x(ra), self.cu(0), self.cu(16));
+            cs.push(self.m.op(OP_BIT_FIELD_U_EXTRACT, self.u, &[layer, zero, n]));
+        }
+        let lod = match lod {
+            Some(r) => self.x(r),
+            None => self.cu(0),
+        };
+        let (dim, depth) = match kind {
+            D1 => (0, 0),
+            D2 | D2Array => (1, 0),
+            D3 => (2, 0),
+            Cube => return Err(self.err("TLDS of a cube texture")),
+        };
+        let _ = depth;
+        let var = self.texture_var(Texture { cbuf: TEXTURE_CBUF, handle_offset: handle, or: None, kind, depth: false });
+        let si_ty = self.m.sampled_image(dim, false, kind == D2Array);
+        let img_ty = self.m.image(dim, false, kind == D2Array);
+        let si = self.m.op(OP_LOAD, si_ty, &[var]);
+        let img = self.m.op(OP_IMAGE, img_ty, &[si]);
+        let coord = if cs.len() == 1 {
+            cs[0]
+        } else {
+            let ty = self.m.vec(self.u, cs.len() as u32);
+            self.m.op(OP_COMPOSITE_CONSTRUCT, ty, &cs)
+        };
+        let mut ops = vec![img, coord, IMAGE_OPERANDS_LOD, lod];
+        if let Some(r) = offset {
+            // Two signed nibbles, which must be known when translating.
+            let Some(packed) = self.known.get(&r).copied() else {
+                return Err(self.err("TLDS with a texel offset that is not a constant"));
+            };
+            let nib = |o: u32| (packed >> o & 0xf) as i32 - if packed >> o & 8 != 0 { 16 } else { 0 };
+            if kind != D2 {
+                return Err(self.err("a TLDS texel offset on a texture that is not 2D"));
+            }
+            let comps = [self.cu(nib(0) as u32), self.cu(nib(4) as u32)];
+            let ty = self.m.vec(self.u, 2);
+            let c = self.m.const_vec(ty, &comps);
+            ops[2] = IMAGE_OPERANDS_LOD | IMAGE_OPERANDS_CONST_OFFSET;
+            ops.push(c);
+        }
+        let sample = self.m.op(OP_IMAGE_FETCH, self.v4, &ops);
+        let comps: u32 = if dest_b == RZ {
+            *[1, 2, 4, 8, 3, 9, 10, 12].get(swizzle as usize).ok_or_else(|| self.err("TLDS swizzle"))?
+        } else {
+            *[7, 11, 13, 14, 15].get(swizzle as usize).ok_or_else(|| self.err("TLDS swizzle"))?
+        };
+        let values: Vec<Id> = (0..4)
+            .filter(|c| comps >> c & 1 != 0)
+            .map(|c| self.m.op(OP_COMPOSITE_EXTRACT, self.f, &[sample, c]))
+            .collect();
+        self.store_texels(values, dest_a, dest_b, f16);
+        Ok(())
+    }
+
+    /// TMML: the level of detail the texture unit would pick for a coordinate: x the clamped
+    /// level and y the unclamped one, as signed and unsigned 8.8 fixed point.
+    fn tmml(&mut self, insn: u64, bindless: bool) -> Result<(), String> {
+        use TextureKind::*;
+        let (dest, ra, mut rb) = (bits(insn, 0, 8), bits(insn, 8, 8), bits(insn, 20, 8));
+        let mask = bits(insn, 31, 4);
+        if mask & 0xc != 0 {
+            return Err(self.err("TMML with a BA result"));
+        }
+        let (mut cbuf, mut handle, mut or) = (TEXTURE_CBUF, bits(insn, 36, 13) * 4, None);
+        if bindless {
+            let Some((index, offset, second)) = self.handle_source(self.at, rb) else {
+                return Err(self.err(format!("TMML_b with a handle (R{rb}) that is not read from a constant buffer")));
+            };
+            (cbuf, handle, or) = (index, offset, second);
+            rb += 1;
+        }
+        let _ = rb;
+        let (kind, regs): (_, Vec<u32>) = match bits(insn, 28, 3) {
+            0 => (D1, vec![ra]),
+            2 => (D2, vec![ra, ra + 1]),
+            3 => (D2Array, vec![ra + 1, ra + 2]),
+            4 => (D3, vec![ra, ra + 1, ra + 2]),
+            6 => (Cube, vec![ra, ra + 1, ra + 2]),
+            t => return Err(self.err(format!("TMML texture type {t}"))),
+        };
+        let cs: Vec<Id> = regs.iter().map(|&r| self.fx(r)).collect();
+        let var = self.texture_var(Texture { cbuf, handle_offset: handle, or, kind, depth: false });
+        let dim = match kind {
+            D1 => 0,
+            D2 | D2Array => 1,
+            D3 => 2,
+            Cube => 3,
+        };
+        self.m.capability(50); // ImageQuery
+        let si_ty = self.m.sampled_image(dim, false, kind == D2Array);
+        let si = self.m.op(OP_LOAD, si_ty, &[var]);
+        let coord = if cs.len() == 1 {
+            cs[0]
+        } else {
+            let ty = self.m.vec(self.f, cs.len() as u32);
+            self.m.op(OP_COMPOSITE_CONSTRUCT, ty, &cs)
+        };
+        let v2 = self.m.vec(self.f, 2);
+        let lod = self.m.op(OP_IMAGE_QUERY_LOD, v2, &[si, coord]);
+        let mut d = dest;
+        for c in 0..2u32 {
+            if mask >> c & 1 == 0 {
+                continue;
+            }
+            // The host answers (clamped, raw); TMML answers (raw, clamped).
+            let v = self.m.op(OP_COMPOSITE_EXTRACT, self.f, &[lod, c ^ 1]);
+            let k = self.cf(256.0);
+            let scaled = self.m.op(OP_F_MUL, self.f, &[v, k]);
+            let fixed = self.m.op(if c == 0 { OP_CONVERT_F_TO_S } else { OP_CONVERT_F_TO_U }, self.u, &[scaled]);
+            let m = self.cu(0xffff);
+            let fixed = self.m.op(OP_BITWISE_AND, self.u, &[fixed, m]);
+            self.set_x(d, fixed);
+            d += 1;
+        }
+        Ok(())
+    }
+
+    /// TLD4: gathers one component of the four texels around a coordinate; up to four values
+    /// out. The texel offset, when present, must be a known constant.
+    fn tld4(&mut self, insn: u64, bindless: bool) -> Result<(), String> {
+        use TextureKind::*;
+        let (dest, ra, mut rb) = (bits(insn, 0, 8), bits(insn, 8, 8), bits(insn, 20, 8));
+        let mask = bits(insn, 31, 4);
+        let (component, offset_type) =
+            if bindless { (bits(insn, 38, 2), bits(insn, 36, 2)) } else { (bits(insn, 56, 2), bits(insn, 54, 2)) };
+        let (dc, sparse) = (bit(insn, 50), bits(insn, 51, 3));
+        if sparse != PT || offset_type == 2 || offset_type == 3 {
+            return Err(self.err("TLD4 with a sparse predicate or per-texel offsets"));
+        }
+        let (mut cbuf, mut handle, mut or) = (TEXTURE_CBUF, bits(insn, 36, 13) * 4, None);
+        if bindless {
+            let Some((index, offset, second)) = self.handle_source(self.at, rb) else {
+                return Err(self.err(format!("TLD4_b with a handle (R{rb}) that is not read from a constant buffer")));
+            };
+            (cbuf, handle, or) = (index, offset, second);
+            rb += 1;
+        }
+        let (kind, regs): (_, Vec<u32>) = match bits(insn, 28, 3) {
+            2 => (D2, vec![ra, ra + 1]),
+            3 => (D2Array, vec![ra + 1, ra + 2]),
+            6 => (Cube, vec![ra, ra + 1, ra + 2]),
+            t => return Err(self.err(format!("TLD4 texture type {t}"))),
+        };
+        let mut meta = rb;
+        let offset = if offset_type == 1 {
+            let packed = if meta == RZ { Some(0) } else { self.known.get(&meta).copied() };
+            let Some(packed) = packed else {
+                return Err(self.err("TLD4 with a texel offset that is not a constant"));
+            };
+            meta += 1;
+            let f = |o: u32| ((packed >> o & 0x3f) as i32) - if packed >> o & 0x20 != 0 { 64 } else { 0 };
+            Some([f(0), f(8)])
+        } else {
+            None
+        };
+        let dref = if dc { Some(self.fx(meta)) } else { None };
+        let mut cs: Vec<Id> = regs.iter().map(|&r| self.fx(r)).collect();
+        if kind == D2Array {
+            let (layer, zero, n) = (self.x(ra), self.cu(0), self.cu(16));
+            let layer = self.m.op(OP_BIT_FIELD_U_EXTRACT, self.u, &[layer, zero, n]);
+            cs.push(self.m.op(OP_CONVERT_U_TO_F, self.f, &[layer]));
+        }
+        let var = self.texture_var(Texture { cbuf, handle_offset: handle, or, kind, depth: dc });
+        let dim = if kind == Cube { 3 } else { 1 };
+        let si_ty = self.m.sampled_image(dim, dc, kind == D2Array);
+        let si = self.m.op(OP_LOAD, si_ty, &[var]);
+        let ty = self.m.vec(self.f, cs.len() as u32);
+        let coord = self.m.op(OP_COMPOSITE_CONSTRUCT, ty, &cs);
+        let mut ops = vec![si, coord];
+        if let Some(d) = dref {
+            ops.push(d);
+        } else {
+            ops.push(self.cu(component));
+        }
+        if let Some(o) = offset {
+            if kind == Cube {
+                return Err(self.err("a texel offset on a cube texture"));
+            }
+            let comps: Vec<Id> = o.iter().map(|&v| self.cu(v as u32)).collect();
+            let ty = self.m.vec(self.u, 2);
+            let c = self.m.const_vec(ty, &comps);
+            ops.extend([IMAGE_OPERANDS_CONST_OFFSET, c]);
+        }
+        let opcode = if dc { OP_IMAGE_DREF_GATHER } else { OP_IMAGE_GATHER };
+        let sample = self.m.op(opcode, self.v4, &ops);
+        let mut d = dest;
+        for c in 0..4 {
+            if mask >> c & 1 != 0 {
+                let v = self.m.op(OP_COMPOSITE_EXTRACT, self.f, &[sample, c]);
+                self.set_f(d, v);
+                d += 1;
             }
         }
         Ok(())
@@ -2014,7 +2235,6 @@ impl<'o> T<'o> {
                 self.set_predicates(insn, cmp)?;
             }
             Op::FSET_reg | Op::FSET_cbuf | Op::FSET_imm => {
-                self.no_cc(insn, 47)?;
                 let a = self.fx(bits(insn, 8, 8));
                 let a = self.abs_neg(a, bit(insn, 54), bit(insn, 43));
                 let bv = self.fsrc_b(op, insn)?;
@@ -2026,6 +2246,12 @@ impl<'o> T<'o> {
                 let zero = self.cu(0);
                 let v = self.m.op(OP_SELECT, u, &[r, pass, zero]);
                 self.set_x(dest, v);
+                if bit(insn, 47) {
+                    let z = self.m.op(OP_I_EQUAL, self.b, &[v, zero]);
+                    let f = self.m.const_bool(false);
+                    let s = if bit(insn, 52) { f } else { self.m.op(OP_LOGICAL_NOT, self.b, &[z]) };
+                    self.set_cc([z, s, f, f]);
+                }
             }
             Op::ISETP_reg | Op::ISETP_cbuf | Op::ISETP_imm => {
                 if bit(insn, 43) {
@@ -2046,6 +2272,82 @@ impl<'o> T<'o> {
                 };
                 let zero = self.cu(0);
                 let cmp = self.icompare(operand, zero, bits(insn, 49, 3), bit(insn, 48));
+                let a = self.reg8(insn);
+                let v = self.m.op(OP_SELECT, u, &[cmp, a, alt]);
+                self.set_x(dest, v);
+            }
+            Op::VMNMX => {
+                self.no_cc(insn, 47)?;
+                if bit(insn, 55) {
+                    return Err(self.err("VMNMX.SAT"));
+                }
+                let op2 = bits(insn, 51, 3);
+                if !matches!(op2, 5 | 6) {
+                    return Err(self.err(format!("VMNMX operation {op2}")));
+                }
+                let b_imm = !bit(insn, 50);
+                let (a, c) = (self.reg8(insn), self.reg39(insn));
+                let bv = if b_imm { self.cu(bits(insn, 20, 16)) } else { self.reg20(insn) };
+                let (a_width, a_sel, a_signed) = (bits(insn, 37, 2), bits(insn, 36, 2), bit(insn, 48));
+                // An immediate is 16 bits wide and takes no selector.
+                let (b_width, b_sel, b_signed) = (
+                    if b_imm { 2 } else { bits(insn, 29, 2) },
+                    if b_imm { 0 } else { bits(insn, 28, 2) },
+                    bit(insn, 49),
+                );
+                let extract = |t: &mut Self, v: Id, width: u32, sel: u32, signed: bool| -> Id {
+                    let (w, o) = match width {
+                        0 | 1 => (8, sel * 8),
+                        2 => (16, (sel & 1) * 16),
+                        _ => return v,
+                    };
+                    let (o, w) = (t.cu(o), t.cu(w));
+                    t.m.op(if signed { OP_BIT_FIELD_S_EXTRACT } else { OP_BIT_FIELD_U_EXTRACT }, u, &[v, o, w])
+                };
+                let oa = extract(self, a, a_width, a_sel, a_signed);
+                let ob = extract(self, bv, b_width, b_sel, b_signed);
+                let (mn, mx) = if b_signed { (GLSL_S_MIN, GLSL_S_MAX) } else { (GLSL_U_MIN, GLSL_U_MAX) };
+                let first = self.m.ext(u, if bit(insn, 56) { mx } else { mn }, &[oa, ob]);
+                let (mn, mx) = if bit(insn, 54) { (GLSL_S_MIN, GLSL_S_MAX) } else { (GLSL_U_MIN, GLSL_U_MAX) };
+                let r = self.m.ext(u, if op2 == 5 { mn } else { mx }, &[first, c]);
+                self.set_x(dest, r);
+            }
+            Op::POPC_reg | Op::POPC_cbuf | Op::POPC_imm => {
+                let mut src = self.src_b(op, insn, false)?;
+                if bit(insn, 40) {
+                    src = self.m.op(OP_NOT, u, &[src]);
+                }
+                let r = self.m.op(OP_BIT_COUNT, u, &[src]);
+                self.set_x(dest, r);
+            }
+            Op::FLO_reg | Op::FLO_cbuf | Op::FLO_imm => {
+                self.no_cc(insn, 47)?;
+                let mut src = self.src_b(op, insn, false)?;
+                if bit(insn, 40) {
+                    src = self.m.op(OP_NOT, u, &[src]);
+                }
+                let find = if bit(insn, 48) { GLSL_FIND_S_MSB } else { GLSL_FIND_U_MSB };
+                let mut r = self.m.ext(u, find, &[src]);
+                if bit(insn, 41) {
+                    // .SH: the bit counted from the top, -1 (not found) kept.
+                    let (m1, n31) = (self.cu(u32::MAX), self.cu(31));
+                    let none = self.m.op(OP_I_EQUAL, b, &[r, m1]);
+                    let x = self.m.op(OP_BITWISE_XOR, u, &[r, n31]);
+                    r = self.m.op(OP_SELECT, u, &[none, r, x]);
+                }
+                self.set_x(dest, r);
+            }
+            Op::FCMP_reg | Op::FCMP_rc | Op::FCMP_cr | Op::FCMP_imm => {
+                // dest = (operand <cmp> 0) ? R8 : alternative
+                let (alt, operand) = match op {
+                    Op::FCMP_reg => (self.reg20(insn), self.reg39(insn)),
+                    Op::FCMP_rc => (self.reg39(insn), self.cbuf(insn)?),
+                    Op::FCMP_cr => (self.cbuf(insn)?, self.reg39(insn)),
+                    _ => (self.fimm20(insn), self.reg39(insn)),
+                };
+                let operand = self.as_f(operand);
+                let zero = self.cf(0.0);
+                let cmp = self.fcompare(operand, zero, bits(insn, 48, 4));
                 let a = self.reg8(insn);
                 let v = self.m.op(OP_SELECT, u, &[cmp, a, alt]);
                 self.set_x(dest, v);
@@ -2284,6 +2586,24 @@ impl<'o> T<'o> {
                 }
                 self.set_x(dest, v);
             }
+            Op::VOTE => {
+                // The active lanes of the subgroup (a warp on the hardware this targets).
+                self.m.capability(62); // GroupNonUniformVote
+                self.m.capability(64); // GroupNonUniformBallot
+                let scope = self.cu(3);
+                let p = self.pred(bits(insn, 39, 3), bit(insn, 42));
+                let result = match bits(insn, 48, 2) {
+                    0 => self.m.op(OP_GROUP_NON_UNIFORM_ALL, b, &[scope, p]),
+                    1 => self.m.op(OP_GROUP_NON_UNIFORM_ANY, b, &[scope, p]),
+                    2 => self.m.op(OP_GROUP_NON_UNIFORM_ALL_EQUAL, b, &[scope, p]),
+                    n => return Err(self.err(format!("VOTE operation {n}"))),
+                };
+                self.set_pred(bits(insn, 45, 3), result);
+                let v4u = self.m.vec(u, 4);
+                let ballot = self.m.op(OP_GROUP_NON_UNIFORM_BALLOT, v4u, &[scope, p]);
+                let word = self.m.op(OP_COMPOSITE_EXTRACT, u, &[ballot, 0]);
+                self.set_x(dest, word);
+            }
             Op::SHFL => {
                 // Only the quad forms fragment programs use for derivatives: the mask is the quad
                 // mask and the lane is an immediate.
@@ -2406,7 +2726,14 @@ impl<'o> T<'o> {
             Op::S2R => {
                 // SR_Y_DIRECTION is +1.0 here: the renderer already presents the viewport upright.
                 let v = match bits(insn, 20, 8) {
+                    0 => {
+                        self.m.capability(61); // GroupNonUniform
+                        let var = self.builtin_flat_u32(BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID);
+                        self.m.op(OP_LOAD, self.u, &[var])
+                    }
                     18 => self.cu(1.0f32.to_bits()),
+                    // SR_THREAD_KILL: no helper invocations are modelled.
+                    19 => self.cu(0),
                     n => return Err(self.err(format!("S2R of special register {n}"))),
                 };
                 self.set_x(dest, v);
@@ -2643,6 +2970,9 @@ impl<'o> T<'o> {
                 self.set_x(dest, v);
             }
             Op::LDC => self.ldc(insn)?,
+            // Global stores and reductions are dropped: the storage buffers are bound read-only
+            // (see debt.md).
+            Op::STG | Op::RED => {}
             Op::LDG => self.ldg(insn)?,
             Op::LDL => self.local_access(insn, false)?,
             Op::STL => self.local_access(insn, true)?,
@@ -2651,6 +2981,11 @@ impl<'o> T<'o> {
             Op::IPA => self.ipa(insn)?,
             Op::TEXS => self.texs(insn)?,
             Op::TLD4S => self.tld4s(insn)?,
+            Op::TLDS => self.tlds(insn)?,
+            Op::TLD4 => self.tld4(insn, false)?,
+            Op::TMML => self.tmml(insn, false)?,
+            Op::TMML_b => self.tmml(insn, true)?,
+            Op::TLD4_b => self.tld4(insn, true)?,
             Op::TEX => self.tex(insn, false)?,
             Op::TEX_b => self.tex(insn, true)?,
             Op::TXQ => self.txq(insn)?,

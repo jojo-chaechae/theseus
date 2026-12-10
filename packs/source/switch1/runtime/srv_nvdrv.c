@@ -457,6 +457,15 @@ uint64_t gpu_mapped(uint64_t va, uint64_t size) {
     return left < size ? left : size;
 }
 
+int gpu_maps_host(uint64_t cpu, uint64_t size) {
+    int found = 0;
+    pthread_mutex_lock(&nv_lock);
+    for (int i = 0; i < as.ngmmu && !found; i++)
+        found = as.gmmu[i].cpu && as.gmmu[i].cpu < cpu + size && cpu < as.gmmu[i].cpu + as.gmmu[i].size;
+    pthread_mutex_unlock(&nv_lock);
+    return found;
+}
+
 void *gpu_translate(uint64_t va, uint64_t size) {
     int lo = gmmu_find(va);
     if (lo == as.ngmmu || as.gmmu[lo].va > va || va + size > as.gmmu[lo].va + as.gmmu[lo].size)

@@ -259,6 +259,20 @@ AnyPS5's `TechnicalDebt.md`.
   function splits it (still correct, as a tail call with a full sync). [perf]
 - Discovery decodes past calls that never return, into padding and data (the `udf` and invalid
   words in `theseus stats`). [builder]
+- STG (global store) and RED (global reduction) in a shader are dropped: storage buffers are
+  bound read-only, so writes to them (counters, feedback) never land; a draw with no color or
+  depth target is skipped ([translate.rs](../../packs/source/switch1/gpu/src/shader/translate.rs)).
+  [silent-stub]
+- S2R SR_THREAD_KILL always reads 0 (no helper invocations are modelled). [silent-stub]
+- A render target is a 2D surface: slices of a 3D texture, faces of a cube map, mip levels and array
+  layers the GPU renders to are separate targets whose guest memory overlaps, so each use as a
+  texture writes the target back to guest memory (a GPU round trip with a wait) and uploads the
+  texture again. Tears of the Kingdom does this a few hundred times per frame while it loads
+  (3D color lookup textures, cube map prefiltering), about one frame per second.
+  `THESEUS_SKIP_SMALL_TARGETS=1` drops the draws into targets of at most 256 pixels. [perf]
+- Tears of the Kingdom stops after about 190 s with a memory fault in guest code (f_c374ed0, a
+  list walk): a pool node of 0xb0 bytes holds garbage that no CPU store through that address wrote
+  (a hardware watchpoint saw none) and that differs between runs. Unresolved. [correctness]
 - Real dumps are not part of any automated test. [test-gap]
 
 ## Source pack: a64-linux-test

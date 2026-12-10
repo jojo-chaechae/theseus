@@ -73,8 +73,12 @@ pub fn deswizzle(src: &[u8], row_bytes: usize, height: usize, block_height_log2:
         // 16 bytes at a time: a 16-byte piece of a row is contiguous inside its GOB.
         for x in (0..row_bytes).step_by(16) {
             let o = row + (x / 64) * block_bytes + gob_offset(x, y);
-            let n = 16.min(row_bytes - x);
-            dst[x..x + n].copy_from_slice(&src[o..o + n]);
+            if x + 16 <= row_bytes {
+                dst[x..x + 16].copy_from_slice(&src[o..o + 16]);
+            } else {
+                let n = row_bytes - x;
+                dst[x..x + n].copy_from_slice(&src[o..o + n]);
+            }
         }
     }
 }
@@ -91,8 +95,12 @@ pub fn swizzle(rows: &[u8], row_bytes: usize, height: usize, block_height_log2: 
         let src = &rows[y * row_bytes..(y + 1) * row_bytes];
         for x in (0..row_bytes).step_by(16) {
             let o = row + (x / 64) * block_bytes + gob_offset(x, y);
-            let n = 16.min(row_bytes - x);
-            out[o..o + n].copy_from_slice(&src[x..x + n]);
+            if x + 16 <= row_bytes {
+                out[o..o + 16].copy_from_slice(&src[x..x + 16]);
+            } else {
+                let n = row_bytes - x;
+                out[o..o + n].copy_from_slice(&src[x..x + n]);
+            }
         }
     }
 }
