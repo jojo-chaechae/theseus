@@ -125,6 +125,7 @@ impl Gpu {
             shader_clip_distance: have.shader_clip_distance,
             shader_cull_distance: have.shader_cull_distance,
             image_cube_array: have.image_cube_array,
+            shader_float64: have.shader_float64,
             ..Default::default()
         };
         let mirror_clamp_to_edge = {

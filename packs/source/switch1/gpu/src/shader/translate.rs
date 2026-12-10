@@ -533,6 +533,63 @@ impl<'o> T<'o> {
         if neg { self.m.op(OP_F_NEGATE, f, &[v]) } else { v }
     }
 
+    // Doubles: a register pair (low word first) holds one.
+
+    fn dpair(&mut self, lo: Id, hi: Id) -> Id {
+        self.m.capability(10); // Float64
+        let (u, d) = (self.u, self.m.f64());
+        let v2 = self.m.vec(u, 2);
+        let pair = self.m.op(OP_COMPOSITE_CONSTRUCT, v2, &[lo, hi]);
+        self.m.op(OP_BITCAST, d, &[pair])
+    }
+
+    fn dreg(&mut self, r: u32) -> Id {
+        let (lo, hi) = (self.x(r), self.x(if r == RZ { RZ } else { r + 1 }));
+        self.dpair(lo, hi)
+    }
+
+    fn set_d(&mut self, r: u32, v: Id) {
+        let u = self.u;
+        let v2 = self.m.vec(u, 2);
+        let pair = self.m.op(OP_BITCAST, v2, &[v]);
+        let lo = self.m.op(OP_COMPOSITE_EXTRACT, u, &[pair, 0]);
+        let hi = self.m.op(OP_COMPOSITE_EXTRACT, u, &[pair, 1]);
+        self.set_x(r, lo);
+        if r != RZ {
+            self.set_x(r + 1, hi);
+        }
+    }
+
+    /// Operand B of a double instruction: a register pair, two constant buffer words, or the
+    /// high 20 bits of the double.
+    fn dsrc_b(&mut self, op: Op, insn: u64) -> Result<Id, String> {
+        let name = format!("{op:?}");
+        if name.ends_with("_reg") {
+            return Ok(self.dreg(bits(insn, 20, 8)));
+        }
+        if name.ends_with("_cbuf") {
+            let (index, word) = (bits(insn, 34, 5), bits(insn, 20, 14));
+            if index >= CBUFS {
+                return Err(self.err(format!("constant buffer {index}")));
+            }
+            let (w0, w1) = (self.cu(word), self.cu(word + 1));
+            let (lo, hi) = (self.cbuf_word(index, w0), self.cbuf_word(index, w1));
+            return Ok(self.dpair(lo, hi));
+        }
+        if name.ends_with("_imm") {
+            let lo = self.cu(0);
+            let hi = self.cu(bits(insn, 20, 19) << 12 | (bit(insn, 56) as u32) << 31);
+            return Ok(self.dpair(lo, hi));
+        }
+        Err(self.err(format!("{op:?} has no operand B form")))
+    }
+
+    fn dabs_neg(&mut self, v: Id, abs: bool, neg: bool) -> Id {
+        let d = self.m.f64();
+        let v = if abs { self.m.ext(d, GLSL_F_ABS, &[v]) } else { v };
+        if neg { self.m.op(OP_F_NEGATE, d, &[v]) } else { v }
+    }
+
     fn saturate(&mut self, v: Id) -> Id {
         let (zero, one) = (self.cf(0.0), self.cf(1.0));
         self.m.ext(self.f, GLSL_N_CLAMP, &[v, zero, one])
@@ -2403,35 +2460,114 @@ impl<'o> T<'o> {
             Op::F2F_reg | Op::F2F_cbuf | Op::F2F_imm => {
                 self.no_cc(insn, 47)?;
                 let (dst_fmt, src_fmt) = (bits(insn, 8, 2), bits(insn, 10, 2));
-                if !matches!(dst_fmt, 1 | 2) || !matches!(src_fmt, 1 | 2) {
-                    return Err(self.err("F2F with a 64-bit float"));
+                if !matches!(dst_fmt, 1..=3) || !matches!(src_fmt, 1..=3) {
+                    return Err(self.err(format!("F2F from float format {src_fmt} to {dst_fmt}")));
                 }
-                let a = if src_fmt == 1 {
-                    // A half in the low or (bit 41) high 16 bits.
-                    let raw = self.src_b(op, insn, true)?;
-                    let (lo, hi) = self.half_pair(raw, 0);
-                    if bit(insn, 41) { hi } else { lo }
+                if src_fmt == 3 || dst_fmt == 3 {
+                    // Through a double; rounding is the host's.
+                    let d = self.m.f64();
+                    let a = if src_fmt == 3 {
+                        self.dsrc_b(op, insn)?
+                    } else {
+                        let a = if src_fmt == 1 {
+                            let raw = self.src_b(op, insn, true)?;
+                            let (lo, hi) = self.half_pair(raw, 0);
+                            if bit(insn, 41) { hi } else { lo }
+                        } else {
+                            self.fsrc_b(op, insn)?
+                        };
+                        self.m.capability(10);
+                        self.m.op(OP_F_CONVERT, d, &[a])
+                    };
+                    let a = self.dabs_neg(a, bit(insn, 49), bit(insn, 45));
+                    let mut v = match bits(insn, 39, 4) & 0xb {
+                        0 | 3 => a,
+                        8 => self.m.ext(d, GLSL_ROUND_EVEN, &[a]),
+                        9 => self.m.ext(d, GLSL_FLOOR, &[a]),
+                        10 => self.m.ext(d, GLSL_CEIL, &[a]),
+                        11 => self.m.ext(d, GLSL_TRUNC, &[a]),
+                        r => return Err(self.err(format!("F2F rounding {r}"))),
+                    };
+                    if dst_fmt == 3 {
+                        if bit(insn, 50) {
+                            let (z, o) = (self.cf(0.0), self.cf(1.0));
+                            let (z, o) = (self.m.op(OP_F_CONVERT, d, &[z]), self.m.op(OP_F_CONVERT, d, &[o]));
+                            v = self.m.ext(d, GLSL_N_CLAMP, &[v, z, o]);
+                        }
+                        self.set_d(dest, v);
+                    } else {
+                        let mut s = self.m.op(OP_F_CONVERT, f, &[v]);
+                        if bit(insn, 50) {
+                            s = self.saturate(s);
+                        }
+                        if dst_fmt == 1 {
+                            let zero = self.cf(0.0);
+                            self.half_store(dest, s, zero, 0);
+                        } else {
+                            self.set_f(dest, s);
+                        }
+                    }
                 } else {
-                    self.fsrc_b(op, insn)?
-                };
-                let a = self.abs_neg(a, bit(insn, 49), bit(insn, 45));
-                let mut v = match bits(insn, 39, 4) & 0xb {
-                    0 | 3 => a,
-                    8 => self.m.ext(f, GLSL_ROUND_EVEN, &[a]),
-                    9 => self.m.ext(f, GLSL_FLOOR, &[a]),
-                    10 => self.m.ext(f, GLSL_CEIL, &[a]),
-                    11 => self.m.ext(f, GLSL_TRUNC, &[a]),
-                    r => return Err(self.err(format!("F2F rounding {r}"))),
-                };
-                if bit(insn, 50) {
-                    v = self.saturate(v);
+                    let a = if src_fmt == 1 {
+                        // A half in the low or (bit 41) high 16 bits.
+                        let raw = self.src_b(op, insn, true)?;
+                        let (lo, hi) = self.half_pair(raw, 0);
+                        if bit(insn, 41) { hi } else { lo }
+                    } else {
+                        self.fsrc_b(op, insn)?
+                    };
+                    let a = self.abs_neg(a, bit(insn, 49), bit(insn, 45));
+                    let mut v = match bits(insn, 39, 4) & 0xb {
+                        0 | 3 => a,
+                        8 => self.m.ext(f, GLSL_ROUND_EVEN, &[a]),
+                        9 => self.m.ext(f, GLSL_FLOOR, &[a]),
+                        10 => self.m.ext(f, GLSL_CEIL, &[a]),
+                        11 => self.m.ext(f, GLSL_TRUNC, &[a]),
+                        r => return Err(self.err(format!("F2F rounding {r}"))),
+                    };
+                    if bit(insn, 50) {
+                        v = self.saturate(v);
+                    }
+                    if dst_fmt == 1 {
+                        let zero = self.cf(0.0);
+                        self.half_store(dest, v, zero, 0);
+                    } else {
+                        self.set_f(dest, v);
+                    }
                 }
-                if dst_fmt == 1 {
-                    let zero = self.cf(0.0);
-                    self.half_store(dest, v, zero, 0);
-                } else {
-                    self.set_f(dest, v);
-                }
+            }
+            Op::DADD_reg | Op::DADD_cbuf | Op::DADD_imm => {
+                self.no_cc(insn, 47)?;
+                let a = self.dreg(bits(insn, 8, 8));
+                let a = self.dabs_neg(a, bit(insn, 46), bit(insn, 48));
+                let bv = self.dsrc_b(op, insn)?;
+                let bv = self.dabs_neg(bv, bit(insn, 49), bit(insn, 45));
+                let d = self.m.f64();
+                let v = self.m.op(OP_F_ADD, d, &[a, bv]);
+                self.set_d(dest, v);
+            }
+            Op::DMUL_reg | Op::DMUL_cbuf | Op::DMUL_imm => {
+                self.no_cc(insn, 47)?;
+                let a = self.dreg(bits(insn, 8, 8));
+                let bv = self.dsrc_b(op, insn)?;
+                let d = self.m.f64();
+                let v = self.m.op(OP_F_MUL, d, &[a, bv]);
+                let v = self.dabs_neg(v, false, bit(insn, 48));
+                self.set_d(dest, v);
+            }
+            Op::DFMA_reg | Op::DFMA_cr | Op::DFMA_rc | Op::DFMA_imm => {
+                let a = self.dreg(bits(insn, 8, 8));
+                let (bv, cv) = match op {
+                    Op::DFMA_reg => (self.dreg(bits(insn, 20, 8)), self.dreg(bits(insn, 39, 8))),
+                    Op::DFMA_imm => (self.dsrc_b(Op::DMUL_imm, insn)?, self.dreg(bits(insn, 39, 8))),
+                    Op::DFMA_cr => (self.dsrc_b(Op::DMUL_cbuf, insn)?, self.dreg(bits(insn, 39, 8))),
+                    _ => (self.dreg(bits(insn, 39, 8)), self.dsrc_b(Op::DMUL_cbuf, insn)?),
+                };
+                let bv = self.dabs_neg(bv, false, bit(insn, 48));
+                let cv = self.dabs_neg(cv, false, bit(insn, 49));
+                let d = self.m.f64();
+                let v = self.m.ext(d, GLSL_FMA, &[a, bv, cv]);
+                self.set_d(dest, v);
             }
             Op::LOP_reg | Op::LOP_cbuf | Op::LOP_imm | Op::LOP32I => {
                 let (inv_a, inv_b, lop) = if op == Op::LOP32I {

@@ -1047,11 +1047,19 @@ impl Renderer {
         let shader = match shader::translate(stage, &code, opts) {
             Ok(s) => s,
             Err(e) if std::env::var_os("THESEUS_SKIP_BAD_SHADERS").is_some() => {
+                if let Some(dir) = std::env::var_os("THESEUS_DUMP_SHADERS") {
+                    let _ = std::fs::write(std::path::Path::new(&dir).join(format!("bad-{va:x}.bin")), &code);
+                }
                 eprintln!("theseus: switch1: gpu: skipped the {stage:?} program at {va:#x}: {e}");
                 self.bad_programs.insert(va);
                 return None;
             }
-            Err(e) => fatal(format!("the {stage:?} program at {va:#x}: {e}")),
+            Err(e) => {
+                if let Some(dir) = std::env::var_os("THESEUS_DUMP_SHADERS") {
+                    let _ = std::fs::write(std::path::Path::new(&dir).join(format!("bad-{va:x}.bin")), &code);
+                }
+                fatal(format!("the {stage:?} program at {va:#x}: {e}"))
+            }
         };
         // SAFETY: valid device; the code is SPIR-V.
         let module = check(

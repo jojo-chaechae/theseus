@@ -56,6 +56,7 @@ pub const OP_CONVERT_F_TO_S: u16 = 110;
 pub const OP_CONVERT_S_TO_F: u16 = 111;
 pub const OP_CONVERT_U_TO_F: u16 = 112;
 pub const OP_BITCAST: u16 = 124;
+pub const OP_F_CONVERT: u16 = 115;
 pub const OP_S_NEGATE: u16 = 126;
 pub const OP_F_NEGATE: u16 = 127;
 pub const OP_I_ADD: u16 = 128;
@@ -303,6 +304,9 @@ impl Module {
     }
     pub fn f32(&mut self) -> Id {
         self.unique(OP_TYPE_FLOAT, &[32])
+    }
+    pub fn f64(&mut self) -> Id {
+        self.unique(OP_TYPE_FLOAT, &[64])
     }
     pub fn vec(&mut self, elem: Id, n: u32) -> Id {
         self.unique(OP_TYPE_VECTOR, &[elem, n])
