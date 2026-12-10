@@ -269,12 +269,6 @@ AnyPS5's `TechnicalDebt.md`.
   target (the color lookup tables Tears of the Kingdom bakes while it loads) still writes back to
   guest memory and uploads the texture again at each use, about a frame per second there.
   `THESEUS_SKIP_SMALL_TARGETS=1` drops the draws into targets of at most 256 pixels. [perf]
-- Tears of the Kingdom stops after 60 to 190 s with a memory fault in guest code (f_c374ed0, a
-  list walk over 0xb0-byte pool nodes). The nodes are overwritten by a guest ring of four 56-byte
-  entries (push f_c3720f0, pop f_c372250; count at +100, capacity at +400): its pop runs on an
-  empty ring (count 0 goes to -1), and after the head wraps to 0 the next push indexes entry -1
-  and clobbers the header, after which every push is out of bounds. Whatever should fill the ring
-  first (a producer thread or a service reply) does not happen here; not found yet. [correctness]
 - Real dumps are not part of any automated test. [test-gap]
 
 ## Source pack: a64-linux-test

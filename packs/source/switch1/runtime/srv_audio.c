@@ -668,6 +668,7 @@ static uint32_t update(Renderer *r, Buf in, Buf out) {
             memset(v, 0, sizeof *v);
             v->state = VS_STOPPED;
             v->is_new = 1;
+            for (int w = 0; w < WAVE_BUFFERS; w++) v->wb[w].sent = 1; // empty slots are not buffers
         }
         v->in_use = 1;
         v->format = p[0xb];

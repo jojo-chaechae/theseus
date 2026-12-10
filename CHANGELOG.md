@@ -18,7 +18,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   A render target dropped for another over the same memory (Tears of the Kingdom reuses a pool of
   transient targets) is no longer waited for: its pixels are read back asynchronously, and the new
   target starts as a GPU copy of the old one when the shape matches (flush waits drop about 5
-  times). `docs/dev/references.md` lists the reference projects read.
+  times). A new audren voice no longer starts with its unused wave buffer slots counted as played
+  buffers, which made Tears of the Kingdom's voice rings run empty and crash after 1 to 3 minutes.
+  `docs/dev/references.md` lists the reference projects read.
 
 - `switch1` runs Doki Doki Literature Club Plus (Unity, IL2CPP) to its title screen. Added
   MapPhysicalMemory/UnmapPhysicalMemory, SetThreadActivity and GetThreadContext3 (threads pause
