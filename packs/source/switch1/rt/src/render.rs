@@ -201,6 +201,16 @@ fn pooled(pool: &mut Vec<Buffer>, gpu: &Arc<Gpu>, need: u64, readback: bool) -> 
     b.unwrap_or_else(|e| fatal(e))
 }
 
+/// A color target's pixels being copied to a buffer, to be written to guest memory once the
+/// submission `slot` is done.
+struct Pending {
+    surface: Surface,
+    host: usize,
+    size: usize,
+    buf: Buffer,
+    slot: usize,
+}
+
 struct Target {
     surface: Surface,
     /// The host address of its guest memory, and the memory's size.
@@ -334,6 +344,8 @@ pub struct Renderer {
     /// Buffers and target images to reuse: allocating is slow.
     stage_pool: Vec<Buffer>,
     read_pool: Vec<Buffer>,
+    /// Writebacks of dropped targets, oldest first.
+    pending: Vec<Pending>,
     spare: Vec<Image>,
     samplers: HashMap<[u32; 8], vk::Sampler>,
     /// Submissions so far.
@@ -429,6 +441,7 @@ impl Renderer {
             parts: HashMap::new(),
             stage_pool: vec![],
             read_pool: vec![],
+            pending: vec![],
             spare: vec![],
             samplers: HashMap::new(),
             epoch: 1,
@@ -485,8 +498,34 @@ impl Renderer {
                 );
             }
             self.recording = true;
+            // What the slot's last submission copied out is in its buffers now.
+            let slot = self.current;
+            self.apply(|p| p.slot == slot);
         }
-        s.cmd
+        self.slots[self.current].cmd
+    }
+
+    /// Writes the pending writebacks `f` selects to guest memory, which must be done on the GPU.
+    fn apply(&mut self, f: impl Fn(&Pending) -> bool) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending).into_iter().partition(|p| f(p));
+        self.pending = later;
+        for mut p in now {
+            let rows = p.surface.width as usize * p.surface.bpp() as usize * p.surface.height as usize;
+            p.surface.write(&p.buf.bytes()[..rows], Self::mem(p.host, p.size));
+            if self.read_pool.len() < POOL {
+                self.read_pool.push(p.buf);
+            }
+        }
+    }
+
+    /// Makes guest memory current over `size` bytes at `host` for a reader of it.
+    fn settle(&mut self, host: usize, size: usize) {
+        if self.pending.iter().any(|p| p.host < host + size && host < p.host + p.size) {
+            self.finish();
+        }
     }
 
     /// Orders everything recorded before against everything after.
@@ -522,6 +561,7 @@ impl Renderer {
         let fences: Vec<_> = self.slots.iter().map(|s| s.fence).collect();
         // SAFETY: valid fences.
         unsafe { check(self.gpu.device.wait_for_fences(&fences, true, u64::MAX), "vkWaitForFences") };
+        self.apply(|_| true);
     }
 
     /// The host memory of `size` bytes at `host`.
@@ -540,6 +580,7 @@ impl Renderer {
         }
         let stale: Vec<usize> =
             self.targets.values().filter(|t| t.host < host + size && host < t.host + t.size).map(|t| t.host).collect();
+        let (mut covered, mut inherit) = (false, None);
         if !stale.is_empty() {
             if std::env::var_os("THESEUS_TRACE_FLUSH").is_some() {
                 eprintln!(
@@ -549,8 +590,38 @@ impl Renderer {
                     s.format,
                     stale.len()
                 );
+                for h in &stale {
+                    let t = &self.targets[h];
+                    eprintln!(
+                        "[retarget]   old {}x{} fmt {:#x} at {:#x} size {:#x} newer {} depth {} (new size {size:#x})",
+                        t.surface.width, t.surface.height, t.surface.format, t.host, t.size, t.newer, t.surface.depth
+                    );
+                }
             }
-            self.flush(host, size);
+            // A color target the new one covers entirely is being given other memory contents (the
+            // game reuses its pool of transient targets): what it holds is dead, so it is not
+            // written back. One of the same shape at the same address is copied into the new image,
+            // so a reinterpretation (the same bits under another format) still works.
+            for &h in &stale {
+                let t = &self.targets[&h];
+                if t.surface.depth || !t.newer {
+                    continue;
+                }
+                covered = true;
+                if stale.len() == 1
+                    && t.host == host
+                    && (t.surface.width, t.surface.height, t.surface.bpp()) == (s.width, s.height, s.bpp())
+                {
+                    inherit = Some(t.image.image);
+                }
+            }
+            if !covered {
+                self.settle(host, size);
+            }
+            // Written back later, without waiting: the GPU is still using it.
+            let hit: Vec<usize> =
+                stale.iter().copied().filter(|h| self.targets[h].newer && !self.targets[h].surface.depth).collect();
+            self.flush_targets(hit, true);
             self.cmd();
             for h in stale {
                 // Recorded work may still use the image.
@@ -609,19 +680,48 @@ impl Renderer {
         // differs from the host's (S8Z24 against D24S8), and games clear it before use.
         let c = self.cmd();
         self.to_general(c, &image);
-        let d = &self.gpu.device;
-        if !s.depth {
-            let rows = s.width as usize * s.bpp() as usize * s.height as usize;
-            let mut staging = pooled(&mut self.stage_pool, &g, rows as u64, false);
-            s.read(Self::mem(host, size), &mut staging.bytes()[..rows]);
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
-                .image_extent(vk::Extent3D { width: s.width, height: s.height, depth: 1 });
-            // SAFETY: recording; the staging buffer lives until the slot is done.
-            unsafe { d.cmd_copy_buffer_to_image(c, staging.buffer, img, vk::ImageLayout::GENERAL, &[region]) };
-            self.slots[self.current].stage.push(staging);
+        if inherit.is_some() {
+            self.barrier();
         }
-        self.targets.insert(host, Target { surface: s, host, size, image, newer: false, version: write_count() });
+        let d = &self.gpu.device;
+        let mut newer = false;
+        if !s.depth {
+            if let Some(src) = inherit {
+                let layers = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
+                let region = vk::ImageCopy::default()
+                    .src_subresource(layers)
+                    .dst_subresource(layers)
+                    .extent(vk::Extent3D { width: s.width, height: s.height, depth: 1 });
+                // SAFETY: recording; both images are in GENERAL, and the old one lives until the slot is done.
+                unsafe { d.cmd_copy_image(c, src, vk::ImageLayout::GENERAL, img, vk::ImageLayout::GENERAL, &[region]) };
+                newer = true;
+            } else if covered {
+                // Memory the GPU owned: the old contents are a transient target's, and dead.
+                let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1);
+                // SAFETY: recording; the image is in GENERAL.
+                unsafe {
+                    d.cmd_clear_color_image(
+                        c,
+                        img,
+                        vk::ImageLayout::GENERAL,
+                        &vk::ClearColorValue { float32: [0.0; 4] },
+                        &[range],
+                    )
+                };
+                newer = true;
+            } else {
+                let rows = s.width as usize * s.bpp() as usize * s.height as usize;
+                let mut staging = pooled(&mut self.stage_pool, &g, rows as u64, false);
+                s.read(Self::mem(host, size), &mut staging.bytes()[..rows]);
+                let region = vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
+                    .image_extent(vk::Extent3D { width: s.width, height: s.height, depth: 1 });
+                // SAFETY: recording; the staging buffer lives until the slot is done.
+                unsafe { d.cmd_copy_buffer_to_image(c, staging.buffer, img, vk::ImageLayout::GENERAL, &[region]) };
+                self.slots[self.current].stage.push(staging);
+            }
+        }
+        self.targets.insert(host, Target { surface: s, host, size, image, newer, version: write_count() });
         self.targets.get_mut(&host).unwrap()
     }
 
@@ -634,6 +734,13 @@ impl Renderer {
             .filter(|t| t.newer && !t.surface.depth && t.host < host + size && host < t.host + t.size)
             .map(|t| t.host)
             .collect();
+        self.settle(host, size);
+        self.flush_targets(hit, false);
+    }
+
+    /// Writes the color targets at the host addresses `hit` back to guest memory, once the work is
+    /// done (waited for unless `defer`, which leaves it pending).
+    fn flush_targets(&mut self, hit: Vec<usize>, defer: bool) {
         if hit.is_empty() {
             return;
         }
@@ -654,6 +761,14 @@ impl Renderer {
                 self.gpu.device.cmd_copy_image_to_buffer(c, img, vk::ImageLayout::GENERAL, buf.buffer, &[region])
             };
             back.push((h, buf));
+        }
+        if defer {
+            let slot = self.current;
+            for (h, buf) in back {
+                let t = &self.targets[&h];
+                self.pending.push(Pending { surface: t.surface, host: t.host, size: t.size, buf, slot });
+            }
+            return;
         }
         self.barrier();
         self.finish();
@@ -1257,6 +1372,7 @@ impl Renderer {
                 }
             }
         }
+        self.settle(host, size);
         let mem = Self::mem(host, size);
         let epoch = self.epoch;
         let fresh = !self.textures.contains_key(tw);

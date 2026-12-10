@@ -15,6 +15,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   an audren splitter chain that looped on itself no longer hangs the mixer. Render targets into
   mip levels, cube faces and array layers are copied on the GPU instead of through guest memory,
   and staging buffers and target images are pooled, which removes the multi-second freezes.
+  A render target dropped for another over the same memory (Tears of the Kingdom reuses a pool of
+  transient targets) is no longer waited for: its pixels are read back asynchronously, and the new
+  target starts as a GPU copy of the old one when the shape matches (flush waits drop about 5
+  times). `docs/dev/references.md` lists the reference projects read.
 
 - `switch1` runs Doki Doki Literature Club Plus (Unity, IL2CPP) to its title screen. Added
   MapPhysicalMemory/UnmapPhysicalMemory, SetThreadActivity and GetThreadContext3 (threads pause
