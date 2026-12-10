@@ -1,5 +1,6 @@
 // Core runtime: guest image mapping, function lookup, traps, and the process entry.
 #define _GNU_SOURCE
+#include <xmmintrin.h>
 #include "theseus/rt.h"
 
 #include <errno.h>
@@ -93,13 +94,15 @@ void rt_syswrite(ThCtx *c, uint32_t reg, uint64_t v) {
         c->tpidr = v;
         return;
     case TH_SYS_FPCR:
-        // Lifted code computes in the GIR FP mode: round to nearest even, subnormals kept, no
-        // traps. DN only changes NaN payloads, which GIR leaves unspecified; FZ16 only matters
-        // to binary16 arithmetic, which the front end does not lift.
-        if (v & ~(uint64_t)((1u << 25) | (1u << 19)))
+        // Lifted code computes in the GIR FP mode: round to nearest even, no traps. DN only
+        // changes NaN payloads, which GIR leaves unspecified; FZ16 only matters to binary16
+        // arithmetic, which the front end does not lift. FZ (flush subnormal inputs and results to
+        // zero, single and double) is the host's FTZ and DAZ, set per thread as the FPCR is.
+        if (v & ~(uint64_t)((1u << 25) | (1u << 24) | (1u << 19)))
             rt_fatal("FPCR %#llx asks for a floating-point mode Theseus does not support "
-                     "(rounding mode, flush to zero, alternative half precision or traps)",
+                     "(rounding mode, alternative half precision or traps)",
                      (unsigned long long)v);
+        _mm_setcsr((_mm_getcsr() & ~0x8040u) | ((v >> 24 & 1) ? 0x8040u : 0u));
         c->fpcr = (uint32_t)v;
         return;
     case TH_SYS_FPSR:

@@ -245,6 +245,8 @@ static uint32_t ctrl_gpu_ioctl(uint32_t group, uint32_t nr, uint8_t *a, Buf out2
         return NV_SUCCESS;
     case 0x07: // FlushL2: the GPU's caches are not modelled
         return NV_SUCCESS;
+    case 0x13: // VsmsMapping: not modelled (the Switch's own driver answers the same)
+        return NV_NOT_IMPLEMENTED;
     case 0x14: // GetActiveSlotMask
         w[0] = 7, w[1] = 1;
         memcpy(a, w, 8);

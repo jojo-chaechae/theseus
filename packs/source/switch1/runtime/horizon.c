@@ -318,15 +318,43 @@ static void svc_map_physical_memory(ThCtx *c, int unmap) {
     c->x[0] = RC_SUCCESS;
 }
 
+// SetMemoryPermission(addr, size, perm): the permission is recorded for QueryMemory; the host
+// keeps the pages readable and writable (the lifted code never executes from them).
+static void svc_set_memory_permission(ThCtx *c) {
+    uint64_t addr = c->x[0], size = c->x[1];
+    uint32_t perm = (uint32_t)c->x[2];
+    if (addr & 0xfff) c->x[0] = RC_INVALID_ADDRESS;
+    else if (!size || size & 0xfff || addr + size < addr) c->x[0] = RC_INVALID_SIZE;
+    else if (perm != 0 && perm != PERM_R && perm != (PERM_R | PERM_W)) c->x[0] = RC_INVALID_NEW_MEMORY_PERMISSION;
+    else {
+        pthread_mutex_lock(&mem_lock);
+        uint32_t rc = RC_SUCCESS;
+        for (uint64_t at = addr; at < addr + size;) {
+            Region r = query(at);
+            if (r.state != MS_NORMAL && r.state != MS_CODE && r.state != MS_CODE_DATA) rc = RC_INVALID_CURRENT_MEMORY;
+            at = r.addr + r.size;
+        }
+        for (uint64_t at = addr; rc == RC_SUCCESS && at < addr + size;) {
+            Region r = query(at);
+            uint64_t end = r.addr + r.size < addr + size ? r.addr + r.size : addr + size;
+            region_set(at, end - at, r.state, r.attr, perm);
+            at = end;
+        }
+        pthread_mutex_unlock(&mem_lock);
+        c->x[0] = rc;
+    }
+}
+
 // SetMemoryAttribute(addr, size, mask, attribute): only "uncached" (8), which the host's
 // coherent memory ignores; it is recorded for QueryMemory.
 #define ATTR_UNCACHED 8
+#define ATTR_PERMISSION_LOCKED 0x10 // SDK 19+: the permission can no longer change
 static void svc_set_memory_attribute(ThCtx *c) {
     uint64_t addr = c->x[0], size = c->x[1];
     uint32_t mask = (uint32_t)c->x[2], attr = (uint32_t)c->x[3];
     if (addr & 0xfff) c->x[0] = RC_INVALID_ADDRESS;
     else if (!size || size & 0xfff || addr + size < addr) c->x[0] = RC_INVALID_SIZE;
-    else if ((mask | attr) != mask || (mask | attr) & ~ATTR_UNCACHED) c->x[0] = RC_INVALID_COMBINATION;
+    else if ((mask | attr) != mask || (mask | attr) & ~(ATTR_UNCACHED | ATTR_PERMISSION_LOCKED)) c->x[0] = RC_INVALID_COMBINATION;
     else {
         pthread_mutex_lock(&mem_lock);
         uint32_t rc = RC_SUCCESS;
@@ -395,6 +423,12 @@ static void svc_map_shared_memory(ThCtx *c, int unmap) {
     c->x[0] = rc;
 }
 
+static uint64_t user_exception_page(void) {
+    static uint64_t page;
+    if (!page) page = (uint64_t)(uintptr_t)aligned_alloc(0x1000, 0x1000), memset((void *)(uintptr_t)page, 0, 0x1000);
+    return page;
+}
+
 static void svc_get_info(ThCtx *c, uint32_t imm) {
     uint32_t type = (uint32_t)c->x[1];
     uint64_t sub = c->x[3], v;
@@ -416,9 +450,11 @@ static void svc_get_info(ThCtx *c, uint32_t imm) {
     case 16: v = cfg.system_resource_size; break;
     case 17: v = 0; break;
     case 18: v = cfg.program_id; break;
+    case 20: v = user_exception_page(); break;   // process-local region (user exception context)
     case 21: v = TOTAL_MEMORY; break;            // total non-system memory
     case 22: v = heap_size; break;
     case 23: v = 1; break;                       // is application
+    case 28: v = 0; break;                       // alias region extra size
     default: {
         char why[64];
         snprintf(why, sizeof why, "info type %u, subtype %llu", type, (unsigned long long)sub);
@@ -446,6 +482,7 @@ static void break_frames(const ThCtx *c) {
 static void svc_dispatch(ThCtx *c, uint32_t imm) {
     switch (imm) {
     case 0x01: svc_set_heap_size(c); return;
+    case 0x02: svc_set_memory_permission(c); return;
     case 0x03: svc_set_memory_attribute(c); return;
     case 0x04: svc_map_memory(c, 0); return;
     case 0x05: svc_map_memory(c, 1); return;
@@ -503,9 +540,19 @@ static void svc_dispatch(ThCtx *c, uint32_t imm) {
     unimplemented(c, imm, NULL);
 }
 
+// THESEUS_TRACE_SVC prints every svc but the blocking and per-frame ones: number, arguments, result.
 void plat_svc(ThCtx *c, uint32_t imm) {
+    static int trace = -1;
+    if (trace < 0) trace = getenv("THESEUS_TRACE_SVC") != NULL;
     kernel_svc_enter(c);
-    svc_dispatch(c, imm);
+    if (trace && imm != 0x21 && imm != 0x18 && imm != 0x1a && imm != 0x1b && imm != 0x1c && imm != 0x1d && imm != 0x0b && imm != 0x1e) {
+        uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], a3 = c->x[3];
+        svc_dispatch(c, imm);
+        fprintf(stderr, "[svc] %#x(%#llx, %#llx, %#llx, %#llx) -> %#llx\n", imm, (unsigned long long)a0, (unsigned long long)a1,
+                (unsigned long long)a2, (unsigned long long)a3, (unsigned long long)c->x[0]);
+    } else {
+        svc_dispatch(c, imm);
+    }
     kernel_svc_leave();
 }
 

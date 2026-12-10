@@ -60,7 +60,7 @@ pub fn format(t: &Tic) -> Option<Format> {
         (0x0c, UNORM, false) => plain(F::R16G16_UNORM, 4),
         (0x0c, SNORM, false) => plain(F::R16G16_SNORM, 4),
         (0x1b, FLOAT, false) => plain(F::R16_SFLOAT, 2),
-        (0x1b, UNORM, false) => plain(F::R16_UNORM, 2),
+        (0x1b, UNORM, false) | (0x3a, UNORM, false) => plain(F::R16_UNORM, 2), // 0x3a: Z16, read as its red
         (0x1b, SNORM, false) => plain(F::R16_SNORM, 2),
         (0x21, FLOAT, false) => plain(F::B10G11R11_UFLOAT_PACK32, 4),
         (0x20, FLOAT, false) => plain(F::E5B9G9R9_UFLOAT_PACK32, 4),

@@ -23,6 +23,7 @@ enum {
     RC_INVALID_CORE = 0xe201,
     RC_INVALID_HANDLE = 0xe401,
     RC_INVALID_COMBINATION = 0xe801,
+    RC_INVALID_NEW_MEMORY_PERMISSION = 0xd801,
     RC_TIMED_OUT = 0xea01,
     RC_CANCELLED = 0xec01,
     RC_OUT_OF_RANGE = 0xee01,
@@ -263,6 +264,10 @@ SObj *srv_hid_open(void);
 SObj *srv_vi_open(void);
 SObj *srv_pl_open(void);
 SObj *srv_nifm_open(void);
+SObj *srv_ectx_open(void);
+SObj *srv_prepo_open(void);
+SObj *srv_nfp_open(void);
+SObj *srv_hwopus_open(void);
 SObj *srv_bsd_open(void);
 SObj *srv_ssl_open(void);
 // Audio output (sink.c): frames of interleaved 16-bit samples; sink_queued is the frames put and

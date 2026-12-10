@@ -73,6 +73,7 @@ static void acc_handle(SObj *self, Req *r) {
         return;
     case 100: // InitializeApplicationInfoV0
     case 140: // InitializeApplicationInfo
+    case 160: // InitializeApplicationInfoV2
     case 110: // StoreSaveDataThumbnail
     case 111: // ClearSaveDataThumbnail
         return;

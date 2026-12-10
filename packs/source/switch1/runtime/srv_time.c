@@ -59,20 +59,42 @@ static void time_init(void) {
 
 // ---- calendar (UTC) ------------------------------------------------------------------------
 
-static void out_calendar(Req *r, int64_t t) {
+// A calendar time (8 bytes) and its additional info (0x18 bytes) for `t`, in UTC.
+static void fill_calendar(uint8_t *ct, uint8_t *ai, int64_t t) {
     time_t tt = (time_t)t;
     struct tm g;
     gmtime_r(&tt, &g);
-    uint8_t *ct = out_reserve(r, 8); // year (s16), month, day, hour, minute, second
-    int16_t year = (int16_t)(g.tm_year + 1900);
+    int16_t year = (int16_t)(g.tm_year + 1900); // year (s16), month, day, hour, minute, second
     memcpy(ct, &year, 2);
     ct[2] = (uint8_t)(g.tm_mon + 1), ct[3] = (uint8_t)g.tm_mday, ct[4] = (uint8_t)g.tm_hour;
     ct[5] = (uint8_t)g.tm_min, ct[6] = (uint8_t)g.tm_sec;
-    uint8_t *ai = out_reserve(r, 0x18); // day of week, day of year, zone name, dst, utc offset
-    int32_t wd = g.tm_wday, yd = g.tm_yday;
+    int32_t wd = g.tm_wday, yd = g.tm_yday; // day of week, day of year, zone name, dst, utc offset
     memcpy(ai, &wd, 4);
     memcpy(ai + 4, &yd, 4);
     memcpy(ai + 8, "UTC", 3);
+}
+
+static void out_calendar(Req *r, int64_t t) {
+    uint8_t *ct = out_reserve(r, 8);
+    uint8_t *ai = out_reserve(r, 0x18);
+    fill_calendar(ct, ai, t);
+}
+
+// A ClockSnapshot (0xd0 bytes): both clocks' contexts and times, as calendars, and the steady clock.
+static void fill_snapshot(uint8_t *b, const ClockContext *user, const ClockContext *network, uint8_t type) {
+    int64_t steady = steady_seconds(), ut = user->offset + steady, nt = network->offset + steady;
+    memset(b, 0, 0xd0);
+    memcpy(b, user, sizeof *user);
+    memcpy(b + 0x20, network, sizeof *network);
+    memcpy(b + 0x40, &ut, 8);
+    memcpy(b + 0x48, &nt, 8);
+    fill_calendar(b + 0x50, b + 0x60, ut);
+    fill_calendar(b + 0x58, b + 0x78, nt);
+    SteadyPoint sp = {steady, {source_id[0], source_id[1]}};
+    memcpy(b + 0x90, &sp, sizeof sp);
+    memcpy(b + 0xa8, "UTC", 3);
+    b[0xcc] = 0; // automatic correction
+    b[0xcd] = type;
 }
 
 static int64_t calendar_to_posix(const uint8_t *ct) {
@@ -156,6 +178,18 @@ static void static_handle(SObj *self, Req *r) {
     case 100: // IsStandardUserSystemClockAutomaticCorrectionEnabled
         out_reserve(r, 1);
         return;
+    case 400: { // GetClockSnapshot(type) -> snapshot
+        Buf b = buf_out(r, 0);
+        if (b.size < 0xd0) break;
+        fill_snapshot((uint8_t *)b.addr, &tm.user, &tm.network, r->in[0]);
+        return;
+    }
+    case 401: { // GetClockSnapshotFromSystemClockContext(type, user context, network context)
+        Buf b = buf_out(r, 0), u = buf_in(r, 0), n = buf_in(r, 1);
+        if (b.size < 0xd0 || u.size < sizeof(ClockContext) || n.size < sizeof(ClockContext)) break;
+        fill_snapshot((uint8_t *)b.addr, (const ClockContext *)u.addr, (const ClockContext *)n.addr, r->in[0]);
+        return;
+    }
     }
     unknown_cmd(self, r);
 }

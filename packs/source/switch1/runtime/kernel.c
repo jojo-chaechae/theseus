@@ -633,8 +633,11 @@ void svc_set_thread_core_mask(ThCtx *c) {
     KObj *t = thread_get((uint32_t)c->x[0]);
     if (t) {
         if (core == -2) t->core = cfg.main_core;
-        else if (core != -3) t->core = core; // -3 keeps the ideal core
-        if (mask) t->affinity = mask;
+        else if (core >= 0 && core <= 3) t->core = core; // -3 keeps the ideal core, -1 has none
+        if (mask) {
+            t->affinity = mask;
+            if (core == -1 && !(mask >> t->core & 1)) t->core = __builtin_ctzll(mask) & 3; // the thread runs inside its mask
+        }
     }
     pthread_mutex_unlock(&klock);
     c->x[0] = t ? RC_SUCCESS : RC_INVALID_HANDLE;

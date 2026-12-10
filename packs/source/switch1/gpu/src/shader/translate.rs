@@ -1635,6 +1635,52 @@ impl<'o> T<'o> {
         Ok(())
     }
 
+    /// TLD4S: gathers one component of the four texels around a 2D coordinate; four values out.
+    fn tld4s(&mut self, insn: u64) -> Result<(), String> {
+        let (dest_a, dest_b) = (bits(insn, 0, 8), bits(insn, 28, 8));
+        let (ra, rb) = (bits(insn, 8, 8), bits(insn, 20, 8));
+        let (handle, component, dc, f16) = (bits(insn, 36, 13) * 4, bits(insn, 52, 2), bit(insn, 50), bit(insn, 55));
+        if bit(insn, 51) {
+            return Err(self.err("TLD4S with a texel offset"));
+        }
+        let (cx, cy, dref) =
+            if dc { (self.fx(ra), self.fx(ra + 1), Some(self.fx(rb))) } else { (self.fx(ra), self.fx(rb), None) };
+        let var = self.texture_var(Texture {
+            cbuf: TEXTURE_CBUF,
+            handle_offset: handle,
+            or: None,
+            kind: TextureKind::D2,
+            depth: dc,
+        });
+        let si_ty = self.m.sampled_image(1, dc, false);
+        let si = self.m.op(OP_LOAD, si_ty, &[var]);
+        let v2 = self.m.vec(self.f, 2);
+        let coord = self.m.op(OP_COMPOSITE_CONSTRUCT, v2, &[cx, cy]);
+        let sample = match dref {
+            Some(d) => self.m.op(OP_IMAGE_DREF_GATHER, self.v4, &[si, coord, d]),
+            None => {
+                let c = self.cu(component);
+                self.m.op(OP_IMAGE_GATHER, self.v4, &[si, coord, c])
+            }
+        };
+        let values: Vec<Id> = (0..4).map(|c| self.m.op(OP_COMPOSITE_EXTRACT, self.f, &[sample, c])).collect();
+        if f16 {
+            let pack = |t: &mut Self, a: Id, b: Id| {
+                let v = t.m.op(OP_COMPOSITE_CONSTRUCT, v2, &[a, b]);
+                t.m.ext(t.u, GLSL_PACK_HALF_2X16, &[v])
+            };
+            let lo = pack(self, values[0], values[1]);
+            self.set_x(dest_a, lo);
+            let hi = pack(self, values[2], values[3]);
+            self.set_x(dest_b, hi);
+        } else {
+            for (r, v) in [dest_a, dest_a + 1, dest_b, dest_b + 1].into_iter().zip(values) {
+                self.set_f(r, v);
+            }
+        }
+        Ok(())
+    }
+
     fn ldc(&mut self, insn: u64) -> Result<(), String> {
         let (dest, index, mode, size) = (bits(insn, 0, 8), bits(insn, 36, 5), bits(insn, 44, 2), bits(insn, 48, 3));
         let offset = sext(bits(insn, 20, 16), 16) as u32;
@@ -2126,6 +2172,52 @@ impl<'o> T<'o> {
                 }
                 self.set_x(dest, v);
             }
+            Op::LOP3_reg | Op::LOP3_cbuf | Op::LOP3_imm => {
+                if bit(insn, 47) {
+                    return Err(self.err("LOP3.CC"));
+                }
+                let reg = op == Op::LOP3_reg;
+                if reg && bit(insn, 38) {
+                    return Err(self.err("LOP3.X"));
+                }
+                let lut = if reg { bits(insn, 28, 8) } else { bits(insn, 48, 8) };
+                let a = self.reg8(insn);
+                let bv = self.src_b(op, insn, false)?;
+                let c = self.reg39(insn);
+                // The truth table: bit (a << 2 | b << 1 | c) of `lut` is the result bit for those inputs.
+                let ones = self.cu(u32::MAX);
+                let inv = [self.m.op(OP_NOT, u, &[a]), self.m.op(OP_NOT, u, &[bv]), self.m.op(OP_NOT, u, &[c])];
+                let pos = [a, bv, c];
+                let mut v = None;
+                for k in 0..8u32 {
+                    if lut >> k & 1 == 0 {
+                        continue;
+                    }
+                    let pick = |n: usize| if k >> (2 - n) & 1 != 0 { pos[n] } else { inv[n] };
+                    let ab = self.m.op(OP_BITWISE_AND, u, &[pick(0), pick(1)]);
+                    let term = self.m.op(OP_BITWISE_AND, u, &[ab, pick(2)]);
+                    v = Some(match v {
+                        None => term,
+                        Some(o) => self.m.op(OP_BITWISE_OR, u, &[o, term]),
+                    });
+                }
+                let v = match (lut, v) {
+                    (0xff, _) => ones,
+                    (_, Some(v)) => v,
+                    (_, None) => self.cu(0),
+                };
+                if reg {
+                    let zero = self.cu(0);
+                    let pv = match bits(insn, 36, 2) {
+                        0 => self.m.const_bool(false),
+                        1 => self.m.const_bool(true),
+                        2 => self.m.op(OP_I_EQUAL, b, &[v, zero]),
+                        _ => self.m.op(OP_I_NOT_EQUAL, b, &[v, zero]),
+                    };
+                    self.set_pred(bits(insn, 48, 3), pv);
+                }
+                self.set_x(dest, v);
+            }
             Op::SHL_reg | Op::SHL_cbuf | Op::SHL_imm => {
                 self.no_cc(insn, 47)?;
                 if bit(insn, 43) {
@@ -2558,6 +2650,7 @@ impl<'o> T<'o> {
             Op::AST => self.ast(insn)?,
             Op::IPA => self.ipa(insn)?,
             Op::TEXS => self.texs(insn)?,
+            Op::TLD4S => self.tld4s(insn)?,
             Op::TEX => self.tex(insn, false)?,
             Op::TEX_b => self.tex(insn, true)?,
             Op::TXQ => self.txq(insn)?,

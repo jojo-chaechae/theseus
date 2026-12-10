@@ -535,6 +535,7 @@ impl Renderer {
                     aspect: vk::ImageAspectFlags::COLOR,
                     width: s.width,
                     height: s.height,
+                    depth: 1,
                     levels: 1,
                     layers: 1,
                     usage: usage | vk::ImageUsageFlags::COLOR_ATTACHMENT,
@@ -1064,6 +1065,7 @@ impl Renderer {
             shader::TextureKind::D2 => vk::ImageViewType::TYPE_2D,
             shader::TextureKind::D2Array => vk::ImageViewType::TYPE_2D_ARRAY,
             shader::TextureKind::Cube => vk::ImageViewType::CUBE,
+            shader::TextureKind::D3 => vk::ImageViewType::TYPE_3D,
             k => fatal(format!("{k:?} textures are not implemented")),
         };
         (self.texture(&tw, &tic, ty, t.depth), sampler)
@@ -1076,6 +1078,7 @@ impl Renderer {
         let layers = match tic.kind {
             Kind::D2 | Kind::D2NoMipmap if tic.depth == 1 => 1,
             Kind::D2Array => tic.depth,
+            Kind::D3 => 1,
             Kind::Cube if tic.depth == 1 => 6,
             Kind::CubeArray => 6 * tic.depth,
             _ => fatal(format!("a texture of type {:?} and depth {} is not implemented", tic.kind, tic.depth)),
@@ -1084,7 +1087,7 @@ impl Renderer {
             fatal(format!("a texture from layer {} is not implemented", tic.base_layer));
         }
         let view_layers = match ty {
-            vk::ImageViewType::TYPE_2D => (0, 1),
+            vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_3D => (0, 1),
             vk::ImageViewType::CUBE => (0, 6),
             _ => (0, layers),
         };
@@ -1112,8 +1115,11 @@ impl Renderer {
             }
             let image = if whole { &mut self.targets.get_mut(&host).unwrap().image } else { self.part(tw, host, tic) };
             let (format, aspect, swizzle) = if s.depth {
-                if !textures::is_z24s8(tic)
-                    || image.aspect != vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+                let z32 = (tic.format == 0x2f && image.format == vk::Format::D32_SFLOAT)
+                    || (tic.format == 0x3a && image.format == vk::Format::D16_UNORM);
+                if !z32
+                    && (!textures::is_z24s8(tic)
+                        || image.aspect != vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
                 {
                     fatal(format!("a texture ({tic:x?}) of depth buffer {s:x?} is not implemented"));
                 }
@@ -1168,6 +1174,7 @@ impl Renderer {
                     aspect: vk::ImageAspectFlags::COLOR,
                     width: tic.width,
                     height: tic.height,
+                    depth: if tic.kind == Kind::D3 { tic.depth } else { 1 },
                     levels: tic.levels,
                     layers,
                     usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
@@ -1216,6 +1223,7 @@ impl Renderer {
                     aspect,
                     width: tic.width,
                     height: tic.height,
+                    depth: 1,
                     levels: 1,
                     layers: 1,
                     usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
@@ -1274,7 +1282,11 @@ impl Renderer {
     /// converted to floats and ASTC decoded as `f` says; a `fresh` image is put into GENERAL first.
     fn upload(&mut self, tw: &[u32; 8], tic: &Tic, f: &textures::Format, list: &[tex::Level], mem: &[u8], fresh: bool) {
         let size = |l: &tex::Level| {
-            if f.astc.is_some() { l.width as usize * l.height as usize * 4 } else { l.row_bytes * l.rows }
+            if f.astc.is_some() {
+                l.width as usize * l.height as usize * 4
+            } else {
+                l.row_bytes * l.rows * l.depth as usize
+            }
         };
         let total: usize = list.iter().map(size).sum();
         let mut staging =
@@ -1304,7 +1316,7 @@ impl Renderer {
                             .base_array_layer(n as u32 / tic.levels)
                             .layer_count(1),
                     )
-                    .image_extent(vk::Extent3D { width: l.width, height: l.height, depth: 1 }),
+                    .image_extent(vk::Extent3D { width: l.width, height: l.height, depth: l.depth }),
             );
             at += len;
         }

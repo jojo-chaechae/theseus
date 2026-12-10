@@ -100,9 +100,10 @@ AnyPS5's `TechnicalDebt.md`.
   ([interp/lib.rs](../../crates/interp/src/lib.rs)). [perf]
 - Guest segments are mapped read-write regardless of their ELF flags; guest code is never
   executed, but guest writes to read-only data are not caught ([rt.c](../../runtime/rt.c)). [correctness]
-- FPCR writes that set anything but DN and FZ16 are fatal: guest code that changes the rounding
-  mode, flushes subnormals or enables traps is refused, not emulated; DN and FZ16 are stored but
-  have no effect ([rt.c](../../runtime/rt.c) `rt_syswrite`). [correctness]
+- FPCR writes that set anything but DN, FZ and FZ16 are fatal: guest code that changes the
+  rounding mode or enables traps is refused, not emulated; DN and FZ16 are stored but have no
+  effect, and FZ is the host's FTZ and DAZ (also applied to the runtime's own code on that thread;
+  [rt.c](../../runtime/rt.c) `rt_syswrite`). [correctness]
 - LLVM optimizes FP code assuming the default floating-point environment (the GIR FP mode), so
   host FP state changed by foreign code would not be honored. [correctness]
 - `CTR_EL0` and `DCZID_EL0` return fixed values ([rt.c](../../runtime/rt.c) `rt_sysread`).

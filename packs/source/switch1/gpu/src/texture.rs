@@ -170,6 +170,9 @@ pub struct Level {
     pub block_height: u32,
     pub width: u32,
     pub height: u32,
+    /// Slices of a 3D texture's level (1 otherwise) and the block depth (log2 slices) they are laid out with.
+    pub depth: u32,
+    pub block_depth: u32,
 }
 
 /// The block height a level of `rows` block rows is laid out with: the texture's, made smaller
@@ -197,16 +200,50 @@ pub fn levels(t: &Tic, bytes: u32, block: (u32, u32), layers: u32) -> Result<(Ve
                 return Err(format!("a pitch texture of {} levels and {layers} layers", t.levels));
             }
             let (width, height, row_bytes, rows) = shape(0);
-            out.push(Level { offset: 0, row_bytes, rows, block_height: u32::MAX, width, height });
+            out.push(Level {
+                offset: 0,
+                row_bytes,
+                rows,
+                block_height: u32::MAX,
+                width,
+                height,
+                depth: 1,
+                block_depth: 0,
+            });
             let size = pitch as usize * (rows - 1) + row_bytes;
             Ok((out, size))
+        }
+        Layout::Block { width: 0, height: bh, depth: bd }
+            if t.kind == Kind::D3 && t.tile_width_spacing == 0 && layers == 1 =>
+        {
+            let mut at = 0;
+            for l in 0..t.levels {
+                let (width, height, row_bytes, rows) = shape(l);
+                let depth = (t.depth >> l).max(1);
+                let (b, mut d) = if t.levels == 1 { (bh, bd) } else { (level_block_height(bh, rows), bd) };
+                while t.levels > 1 && d > 0 && depth as usize <= 1 << (d - 1) {
+                    d -= 1;
+                }
+                out.push(Level { offset: at, row_bytes, rows, block_height: b, width, height, depth, block_depth: d });
+                at += surface::block_linear_size_3d(row_bytes, rows, depth as usize, b, d);
+            }
+            Ok((out, at))
         }
         Layout::Block { width: 0, height: bh, depth: 0 } if t.tile_width_spacing == 0 => {
             let mut layer = 0;
             for l in 0..t.levels {
                 let (width, height, row_bytes, rows) = shape(l);
                 let b = if t.levels == 1 { bh } else { level_block_height(bh, rows) };
-                out.push(Level { offset: layer, row_bytes, rows, block_height: b, width, height });
+                out.push(Level {
+                    offset: layer,
+                    row_bytes,
+                    rows,
+                    block_height: b,
+                    width,
+                    height,
+                    depth: 1,
+                    block_depth: 0,
+                });
                 layer += surface::block_linear_size(row_bytes, rows, b);
             }
             // Layers are aligned to the block size of the texture's first level (`AlignLayerSize`).
@@ -230,6 +267,15 @@ pub fn read_level(t: &Tic, l: &Level, mem: &[u8], out: &mut [u8]) {
                 r.copy_from_slice(&mem[l.offset + y * p as usize..][..l.row_bytes]);
             }
         }
+        _ if t.kind == Kind::D3 => surface::deswizzle_3d(
+            &mem[l.offset..],
+            l.row_bytes,
+            l.rows,
+            l.depth as usize,
+            l.block_height,
+            l.block_depth,
+            out,
+        ),
         _ => surface::deswizzle(&mem[l.offset..], l.row_bytes, l.rows, l.block_height, out),
     }
 }

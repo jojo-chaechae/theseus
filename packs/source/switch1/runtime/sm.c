@@ -43,6 +43,10 @@ static const Service services[] = {
     {"nifm:u", srv_nifm_open},
     {"nifm:a", srv_nifm_open},
     {"nifm:s", srv_nifm_open},
+    {"ectx:aw", srv_ectx_open},
+    {"prepo:u", srv_prepo_open},
+    {"nfp:user", srv_nfp_open},
+    {"hwopus", srv_hwopus_open},
     {NULL, NULL},
 };
 

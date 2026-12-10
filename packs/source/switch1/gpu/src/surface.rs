@@ -16,6 +16,52 @@ pub fn block_linear_size(row_bytes: usize, height: usize, block_height_log2: u32
     row_bytes.div_ceil(64) * height.div_ceil(block_rows) * (512 << block_height_log2)
 }
 
+/// The size of a block-linear volume of `depth` slices of `height` rows, in blocks `1 << block_height_log2`
+/// GOBs high and `1 << block_depth_log2` slices deep.
+pub fn block_linear_size_3d(
+    row_bytes: usize,
+    height: usize,
+    depth: usize,
+    block_height_log2: u32,
+    block_depth_log2: u32,
+) -> usize {
+    let block_rows = 8 << block_height_log2;
+    row_bytes.div_ceil(64)
+        * height.div_ceil(block_rows)
+        * depth.div_ceil(1 << block_depth_log2)
+        * (512 << (block_height_log2 + block_depth_log2))
+}
+
+/// Copies a block-linear volume into slices of rows of `row_bytes`, one after another.
+pub fn deswizzle_3d(
+    src: &[u8],
+    row_bytes: usize,
+    height: usize,
+    depth: usize,
+    block_height_log2: u32,
+    block_depth_log2: u32,
+    out: &mut [u8],
+) {
+    let gobs_per_row = row_bytes.div_ceil(64);
+    let block_rows = 8 << block_height_log2;
+    let block_bytes = 512 << (block_height_log2 + block_depth_log2);
+    let blocks_y = height.div_ceil(block_rows);
+    for z in 0..depth {
+        let slice = (z >> block_depth_log2) * blocks_y * gobs_per_row * block_bytes;
+        let in_block = ((z & ((1 << block_depth_log2) - 1)) << block_height_log2) * 512;
+        for y in 0..height {
+            let row = slice + (y / block_rows) * gobs_per_row * block_bytes + in_block + ((y % block_rows) / 8) * 512;
+            let at = (z * height + y) * row_bytes;
+            let dst = &mut out[at..at + row_bytes];
+            for x in (0..row_bytes).step_by(16) {
+                let o = row + (x / 64) * block_bytes + gob_offset(x, y);
+                let n = 16.min(row_bytes - x);
+                dst[x..x + n].copy_from_slice(&src[o..o + n]);
+            }
+        }
+    }
+}
+
 /// Copies a block-linear surface into rows of `row_bytes`, one after another.
 pub fn deswizzle(src: &[u8], row_bytes: usize, height: usize, block_height_log2: u32, out: &mut [u8]) {
     let gobs_per_row = row_bytes.div_ceil(64);
@@ -105,5 +151,33 @@ mod tests {
         assert_eq!(back, rows);
         // The padding at the end of each row's last GOB is untouched.
         assert_eq!(surface[(512 << bh) + gob_offset(127, 0)], 0xee);
+    }
+
+    #[test]
+    fn volumes_with_one_slice_per_block_match_the_2d_layout() {
+        let (row_bytes, height) = (64, 16);
+        let src: Vec<u8> = (0..block_linear_size(row_bytes, height, 1)).map(|i| (i * 7 + i / 256) as u8).collect();
+        let mut a = vec![0; row_bytes * height];
+        let mut b = vec![0; row_bytes * height];
+        deswizzle(&src, row_bytes, height, 1, &mut a);
+        deswizzle_3d(&src, row_bytes, height, 1, 1, 0, &mut b);
+        assert_eq!(a, b);
+        assert_eq!(block_linear_size_3d(row_bytes, height, 1, 1, 0), block_linear_size(row_bytes, height, 1));
+    }
+
+    #[test]
+    fn deep_blocks_stack_slices_gob_by_gob() {
+        // 64 x 8 texels of one byte, 4 slices, blocks of one GOB high and 2 deep: a block holds two slices' GOBs.
+        let mut src = vec![0u8; block_linear_size_3d(64, 8, 4, 0, 1)];
+        assert_eq!(src.len(), 2 * 1024);
+        for z in 0..4 {
+            let base = (z / 2) * 1024 + (z % 2) * 512;
+            src[base + gob_offset(5, 3)] = 10 + z as u8;
+        }
+        let mut out = vec![0; 64 * 8 * 4];
+        deswizzle_3d(&src, 64, 8, 4, 0, 1, &mut out);
+        for z in 0..4 {
+            assert_eq!(out[(z * 8 + 3) * 64 + 5], 10 + z as u8);
+        }
     }
 }

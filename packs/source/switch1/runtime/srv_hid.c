@@ -275,6 +275,7 @@ static void hid_handle(SObj *self, Req *r) {
     case 91:  // ActivateGesture
     case 103: // ActivateNpad
     case 104: // DeactivateNpad
+    case 107: // DisconnectNpad(npad id, aruid): the pad is the host's
     case 109: // ActivateNpadWithRevision
     case 122: // SetNpadJoyAssignmentModeSingleByDefault
     case 123: // SetNpadJoyAssignmentModeSingle

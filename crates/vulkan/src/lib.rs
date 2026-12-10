@@ -274,6 +274,8 @@ pub struct ImageInfo {
     pub aspect: vk::ImageAspectFlags,
     pub width: u32,
     pub height: u32,
+    /// Slices: more than one makes a 3D image (of one layer).
+    pub depth: u32,
     pub levels: u32,
     pub layers: u32,
     pub usage: vk::ImageUsageFlags,
@@ -320,7 +322,7 @@ impl Image {
         usage: vk::ImageUsageFlags,
     ) -> Result<Image> {
         let flags = vk::ImageCreateFlags::empty();
-        Image::with(gpu, &ImageInfo { format, aspect, width, height, levels: 1, layers: 1, usage, flags })
+        Image::with(gpu, &ImageInfo { format, aspect, width, height, depth: 1, levels: 1, layers: 1, usage, flags })
     }
 
     pub fn with(gpu: &Arc<Gpu>, i: &ImageInfo) -> Result<Image> {
@@ -331,9 +333,9 @@ impl Image {
                 .create_image(
                     &vk::ImageCreateInfo::default()
                         .flags(i.flags)
-                        .image_type(vk::ImageType::TYPE_2D)
+                        .image_type(if i.depth > 1 { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
                         .format(i.format)
-                        .extent(vk::Extent3D { width: i.width, height: i.height, depth: 1 })
+                        .extent(vk::Extent3D { width: i.width, height: i.height, depth: i.depth.max(1) })
                         .mip_levels(i.levels)
                         .array_layers(i.layers)
                         .samples(vk::SampleCountFlags::TYPE_1)
@@ -364,7 +366,7 @@ impl Image {
                 .create_image_view(
                     &vk::ImageViewCreateInfo::default()
                         .image(image)
-                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .view_type(if i.depth > 1 { vk::ImageViewType::TYPE_3D } else { vk::ImageViewType::TYPE_2D })
                         .format(i.format)
                         .subresource_range(
                             vk::ImageSubresourceRange::default().aspect_mask(i.aspect).level_count(1).layer_count(1),

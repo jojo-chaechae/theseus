@@ -39,8 +39,11 @@ uint32_t session_new(SObj *o) {
 
 // ---- request helpers -------------------------------------------------------------------------
 
+static __thread const ThCtx *request_ctx; // the thread whose request is being served
+
 _Noreturn void unknown_cmd(SObj *self, Req *r) {
-    rt_fatal("switch1: %s: command %u is not implemented (payload %u bytes)", self->name, r->cmd, r->in_size);
+    rt_fatal("switch1: %s: command %u is not implemented (payload %u bytes; caller lr %#llx, request pc %#llx)", self->name, r->cmd,
+             r->in_size, request_ctx ? (unsigned long long)request_ctx->x[30] : 0ull, request_ctx ? (unsigned long long)request_ctx->pc : 0ull);
 }
 
 uint32_t in_u32(Req *r, uint32_t off) {
@@ -198,6 +201,7 @@ void svc_send_sync_request(ThCtx *c, uint64_t msg, uint32_t handle) {
         return;
     }
     if (trace < 0) trace = getenv("THESEUS_TRACE_IPC") != NULL;
+    request_ctx = c;
 
     uint32_t *m = (uint32_t *)msg;
     Req r;
@@ -240,8 +244,35 @@ void svc_send_sync_request(ThCtx *c, uint64_t msg, uint32_t handle) {
         c->x[0] = RC_SUCCESS;
         return;
     }
+    if (type >= 16) { // TIPC: the command is the message type less 16, and the raw data has no CMIF framing
+        r.cmd = type - 16;
+        r.in = (const uint8_t *)raw;
+        r.in_size = ndata * 4;
+        if (trace) fprintf(stderr, "[ipc] tipc %s %u\n", s->obj->name, r.cmd);
+        s->obj->handle(s->obj, &r);
+        if (trace && r.rc) fprintf(stderr, "[ipc]   -> result %#x\n", r.rc);
+        int nm = r.nout_move + r.nout_obj;
+        if (nm > 8) rt_fatal("switch1: too many handles in a reply");
+        for (int i = 0; i < r.nout_obj; i++) r.out_move[r.nout_move + i] = session_new(r.out_obj[i]);
+        uint32_t *q = m + 2;
+        int special = r.nout_copy || nm;
+        if (special) {
+            *q++ = (uint32_t)r.nout_copy << 1 | (uint32_t)nm << 5;
+            for (int i = 0; i < r.nout_copy; i++) *q++ = r.out_copy[i];
+            for (int i = 0; i < nm; i++) *q++ = r.out_move[i];
+        }
+        uint32_t out_size = (r.out_size + 3) & ~3u;
+        if ((uint8_t *)(q + 1) + out_size > (uint8_t *)m + MSG_SIZE) rt_fatal("switch1: tipc reply too long");
+        *q++ = r.rc;
+        memcpy(q, r.out, out_size);
+        m[0] = 0;
+        m[1] = 1 + out_size / 4 | (special ? 1u << 31 : 0);
+        c->x[0] = RC_SUCCESS;
+        return;
+    }
     if (type != 4 && type != 5 && type != 6 && type != 7)
-        rt_fatal("switch1: IPC message type %u is not implemented", type);
+        rt_fatal("switch1: IPC message type %u (to %s, handle %#x, words %08x %08x %08x %08x, pc %#llx) is not implemented", type,
+                 s->obj ? s->obj->name : "?", handle, m[0], m[1], m[2], m[3], (unsigned long long)c->pc);
     int is_control = type == 5 || type == 7;
     int in_domain = s->dom && !is_control;
 

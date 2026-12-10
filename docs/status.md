@@ -30,7 +30,7 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   runtime computes; DC/IC cache maintenance as no-ops.
   GIR has F16/F32/F64 and vector types (lane-wise casts, FP ops, shuffles, inserts, extracts) with
   one FP mode: round to nearest even, subnormals kept, quiet NaN results with unspecified payload.
-  The runtime refuses FPCR writes that would change the mode (only DN and FZ16 pass). Runtime
+  The runtime refuses FPCR writes that would change the rounding mode or enable traps (DN, FZ16 and FZ pass; FZ sets the host's FTZ and DAZ). Runtime
   ABI 4: FPCR, FPSR and the 32 V registers in the context.
 - `switch1` loader ([packs/source/switch1](../packs/source/switch1/README.md)): NSP, NCA3
   (header and section decryption, key area and common-ticket title keys), ExeFS, NSO (LZ4), an

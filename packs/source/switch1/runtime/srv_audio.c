@@ -85,11 +85,23 @@ typedef struct {
     int in_use;
 } ChannelRes;
 
+// A splitter destination: a mix, with a volume for each of its buffers. They chain into a splitter.
+typedef struct {
+    float mix[MAX_MIX], prev[MAX_MIX];
+    int32_t mix_id, next;
+    int in_use, need_update;
+} SplitDest;
+
+typedef struct {
+    int32_t first;
+    uint32_t count;
+} SplitInfo;
+
 typedef struct {
     float volume;
     int32_t buffer_count, buffer_offset;
     int in_use;
-    int32_t mix_id, dest;
+    int32_t mix_id, dest, splitter;
     int32_t distance;
     float vol[MAX_MIX][MAX_MIX];
 } Mix;
@@ -98,6 +110,9 @@ typedef struct {
     pthread_mutex_t lock;
     uint32_t sample_rate, sample_count, mix_buffers, voices, sinks, effects, splitter_infos, revision;
     uint32_t pools;
+    SplitInfo *spl;
+    SplitDest *sdst;
+    uint32_t nspl, nsdst;
     Voice *voice;
     ChannelRes *res;
     uint32_t nres;
@@ -349,6 +364,19 @@ static void add_ramp(float *out, const float *in, uint32_t n, float v0, float v1
     for (uint32_t i = 0; i < n; i++) out[i] += in[i] * (v0 + step * (float)i);
 }
 
+// The destination at `pos` of a splitter's chain, or NULL.
+static SplitDest *split_at(Renderer *r, int32_t splitter, uint32_t pos) {
+    if (splitter < 0 || (uint32_t)splitter >= r->nspl) return NULL;
+    int32_t d = r->spl[splitter].first;
+    for (uint32_t i = 0; i < pos && d >= 0; i++) d = r->sdst[d].next;
+    return d >= 0 ? &r->sdst[d] : NULL;
+}
+
+static Mix *split_target(Renderer *r, const SplitDest *d) {
+    if (!d->in_use || d->mix_id < 0 || (uint32_t)d->mix_id >= r->nmix || !r->mixes[d->mix_id].in_use) return NULL;
+    return &r->mixes[d->mix_id];
+}
+
 // One frame of a voice: what it plays, buffer by buffer. With r->lock held.
 static void voice_frame(Renderer *r, Voice *v) {
     if (v->flush) { // FlushWaveBuffers: drop the next buffers unplayed
@@ -400,12 +428,26 @@ static void voice_frame(Renderer *r, Voice *v) {
     if (!voice_decode(r, v, scratch)) return;
 
     int32_t mix_id = v->mix_id;
-    if (mix_id == UNUSED_MIX && v->splitter_id != UNUSED_SPLITTER) rt_fatal("switch1: audren: splitters are not implemented");
+    int split = mix_id == UNUSED_MIX && v->splitter_id != UNUSED_SPLITTER;
     Mix *m = mix_id >= 0 && (uint32_t)mix_id < r->nmix && r->mixes[mix_id].in_use ? &r->mixes[mix_id] : NULL;
     uint32_t ch = v->channels > MAX_CHANNELS ? MAX_CHANNELS : v->channels;
     for (uint32_t c = 0; c < ch; c++) {
         for (int b = 0; b < 2; b++)
             if (v->bq[c][b].enabled) biquad_apply(&v->bq[c][b], scratch + c * n, n);
+        if (split) {
+            uint32_t step = ch ? ch : 1;
+            for (uint32_t pos = c; ; pos += step) {
+                SplitDest *d = split_at(r, v->splitter_id, pos);
+                if (!d) break;
+                Mix *t = split_target(r, d);
+                if (!t) continue;
+                for (int32_t i = 0; i < t->buffer_count && i < MAX_MIX; i++)
+                    add_ramp(r->mixbuf + (size_t)(t->buffer_offset + i) * n, scratch + c * n, n, d->prev[i] * v->prev_volume,
+                             d->mix[i] * v->volume);
+                d->need_update = 1;
+            }
+            continue;
+        }
         if (!m) continue;
         if (v->res[c] >= r->nres) rt_fatal("switch1: audren: voice channel resource %u of %u", v->res[c], r->nres);
         ChannelRes *cr = &r->res[v->res[c]];
@@ -428,6 +470,11 @@ static void render_frame(Renderer *r) {
             voice_frame(r, &r->voice[i]);
             r->voice[i].is_new = 0;
         }
+    for (uint32_t i = 0; i < r->nsdst; i++) {
+        SplitDest *d = &r->sdst[i];
+        if (d->in_use && d->need_update) memcpy(d->prev, d->mix, sizeof d->prev);
+        d->need_update = 0;
+    }
     Mix *final = NULL;
     for (uint32_t k = 0; k < r->nmix; k++) {
         Mix *m = &r->mixes[r->sorted[k]];
@@ -436,7 +483,20 @@ static void render_frame(Renderer *r) {
             final = m;
             continue;
         }
-        if (m->dest == UNUSED_MIX) continue;
+        if (m->dest == UNUSED_MIX) {
+            for (uint32_t pos = 0; m->buffer_count > 0; pos++) {
+                SplitDest *d = split_at(r, m->splitter, pos);
+                if (!d) break;
+                Mix *t = split_target(r, d);
+                if (!t) continue;
+                const float *in = r->mixbuf + (size_t)(m->buffer_offset + (int32_t)(pos % (uint32_t)m->buffer_count)) * n;
+                for (int32_t i = 0; i < t->buffer_count && i < MAX_MIX; i++) {
+                    float vol = m->volume * d->mix[i];
+                    if (vol != 0.0f) add_ramp(r->mixbuf + (size_t)(t->buffer_offset + i) * n, in, n, vol, vol);
+                }
+            }
+            continue;
+        }
         if (m->dest < 0 || (uint32_t)m->dest >= r->nmix || !r->mixes[m->dest].in_use) continue;
         Mix *d = &r->mixes[m->dest];
         for (int32_t i = 0; i < m->buffer_count && i < MAX_MIX; i++)
@@ -494,22 +554,31 @@ static void *render_thread(void *arg) {
 
 // ---- updates ---------------------------------------------------------------------------------
 
+// Each mix's depth: the longest route to the final mix, through a mix or a splitter's destinations (-1: none).
 static void sort_mixes(Renderer *r) {
-    for (uint32_t i = 0; i < r->nmix; i++) r->mixes[i].distance = -1;
-    for (uint32_t i = 0; i < r->nmix; i++) {
-        Mix *m = &r->mixes[i];
-        r->sorted[i] = i;
-        if (!m->in_use) continue;
-        uint32_t hops = 0;
-        int32_t id = m->mix_id;
-        while (id != 0) {
-            if (id == UNUSED_MIX || id < 0 || (uint32_t)id >= r->nmix || ++hops > r->nmix) {
-                hops = (uint32_t)-1;
-                break;
+    for (uint32_t i = 0; i < r->nmix; i++) r->mixes[i].distance = -1, r->sorted[i] = i;
+    if (r->nmix && r->mixes[0].in_use) r->mixes[0].distance = 0;
+    for (uint32_t round = 0; round <= r->nmix; round++) {
+        int changed = 0;
+        for (uint32_t i = 1; i < r->nmix; i++) {
+            Mix *m = &r->mixes[i];
+            if (!m->in_use) continue;
+            int32_t best = m->distance;
+            if (m->dest != UNUSED_MIX) {
+                if (m->dest >= 0 && (uint32_t)m->dest < r->nmix && r->mixes[m->dest].distance >= 0)
+                    best = r->mixes[m->dest].distance + 1 > best ? r->mixes[m->dest].distance + 1 : best;
+            } else {
+                for (uint32_t pos = 0;; pos++) {
+                    SplitDest *d = split_at(r, m->splitter, pos);
+                    if (!d) break;
+                    Mix *t = split_target(r, d);
+                    if (t && t->distance >= 0 && t->distance + 1 > best) best = t->distance + 1;
+                }
             }
-            id = r->mixes[id].dest;
+            if (best > (int32_t)r->nmix) best = (int32_t)r->nmix;
+            if (best != m->distance) m->distance = best, changed = 1;
         }
-        m->distance = hops == (uint32_t)-1 ? -1 : (int32_t)hops;
+        if (!changed) break;
     }
     for (uint32_t i = 1; i < r->nmix; i++) { // insertion sort: farthest first, stable
         uint32_t id = r->sorted[i];
@@ -698,7 +767,49 @@ static uint32_t update(Renderer *r, Buf in, Buf out) {
     }
     o += effect_out;
     at += h[5];
-    at += h[9]; // splitters: unused (a voice or mix that points into one is fatal)
+    // Splitters: {'SNDH', infos, destinations}, then each info {'SNDI', id, rate, count, 3 words, ids} and each
+    // destination {'SNDD', id, volumes[24], mix id, (biquads), in use, reset}.
+    if (r->nspl && r->nsdst && h[9] >= 0x20) {
+        uint32_t ninfo = rd32(at + 4), ndst = rd32(at + 8), off = 0x20;
+        if (rd32(at) != 0x48444e53u) return AUDIO_INVALID_UPDATE_INFO;
+        uint32_t dsz = rev >= 15 ? 0xa8 : rev >= 12 ? 0x90 : 0x70, in_off = rev >= 15 ? 0x9c : rev >= 12 ? 0x84 : 0x6c;
+        for (uint32_t i = 0; i < ninfo && off + 0x1c <= h[9]; i++) {
+            const uint8_t *p = at + off;
+            uint32_t id = rd32(p + 4), count = rd32(p + 0xc);
+            if (rd32(p) != 0x49444e53u || id >= r->nspl || count > r->nsdst || off + 0x1c + count * 4 > h[9]) break;
+            SplitInfo *si = &r->spl[id];
+            for (int32_t d = si->first; d >= 0;) {
+                int32_t nx = r->sdst[d].next;
+                r->sdst[d].next = -1;
+                d = nx;
+            }
+            si->first = -1;
+            si->count = 0;
+            if (rev < 5 && count > r->nsdst / r->nspl) count = r->nsdst / r->nspl;
+            int32_t prev = -1;
+            for (uint32_t k = 0; k < count; k++) {
+                uint32_t di = rd32(p + 0x1c + k * 4);
+                if (di >= r->nsdst) break;
+                if (prev < 0) si->first = (int32_t)di;
+                else r->sdst[prev].next = (int32_t)di;
+                prev = (int32_t)di;
+                si->count++;
+            }
+            off += 0x1c + rd32(p + 0xc) * 4;
+        }
+        for (uint32_t i = 0; i < ndst && off + dsz <= h[9]; i++, off += dsz) {
+            const uint8_t *p = at + off;
+            uint32_t id = rd32(p + 4);
+            if (rd32(p) != 0x44444e53u || id >= r->nsdst) continue;
+            SplitDest *d = &r->sdst[id];
+            int now = p[in_off];
+            d->mix_id = (int32_t)rd32(p + 0x68);
+            memcpy(d->mix, p + 8, sizeof d->mix);
+            if ((!d->in_use && now) || (rev >= 13 && p[in_off + 1])) memcpy(d->prev, d->mix, sizeof d->prev);
+            d->in_use = now;
+        }
+    }
+    at += h[9];
 
     // Mixes.
     {
@@ -722,8 +833,7 @@ static uint32_t update(Renderer *r, Buf in, Buf out) {
             if (m->buffer_count < 0 || m->buffer_count > MAX_MIX) return AUDIO_INVALID_UPDATE_INFO;
             memcpy(m->vol, p + 0x24, sizeof m->vol);
             m->dest = (int32_t)rd32(p + 0x924);
-            if (rev >= 2 && m->dest == UNUSED_MIX && (int32_t)rd32(p + 0x928) != UNUSED_SPLITTER)
-                rt_fatal("switch1: audren: splitters are not implemented");
+            m->splitter = rev >= 2 ? (int32_t)rd32(p + 0x928) : UNUSED_SPLITTER;
         }
         sort_mixes(r);
         uint32_t used = 0;
@@ -819,7 +929,8 @@ static float device_volume = 1.0f;
 static void device_handle(SObj *self, Req *r) {
     switch (r->cmd) {
     case 0:   // ListAudioDeviceName -> B names, count
-    case 6: { // ListAudioDeviceNameAuto
+    case 6:   // ListAudioDeviceNameAuto
+    case 14: { // ListAudioOutputDeviceName
         Buf b = buf_out(r, 0);
         uint32_t n = 0;
         for (; n < 3 && (n + 1) * DEVICE_NAME <= b.size; n++) {
@@ -862,6 +973,18 @@ static void device_handle(SObj *self, Req *r) {
     case 5: // GetActiveChannelCount: stereo
         out_u32(r, 2);
         return;
+    case 17: // AcquireAudioOutputDeviceNotification(...) -> event
+        pthread_mutex_lock(&klock);
+        if (!device_event) device_event = event_new("audio device");
+        pthread_mutex_unlock(&klock);
+        out_copy_handle(r, handle_open(device_event));
+        return;
+    case 18: // ReleaseAudioOutputDeviceNotification
+    case 19: // SetAudioDeviceOutputVolumeAutoTuneEnabled
+        return;
+    case 20: // IsAudioDeviceOutputVolumeAutoTuneEnabled
+        out_reserve(r, 1);
+        return;
     }
     unknown_cmd(self, r);
 }
@@ -900,6 +1023,13 @@ static void manager_handle(SObj *self, Req *r) {
         ren->sinks = w[5];
         ren->effects = w[6];
         ren->splitter_infos = w[9];
+        ren->nspl = w[9];
+        ren->nsdst = (int32_t)w[10] > 0 ? w[10] : 0;
+        ren->spl = calloc(ren->nspl ? ren->nspl : 1, sizeof(SplitInfo));
+        ren->sdst = calloc(ren->nsdst ? ren->nsdst : 1, sizeof(SplitDest));
+        if (!ren->spl || !ren->sdst) rt_fatal("switch1: out of memory");
+        for (uint32_t i = 0; i < ren->nspl; i++) ren->spl[i].first = -1;
+        for (uint32_t i = 0; i < ren->nsdst; i++) ren->sdst[i].next = -1, ren->sdst[i].mix_id = UNUSED_MIX;
         ren->revision = w[12];
         ren->pools = ren->effects + ren->voices * WAVE_BUFFERS;
         ren->time_limit = 100;

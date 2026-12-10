@@ -420,6 +420,8 @@ static void common_state_getter(SObj *self, Req *r) {
         return;
     case 66: // SetCpuBoostMode: clocks are the host's
         return;
+    case 900: // SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled
+        return;
     }
     unknown_cmd(self, r);
 }
@@ -520,6 +522,23 @@ static void application_functions(SObj *self, Req *r) {
         out_u64(r, lang);
         return;
     }
+    case 27: // CreateCacheStorage(index, sizes) -> (target media: nand, required size: none)
+        out_u32(r, 1);
+        out_u64(r, 0);
+        return;
+    case 28: // GetSaveDataSizeMax -> (normal, journal)
+        out_u64(r, 0xfffffffull);
+        out_u64(r, 0xfffffffull);
+        return;
+    case 29: // GetCacheStorageMax -> (max index, max journal size)
+        out_u32(r, 0);
+        out_u64(r, 0);
+        return;
+    case 30: // BeginBlockingHomeButtonShortAndLongPressed
+    case 31:
+    case 32:
+    case 33:
+        return;
     case 22: // SetTerminateResult(result): reported, since a Break follows
         fprintf(stderr, "theseus: switch1: the title set its terminate result to %#x\n", in_u32(r, 0));
         return;
@@ -535,8 +554,14 @@ static void application_functions(SObj *self, Req *r) {
         id[0] = 0x5468657365757331ull, id[1] = 1;
         return;
     }
+    case 123: // GetPreviousProgramIndex: none
+        out_u32(r, (uint32_t)-1);
+        return;
     case 130: // GetGpuErrorDetectedSystemEvent
+    case 210: // (20.0.0+) an event that is never signaled
         out_copy_handle(r, new_event_handle(0));
+        return;
+    case 220: // SetAudioOutputPolicy(u8)
         return;
     }
     unknown_cmd(self, r);

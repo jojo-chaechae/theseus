@@ -344,12 +344,25 @@ static void open_save(Req *r) {
     out_object(r, sobj_new("fs:IFileSystem(save)", hostfs_handle, fs));
 }
 
+// ISaveDataInfoReader: no save data is listed (the title's own save data is opened by attribute).
+static void save_info_reader(SObj *self, Req *r) {
+    if (r->cmd == 0) { // ReadSaveDataInfo(B buffer) -> entries read
+        out_u64(r, 0);
+        return;
+    }
+    unknown_cmd(self, r);
+}
+
 static void fsp_handle(SObj *self, Req *r) {
     switch (r->cmd) {
     case 1: // SetCurrentProcess
         return;
     case 51: // OpenSaveDataFileSystem(space, attribute): created on first use
+    case 53: // OpenReadOnlySaveDataFileSystem: the same directory
         open_save(r);
+        return;
+    case 62: // OpenSaveDataInfoReaderOnlyCacheStorage
+        out_object(r, sobj_new("fs:ISaveDataInfoReader", save_info_reader, NULL));
         return;
     case 200: // OpenDataStorageByCurrentProcess
         out_object(r, sobj_new("fs:IStorage(romfs)", romfs_storage, romfs_open("romfs.bin", "the RomFS")));

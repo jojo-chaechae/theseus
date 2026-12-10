@@ -1021,9 +1021,15 @@ impl Lifter<'_> {
                 let signed = matches!(op, V2::Saddlp | V2::Sadalp);
                 let a = self.vread(rn, it);
                 let n = it.lanes() as u8;
-                let ev = self.b.shuffle(a, a, (0..n / 2).map(|i| 2 * i).collect());
-                let od = self.b.shuffle(a, a, (0..n / 2).map(|i| 2 * i + 1).collect());
-                let wt = Ty::vec(int_elem(2 * eb), it.lanes() / 2);
+                // Two lanes pair into a single (scalar) double-width lane.
+                let (ev, od, wt) = if n == 2 {
+                    let wt = int_elem(2 * eb).ty();
+                    (self.b.extract(a, 0), self.b.extract(a, 1), wt)
+                } else {
+                    let ev = self.b.shuffle(a, a, (0..n / 2).map(|i| 2 * i).collect());
+                    let od = self.b.shuffle(a, a, (0..n / 2).map(|i| 2 * i + 1).collect());
+                    (ev, od, Ty::vec(int_elem(2 * eb), it.lanes() / 2))
+                };
                 let k = if signed { Cast::Sext } else { Cast::Zext };
                 let (ev, od) = (self.b.cast(k, ev, wt), self.b.cast(k, od, wt));
                 let s = self.b.add(ev, od);

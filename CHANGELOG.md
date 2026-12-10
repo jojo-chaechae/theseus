@@ -4,6 +4,13 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` boots The Legend of Zelda: Tears of the Kingdom to its intro logo and loading spinner.
+  Added 3D textures (block-linear deswizzle, `TYPE_3D` images), Z32/Z16 depth textures, `LOP3`,
+  `TLD4S`, audren splitters, FPCR flush-to-zero, `GetInfo` 20/28, SetMemoryPermission,
+  TIPC messages, `time` clock snapshots, and stubs for `ectx:aw`, `prepo:u`, `nfp:user` and
+  `hwopus`. `THESEUS_SKIP_BAD_SHADERS=1` continues past untranslatable shader instructions and
+  lists them.
+
 - `switch1` runs Doki Doki Literature Club Plus (Unity, IL2CPP) to its title screen. Added
   MapPhysicalMemory/UnmapPhysicalMemory, SetThreadActivity and GetThreadContext3 (threads pause
   at their next svc, which is what the Unity garbage collector needs), offline `nifm`, `bsd` and
