@@ -279,6 +279,14 @@ AnyPS5's `TechnicalDebt.md`.
   level (a mip chain rendered level by level, where the hardware's implicit level would be the
   one being written); a draw that writes a level and reads a higher one, or a layer of the
   texture, is not handled. [correctness]
+- Rendering is serialized with the GPU: guest reads of memory the GPU wrote (compute outputs read
+  as constant buffers or storage by later launches, targets read as textures or written back
+  when their memory is reused) wait for all recorded work (`settle`, `finish`), so the CPU's
+  recording and the GPU's execution do not overlap. Breath of the Wild's opening cutscene runs
+  at about 8 fps (40k draws/s: 400 ms/s recording, 400 ms/s waiting); skipping compute
+  launches or raising the GPU clock does not change that. Forwarding compute writes on the GPU
+  (copies into the stream, or descriptors aliasing the storage copy) removed those waits but was
+  slower in measurement (cause not found). [perf]
 - Breath of the Wild: the Shrine of Resurrection leaves the top half of the frame (and Link)
   unrendered in places; the scene is washed out and Link is not shaded. Not diagnosed.
   [correctness]

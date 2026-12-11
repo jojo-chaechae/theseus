@@ -138,7 +138,8 @@ shader, `THESEUS_LIST_DRAWS=1` and `THESEUS_LIST_TEX=1` (with `THESEUS_DUMP_SECS
 targets, programs, constant buffer 3 and sampled textures, `THESEUS_LIST_SAMPLERS=1` the samplers made,
 `THESEUS_LIST_CLEARS=1` clears, `THESEUS_SKIP_PROG=<hex[,hex...]>` and `THESEUS_SKIP_COMPUTE=1` skip draws or
 dispatches, `THESEUS_NO_BLEND=<vertex program hex>` draws with a program without blending,
-`THESEUS_TRACE_PRESENT=1` prints each frame presented.
+`THESEUS_TRACE_PRESENT=1` prints each frame presented, `THESEUS_TRACE_PERF=1` per-second renderer
+counters, `THESEUS_TRACE_SETTLE=1` each read of guest memory that waits for the GPU, with its caller.
 A vertex shader's position output starts as (0, 0, 0, 1), as on the hardware: the full-screen
 passes only store x and y.
 

@@ -628,7 +628,15 @@ impl Renderer {
     }
 
     /// Makes guest memory current over `size` bytes at `host` for a reader of it.
+    #[track_caller]
     fn settle(&mut self, host: usize, size: usize) {
+        if env_flag!("THESEUS_TRACE_SETTLE") {
+            let wait = self.pending.iter().any(|p| p.host < host + size && host < p.host + p.size);
+            let wb = self.writebacks.iter().any(|w| w.host < host + size && host < w.host + w.before.len());
+            if wait || wb {
+                eprintln!("[settle] {} pending {wait} writeback {wb} size {size:#x}", std::panic::Location::caller());
+            }
+        }
         if self.pending.iter().any(|p| p.host < host + size && host < p.host + p.size) {
             perf::add(&perf::WHY[0], 1);
             self.finish();
@@ -1197,8 +1205,25 @@ impl Renderer {
         if self.bad_programs.contains(&va) {
             return None;
         }
-        // A compute program has no header: it gets an empty one.
+        // A known program whose code still is in guest memory, up to its end marker, needs no
+        // second reading: the end is at the same place.
         let t0 = std::time::Instant::now();
+        let skip = if stage == Stage::Compute { 0x50 } else { 0 };
+        if let Some(known) = self.programs.get(&va) {
+            for &i in known {
+                let sh = &self.shaders[i];
+                let len = (sh.code.len() - skip) as u64;
+                if sh.opts == *opts && crate::gpu::mapped(va, len) == len {
+                    // SAFETY: mapped guest memory.
+                    let now = unsafe { std::slice::from_raw_parts(crate::gpu::translate(va, len), len as usize) };
+                    if now == &sh.code[skip..] {
+                        perf::since(&perf::SHADER_NS, t0);
+                        return Some(i);
+                    }
+                }
+            }
+        }
+        // A compute program has no header: it gets an empty one.
         let code = if stage == Stage::Compute {
             let mut code = vec![0u8; 0x50];
             code.extend(crate::gpu::read_code(va, 0));
@@ -2003,8 +2028,9 @@ impl Renderer {
 
     pub fn draw(&mut self, d: &Draw) {
         // THESEUS_SKIP_PROG=<hex>[,<hex>] drops the draws of those vertex programs, for debugging.
-        if let Some(v) = std::env::var_os("THESEUS_SKIP_PROG")
-            && v.to_string_lossy().split(',').any(|p| p == format!("{:x}", d.vertex & 0xf_ffff_ffff))
+        static SKIP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        if let Some(v) = SKIP.get_or_init(|| std::env::var("THESEUS_SKIP_PROG").ok())
+            && v.split(',').any(|p| p == format!("{:x}", d.vertex & 0xf_ffff_ffff))
         {
             return;
         }
@@ -2255,12 +2281,17 @@ impl Renderer {
             depth: if has(vk::ImageAspectFlags::DEPTH) { depth.unwrap().1 } else { vk::Format::UNDEFINED },
             stencil: if has(vk::ImageAspectFlags::STENCIL) { depth.unwrap().1 } else { vk::Format::UNDEFINED },
         };
+        static NO_BLEND: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let no_blend = NO_BLEND
+            .get_or_init(|| std::env::var("THESEUS_NO_BLEND").ok())
+            .as_ref()
+            .is_some_and(|v| *v == format!("{:x}", d.vertex & 0xf_ffff_ffff));
         let blends: Vec<_> = colors
             .iter()
             .enumerate()
             .map(|(i, c)| {
                 let mut b = pipeline::blend_attachment(r, i);
-                if std::env::var("THESEUS_NO_BLEND").is_ok_and(|v| v == format!("{:x}", d.vertex & 0xf_ffff_ffff)) {
+                if no_blend {
                     b = b.blend_enable(false);
                 }
                 // Integer formats do not blend.
@@ -2517,19 +2548,21 @@ impl Renderer {
             }
         }
         // THESEUS_DUMP_AREA=<width>x<height> keeps only the draws of that area.
-        let only = std::env::var("THESEUS_DUMP_AREA").map_or(true, |v| v == format!("{}x{}", area.0, area.1))
-            && std::env::var("THESEUS_DUMP_TARGET").map_or(true, |v| {
-                d.colors.iter().flatten().any(|c| v.split(',').any(|t| t == format!("{:x}", c.va & 0xf_ffff_ffff)))
-            })
-            && std::env::var("THESEUS_DUMP_PROG")
-                .map_or(true, |v| v.split(',').any(|p| p == format!("{:x}", d.vertex & 0xf_ffff_ffff)));
+        let only = || {
+            std::env::var("THESEUS_DUMP_AREA").map_or(true, |v| v == format!("{}x{}", area.0, area.1))
+                && std::env::var("THESEUS_DUMP_TARGET").map_or(true, |v| {
+                    d.colors.iter().flatten().any(|c| v.split(',').any(|t| t == format!("{:x}", c.va & 0xf_ffff_ffff)))
+                })
+                && std::env::var("THESEUS_DUMP_PROG")
+                    .map_or(true, |v| v.split(',').any(|p| p == format!("{:x}", d.vertex & 0xf_ffff_ffff)))
+        };
         if let Some((dir, range)) = self.dump.clone()
             && self
                 .dump_secs
                 .as_ref()
                 .map_or(range.contains(&self.draws), |r| r.contains(&self.started.elapsed().as_secs()))
                 | crate::DUMP_ON.load(std::sync::atomic::Ordering::Relaxed)
-            && only
+            && only()
         {
             // THESEUS_DUMP_LIMIT=<n> stops after n draws.
             static DUMPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

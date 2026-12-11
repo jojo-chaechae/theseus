@@ -13,6 +13,8 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   and memory regions, and stubs for the services the game asks for. Debug aids: `THESEUS_DUMP_STATS`,
   `THESEUS_DUMP_TARGET`, `THESEUS_DUMP_LIMIT`, `THESEUS_DUMP_SPIRV`, `THESEUS_LIST_DRAWS`,
   `THESEUS_LIST_TEX`, `THESEUS_LIST_SAMPLERS`, `THESEUS_SKIP_PROG`, `THESEUS_NO_BLEND`.
+- `switch1` looks up a known shader program by comparing its code in guest memory instead of rescanning
+  it for its end at every draw, and reads its debug environment variables once.
 - `switch1` renders Tears of the Kingdom about 30% faster: textures are re-hashed once per guest
   submission (and less often when unchanged) instead of at every host submission, the hash is
   vectorized, the stale-copy bookkeeping no longer scans every texture and upload on each write, a
