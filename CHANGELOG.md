@@ -4,6 +4,13 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` samples the whole mip chain of a texture a draw renders into. Breath of the Wild builds
+  its bloom by rendering each level of one texture from another and picks the level a pass reads
+  with the sampler's LOD range; the view used to stop below the level being drawn, so the upsample
+  passes (reading level 4 into 3, 3 into 2, 2 into 1) were clamped to the level above the one they
+  draw and added that larger, sharper image instead of the blurred smaller one. Fireflies, orbs and the Sheikah terminal got cyan halos offset from
+  their cores and hard rings; the bloom is soft and centred now, handheld and docked. The drawn
+  level is copied in as it was before the draw. The draw list shows the viewport.
 - `switch1` can run the game in docked mode: `THESEUS_DOCKED=1` makes `am`, `apm` and `vi` report
   docked mode and a 1920x1080 display. Breath of the Wild renders at 1600x900 then, and the stepped
   outlines around fireflies, glowing orbs and the Sheikah terminal runes that the 1280x720 handheld

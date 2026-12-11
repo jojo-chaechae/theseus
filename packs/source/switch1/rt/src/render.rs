@@ -1617,8 +1617,6 @@ impl Renderer {
         // rendered not in guest memory yet, is copied into the texture's image below; the rest are
         // written back first.
         let mut overlay = vec![];
-        // The lowest level (of layer 0) a target the draw renders to lies at.
-        let mut cap = u32::MAX;
         let over: Vec<usize> =
             self.targets.values().filter(|t| t.host < host + size && host < t.host + t.size).map(|t| t.host).collect();
         if !over.is_empty() {
@@ -1628,26 +1626,6 @@ impl Renderer {
             let plain = f.astc.is_none() && !f.z24s8 && tic.kind != Kind::D3;
             for h in over {
                 let t = &self.targets[&h];
-                if self.drawing.contains(&h) {
-                    if env_flag!("THESEUS_LIST_TEX")
-                        && (self.dump.as_ref().is_some_and(|(_, r)| r.contains(&self.draws))
-                            || self.dump_secs.as_ref().is_some_and(|r| r.contains(&self.started.elapsed().as_secs())))
-                    {
-                        eprintln!(
-                            "[tex]   drawing to {h:#x} ({}x{}) over texture {host:#x}, levels at {:x?}",
-                            t.surface.width,
-                            t.surface.height,
-                            list.iter().map(|l| (host + l.offset, l.width, l.height)).collect::<Vec<_>>()
-                        );
-                    }
-                    if let Some(i) = list.iter().position(|l| host + l.offset == t.host) {
-                        cap = cap.min((i as u32 % tic.levels).saturating_sub(1));
-                    }
-                    continue;
-                }
-                if !t.newer {
-                    continue;
-                }
                 let s = t.surface;
                 let at = plain
                     .then(|| {
@@ -1669,8 +1647,28 @@ impl Renderer {
                         })
                     })
                     .flatten();
+                if self.drawing.contains(&h) {
+                    if env_flag!("THESEUS_LIST_TEX")
+                        && (self.dump.as_ref().is_some_and(|(_, r)| r.contains(&self.draws))
+                            || self.dump_secs.as_ref().is_some_and(|r| r.contains(&self.started.elapsed().as_secs())))
+                    {
+                        eprintln!(
+                            "[tex]   drawing to {h:#x} ({}x{}) over texture {host:#x}, levels at {:x?}",
+                            t.surface.width,
+                            t.surface.height,
+                            list.iter().map(|l| (host + l.offset, l.width, l.height)).collect::<Vec<_>>()
+                        );
+                    }
+                    if let Some(i) = at {
+                        overlay.push((i, h, true));
+                    }
+                    continue;
+                }
+                if !t.newer {
+                    continue;
+                }
                 match at {
-                    Some(i) => overlay.push((i, h)),
+                    Some(i) => overlay.push((i, h, false)),
                     None => {
                         if env_flag!("THESEUS_TRACE_FLUSH") {
                             eprintln!(
@@ -1749,9 +1747,12 @@ impl Renderer {
             }
             (t.hash, t.checked) = (h, epoch);
         }
-        // A level the draw renders to is not sampled (the game builds a mip chain by rendering to
-        // each level from the one before): the view stops below the lowest.
-        for (i, h) in overlay {
+        // A level the draw renders to stays in the view, with what it held before the draw (as the
+        // hardware reads it): the game builds a mip chain by rendering each level from another and
+        // picks the level it reads with the sampler's LOD range (bloom: 1..1 to 4..4, the upsample
+        // passes read the level below the one they draw), which a view cut short of the drawn level
+        // would clamp to the wrong one. That copy is not kept as current: the draw changes it.
+        for (i, h, drawn) in overlay {
             let t = &self.targets[&h];
             if !t.newer {
                 continue;
@@ -1770,7 +1771,7 @@ impl Renderer {
                     self.textures[tw].copied.get(&i)
                 );
             }
-            if self.textures[tw].copied.get(&i) == Some(&(h, version)) {
+            if !drawn && self.textures[tw].copied.get(&i) == Some(&(h, version)) {
                 continue;
             }
             self.barrier();
@@ -1786,7 +1787,11 @@ impl Renderer {
                 )
                 .extent(vk::Extent3D { width: w, height: hh, depth: 1 });
             let t = self.textures.get_mut(tw).unwrap();
-            t.copied.insert(i, (h, version));
+            if drawn {
+                t.copied.remove(&i);
+            } else {
+                t.copied.insert(i, (h, version));
+            }
             // SAFETY: recording, outside rendering; both images are in GENERAL.
             unsafe {
                 self.gpu.device.cmd_copy_image(
@@ -1805,10 +1810,7 @@ impl Renderer {
             format: f.vk,
             swizzle: textures::swizzle(tic, f.z24s8),
             aspect: vk::ImageAspectFlags::COLOR,
-            levels: {
-                let (first, count) = levels(tic.levels);
-                (first, count.min((cap.saturating_add(1)).saturating_sub(first).max(1)))
-            },
+            levels: levels(tic.levels),
             layers: view_layers,
         };
         t.image.view_of(&v).unwrap_or_else(|e| fatal(e))
@@ -2507,7 +2509,7 @@ impl Renderer {
             && self.dump_secs.as_ref().is_some_and(|r| r.contains(&self.started.elapsed().as_secs()))
         {
             eprintln!(
-                "[list] {} {}x{} v{:x} f{:x} colors {:x?} {topology:?} n{count} x{} z{} s{} zc{:#x} zw{} blend {:?} mask {:?} sc {:?} zeta {:x?} zr {:?} bias {}",
+                "[list] {} {}x{} v{:x} f{:x} colors {:x?} {topology:?} n{count} x{} z{} s{} zc{:#x} zw{} blend {:?} mask {:?} sc {:?} vp {:?} zeta {:x?} zr {:?} bias {}",
                 self.draws,
                 area.0,
                 area.1,
@@ -2526,6 +2528,7 @@ impl Renderer {
                 )),
                 blends.iter().map(|b| b.color_write_mask.as_raw()).collect::<Vec<_>>(),
                 (scissor.offset.x, scissor.offset.y, scissor.extent.width, scissor.extent.height),
+                (viewport.x, viewport.y, viewport.width, viewport.height),
                 d.depth.as_ref().map(|z| (z.va & 0xf_ffff_ffff, z.format)),
                 (viewport.min_depth, viewport.max_depth),
                 bias_enable

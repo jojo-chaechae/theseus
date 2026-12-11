@@ -276,10 +276,10 @@ AnyPS5's `TechnicalDebt.md`.
   target (the color lookup tables Tears of the Kingdom bakes while it loads) still writes back to
   guest memory and uploads the texture again at each use, about a frame per second there.
   `THESEUS_SKIP_SMALL_TARGETS=1` drops the draws into targets of at most 256 pixels. [perf]
-- A texture sampled while a draw renders to one of its levels is viewed only below the lowest such
-  level (a mip chain rendered level by level, where the hardware's implicit level would be the
-  one being written); a draw that writes a level and reads a higher one, or a layer of the
-  texture, is not handled. [correctness]
+- A texture sampled while a draw renders to one of its levels holds that level as it was before
+  the draw (copied in from the target); a draw that reads back what it writes itself (texel
+  feedback) does not see its own output, and a drawn level of a layered, 3D, ASTC or Z24S8
+  texture is not copied in, so the draw reads it as last uploaded or copied. [correctness]
 - Rendering is serialized with the GPU: guest reads of memory the GPU wrote (compute outputs read
   as constant buffers or storage by later launches, targets read as textures or written back
   when their memory is reused) wait for all recorded work (`settle`, `finish`), so the CPU's
