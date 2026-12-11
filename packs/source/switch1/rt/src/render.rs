@@ -2524,7 +2524,7 @@ impl Renderer {
                     b.src_color_blend_factor.as_raw(),
                     b.dst_color_blend_factor.as_raw()
                 )),
-                blends.first().map(|b| b.color_write_mask.as_raw()),
+                blends.iter().map(|b| b.color_write_mask.as_raw()).collect::<Vec<_>>(),
                 (scissor.offset.x, scissor.offset.y, scissor.extent.width, scissor.extent.height),
                 d.depth.as_ref().map(|z| (z.va & 0xf_ffff_ffff, z.format)),
                 (viewport.min_depth, viewport.max_depth),
@@ -2585,12 +2585,26 @@ impl Renderer {
                 std::env::var("THESEUS_DUMP_LIMIT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(u64::MAX);
             // THESEUS_DUMP_STEP=<n> writes every nth draw only.
             let step = std::env::var("THESEUS_DUMP_STEP").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).max(1);
-            let n = DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let skip = n >= limit || !n.is_multiple_of(step);
+            // THESEUS_DUMP_FIRST=1 writes only the first draw of each vertex program.
+            static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+            let first = !env_flag!("THESEUS_DUMP_FIRST") || {
+                let mut seen = SEEN.lock().unwrap();
+                let new = !seen.contains(&d.vertex);
+                if new {
+                    seen.push(d.vertex);
+                }
+                new
+            };
+            let n = if first { DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) } else { u64::MAX };
+            let skip = n >= limit || !n.is_multiple_of(step) || !first;
+            let targets = std::env::var("THESEUS_DUMP_TARGET").ok();
             for (i, s) in d.colors.iter().enumerate().filter(|_| !skip) {
-                if let Some(s) = s {
+                // With THESEUS_DUMP_TARGET set, only those of the draw's targets are written.
+                if let Some(s) = s.filter(|s| {
+                    targets.as_ref().is_none_or(|v| v.split(',').any(|t| t == format!("{:x}", s.va & 0xf_ffff_ffff)))
+                }) {
                     self.write_out(
-                        s,
+                        &s,
                         &dir.join(format!("draw-{:06}-{i}-{:x}-v{:x}.png", self.draws, s.va, d.vertex & 0xf_ffff_ffff)),
                     );
                 }

@@ -20,7 +20,7 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   over the whole frame, so the Shrine of Resurrection showed an outdoor sky over its top half. A
   test-off draw that does not export depth leaves the buffer alone: the linear depth pass samples
   the depth buffer it is bound to, and flattening it hid the scene (and Link) behind the sky
-  whenever the camera put geometry in view. More debug aids: `THESEUS_DUMP_DEPTH`, `THESEUS_DUMP_CBUF`, single-channel float targets in dumps.
+  whenever the camera put geometry in view. More debug aids: `THESEUS_DUMP_DEPTH`, `THESEUS_DUMP_CBUF`, single-channel float targets in dumps, `THESEUS_DUMP_FIRST`; `THESEUS_DUMP_TARGET` also picks which attachments are written.
 - `switch1` boots The Legend of Zelda: Breath of the Wild through its opening cutscene (the Shrine
   of Resurrection). A pass that renders a mip chain into the levels of the texture it samples no
   longer reads the level it writes (the bloom and depth-of-field chain turned the frame yellow with
