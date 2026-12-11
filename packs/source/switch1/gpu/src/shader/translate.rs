@@ -1325,12 +1325,15 @@ impl<'o> T<'o> {
             D1 => 0,
             D2 | D2Array => 1,
             D3 => 2,
-            Cube => 3,
+            Cube | CubeArray => 3,
         };
         if tex.kind == D1 {
             self.m.capability(43); // Sampled1D
         }
-        let ty = self.m.sampled_image(dim, tex.depth, tex.kind == D2Array);
+        if tex.kind == CubeArray {
+            self.m.capability(34); // ImageCubeArray
+        }
+        let ty = self.m.sampled_image(dim, tex.depth, matches!(tex.kind, D2Array | CubeArray));
         let binding = CBUFS + self.textures.len() as u32;
         let set = self.opts.descriptor_set;
         let v = self.m.global(SC_UNIFORM_CONSTANT, ty);
@@ -1362,6 +1365,7 @@ impl<'o> T<'o> {
                     3 => D2Array,
                     4 => D3,
                     6 => Cube,
+                    7 => CubeArray,
                     _ => return None,
                 },
                 bit(insn, 50),
@@ -1373,12 +1377,14 @@ impl<'o> T<'o> {
     /// Samples a texture of the constant buffer handle at byte offset `handle`: the float
     /// coordinates (array layer last), an explicit level (`None` is implicit) and a reference
     /// value for depth textures.
+    #[allow(clippy::too_many_arguments)]
     fn sample_texture(
         &mut self,
         (cbuf, handle, or): (u32, u32, Option<(u32, u32)>),
         kind: TextureKind,
         cs: Vec<Id>,
         lod: Option<Id>,
+        bias: Option<Id>,
         dref: Option<Id>,
         offset: Option<[i32; 3]>,
     ) -> Result<Id, String> {
@@ -1390,9 +1396,9 @@ impl<'o> T<'o> {
                 D1 => 0,
                 D2 | D2Array => 1,
                 D3 => 2,
-                Cube => 3,
+                Cube | CubeArray => 3,
             };
-            self.m.sampled_image(dim, depth, kind == D2Array)
+            self.m.sampled_image(dim, depth, matches!(kind, D2Array | CubeArray))
         };
         let si = self.m.op(OP_LOAD, si_ty, &[var]);
         let coord = if cs.len() == 1 {
@@ -1411,6 +1417,11 @@ impl<'o> T<'o> {
             ops.push(d);
         }
         let (mut mask, mut extra) = (0, vec![]);
+        // A bias adjusts an implicit level, which only fragment shaders have.
+        if let (Some(b), None) = (bias, lod) {
+            mask |= IMAGE_OPERANDS_BIAS;
+            extra.push(b);
+        }
         if let Some(l) = lod {
             mask |= IMAGE_OPERANDS_LOD;
             extra.push(l);
@@ -1420,7 +1431,7 @@ impl<'o> T<'o> {
                 D1 => 1,
                 D2 | D2Array => 2,
                 D3 => 3,
-                Cube => return Err(self.err("a texel offset on a cube texture")),
+                Cube | CubeArray => return Err(self.err("a texel offset on a cube texture")),
             };
             let comps: Vec<Id> = o[..n].iter().map(|&v| self.cu(v as u32)).collect();
             let c = if n == 1 {
@@ -1460,18 +1471,18 @@ impl<'o> T<'o> {
             D1 => 0,
             D2 | D2Array => 1,
             D3 => 2,
-            Cube => 3,
+            Cube | CubeArray => 3,
         };
         self.m.capability(50); // ImageQuery
-        let si_ty = self.m.sampled_image(dim, tex.depth, tex.kind == D2Array);
-        let img_ty = self.m.image(dim, tex.depth, tex.kind == D2Array);
+        let si_ty = self.m.sampled_image(dim, tex.depth, matches!(tex.kind, D2Array | CubeArray));
+        let img_ty = self.m.image(dim, tex.depth, matches!(tex.kind, D2Array | CubeArray));
         let si = self.m.op(OP_LOAD, si_ty, &[var]);
         let img = self.m.op(OP_IMAGE, img_ty, &[si]);
         let u = self.u;
         let n = match tex.kind {
             D1 => 1,
             D2 | Cube => 2,
-            D2Array | D3 => 3,
+            D2Array | D3 | CubeArray => 3,
         };
         let size = if mask & 7 != 0 {
             let lod = self.x(ra);
@@ -1562,8 +1573,8 @@ impl<'o> T<'o> {
             rb += 1;
         }
         let (dc, sparse) = (bit(insn, 50), bits(insn, 51, 3));
-        if lc || sparse != PT || !matches!(blod, 0 | 1 | 3) {
-            return Err(self.err("TEX with LOD clamp, bias, a sparse predicate or a level adjustment"));
+        if lc || sparse != PT || !matches!(blod, 0..=3) {
+            return Err(self.err("TEX with LOD clamp, a sparse predicate or a level adjustment"));
         }
         let (kind, mut coords) = match bits(insn, 28, 3) {
             0 => (D1, vec![ra]),
@@ -1571,12 +1582,19 @@ impl<'o> T<'o> {
             3 => (D2Array, vec![ra + 1, ra + 2]),
             4 => (D3, vec![ra, ra + 1, ra + 2]),
             6 => (Cube, vec![ra, ra + 1, ra + 2]),
+            7 => (CubeArray, vec![ra + 1, ra + 2, ra + 3]),
             t => return Err(self.err(format!("TEX texture type {t}"))),
         };
         let mut meta = rb;
+        let mut bias = None;
         let lod = match blod {
             0 => None,
             1 => Some(self.cf(0.0)),
+            2 => {
+                meta += 1;
+                bias = Some(self.fx(meta - 1));
+                None
+            }
             _ => {
                 meta += 1;
                 Some(self.fx(meta - 1))
@@ -1595,12 +1613,12 @@ impl<'o> T<'o> {
         };
         let dref = if dc { Some(self.fx(meta)) } else { None };
         let mut cs: Vec<Id> = coords.drain(..).map(|r| self.fx(r)).collect();
-        if kind == D2Array {
+        if matches!(kind, D2Array | CubeArray) {
             let (layer, zero, n) = (self.x(ra), self.cu(0), self.cu(16));
             let layer = self.m.op(OP_BIT_FIELD_U_EXTRACT, self.u, &[layer, zero, n]);
             cs.push(self.m.op(OP_CONVERT_U_TO_F, self.f, &[layer]));
         }
-        let sample = self.sample_texture((cbuf, handle, or), kind, cs, lod, dref, offset)?;
+        let sample = self.sample_texture((cbuf, handle, or), kind, cs, lod, bias, dref, offset)?;
         let mut d = dest;
         for c in 0..4 {
             if mask >> c & 1 != 0 {
@@ -1659,7 +1677,7 @@ impl<'o> T<'o> {
         };
         let dref = dref.map(|d| self.fx(d));
         let depth = dref.is_some();
-        let sample = self.sample_texture((TEXTURE_CBUF, handle, None), kind, cs, lod, dref, None)?;
+        let sample = self.sample_texture((TEXTURE_CBUF, handle, None), kind, cs, lod, None, dref, None)?;
         let comps: u32 = if dest_b == RZ {
             *[1, 2, 4, 8, 3, 9, 10, 12].get(swizzle as usize).ok_or_else(|| self.err("TEXS swizzle"))?
         } else {
@@ -1738,12 +1756,12 @@ impl<'o> T<'o> {
             D1 => (0, 0),
             D2 | D2Array => (1, 0),
             D3 => (2, 0),
-            Cube => return Err(self.err("TLDS of a cube texture")),
+            Cube | CubeArray => return Err(self.err("TLDS of a cube texture")),
         };
         let _ = depth;
         let var = self.texture_var(Texture { cbuf: TEXTURE_CBUF, handle_offset: handle, or: None, kind, depth: false });
-        let si_ty = self.m.sampled_image(dim, false, kind == D2Array);
-        let img_ty = self.m.image(dim, false, kind == D2Array);
+        let si_ty = self.m.sampled_image(dim, false, matches!(kind, D2Array | CubeArray));
+        let img_ty = self.m.image(dim, false, matches!(kind, D2Array | CubeArray));
         let si = self.m.op(OP_LOAD, si_ty, &[var]);
         let img = self.m.op(OP_IMAGE, img_ty, &[si]);
         let coord = if cs.len() == 1 {
@@ -1814,10 +1832,10 @@ impl<'o> T<'o> {
             D1 => 0,
             D2 | D2Array => 1,
             D3 => 2,
-            Cube => 3,
+            Cube | CubeArray => 3,
         };
         self.m.capability(50); // ImageQuery
-        let si_ty = self.m.sampled_image(dim, false, kind == D2Array);
+        let si_ty = self.m.sampled_image(dim, false, matches!(kind, D2Array | CubeArray));
         let si = self.m.op(OP_LOAD, si_ty, &[var]);
         let coord = if cs.len() == 1 {
             cs[0]
@@ -1892,7 +1910,7 @@ impl<'o> T<'o> {
         }
         let var = self.texture_var(Texture { cbuf, handle_offset: handle, or, kind, depth: dc });
         let dim = if kind == Cube { 3 } else { 1 };
-        let si_ty = self.m.sampled_image(dim, dc, kind == D2Array);
+        let si_ty = self.m.sampled_image(dim, dc, matches!(kind, D2Array | CubeArray));
         let si = self.m.op(OP_LOAD, si_ty, &[var]);
         let ty = self.m.vec(self.f, cs.len() as u32);
         let coord = self.m.op(OP_COMPOSITE_CONSTRUCT, ty, &cs);

@@ -147,6 +147,7 @@ typedef struct {
     uint64_t frames;
     KObj *event;
     uint32_t time_limit;
+    uint32_t voice_drop; // the float's bits
 } Renderer;
 
 static uint32_t rd32(const uint8_t *p) {
@@ -1017,6 +1018,12 @@ static void renderer_handle(SObj *self, Req *rq) {
     case 9: // GetRenderingTimeLimit
         out_u32(rq, r->time_limit);
         return;
+    case 12: // SetVoiceDropParameter(float)
+        r->voice_drop = in_u32(rq, 0);
+        return;
+    case 13: // GetVoiceDropParameter
+        out_u32(rq, r->voice_drop);
+        return;
     }
     unknown_cmd(self, rq);
 }
@@ -1136,6 +1143,7 @@ static void manager_handle(SObj *self, Req *r) {
         ren->revision = w[12];
         ren->pools = ren->effects + ren->voices * WAVE_BUFFERS;
         ren->time_limit = 100;
+        ren->voice_drop = 0x3f800000; // 1.0f
         ren->trace = getenv("THESEUS_TRACE_AUDIO") != NULL;
         if (!ren->sample_rate || !ren->sample_count) rt_fatal("switch1: audren: sample rate %u, count %u", w[0], w[1]);
         if (p[0x23]) rt_fatal("switch1: audren: manual execution mode is not implemented");

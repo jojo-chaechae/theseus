@@ -131,6 +131,14 @@ that to draws using those program offsets, `THESEUS_DUMP_BLITS=1` writes 2D blit
 `THESEUS_SKIP_SMALL_TARGETS=1` skips draws into color targets of at most 256 pixels (the slices of 3D
 lookup textures, see docs/dev/debt.md). `THESEUS_TRACE_FLUSH=1` prints each target written back to
 guest memory.
+More: `THESEUS_DUMP_LIMIT=<n>` stops dumping after n draws, `THESEUS_DUMP_TARGET=<hex[,hex...]>` limits it to
+draws rendering to those target addresses, `THESEUS_DUMP_STATS=1` prints per-channel statistics (raw values
+of float targets) instead of writing images, `THESEUS_DUMP_SPIRV=<dir>` writes the SPIR-V of each translated
+shader, `THESEUS_LIST_DRAWS=1` and `THESEUS_LIST_TEX=1` (with `THESEUS_DUMP_SECS`) list each draw, its
+targets, programs, constant buffer 3 and sampled textures, `THESEUS_LIST_SAMPLERS=1` the samplers made,
+`THESEUS_LIST_CLEARS=1` clears, `THESEUS_SKIP_PROG=<hex[,hex...]>` and `THESEUS_SKIP_COMPUTE=1` skip draws or
+dispatches, `THESEUS_NO_BLEND=<vertex program hex>` draws with a program without blending,
+`THESEUS_TRACE_PRESENT=1` prints each frame presented.
 A vertex shader's position output starts as (0, 0, 0, 1), as on the hardware: the full-screen
 passes only store x and y.
 

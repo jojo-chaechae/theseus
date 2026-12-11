@@ -358,11 +358,20 @@ static struct {
     struct Mapping {
         uint64_t va, cpu, size;
         int fixed, big;
-    } maps[4096];
-    int nmaps;
+    } *maps;
+    int nmaps, cmaps;
     GpuMap *gmmu;
     int ngmmu, cgmmu;
 } as;
+
+static void map_push(struct Mapping m) {
+    if (as.nmaps == as.cmaps) {
+        as.cmaps = as.cmaps ? as.cmaps * 2 : 4096;
+        as.maps = realloc(as.maps, (size_t)as.cmaps * sizeof *as.maps);
+        if (!as.maps) rt_fatal("switch1: nvdrv: out of memory for GPU mappings");
+    }
+    as.maps[as.nmaps++] = m;
+}
 
 static void ranges_insert(GpuMap **arr, int *n, int *cap, int at, GpuMap m) {
     if (*n == *cap) {
@@ -555,14 +564,12 @@ static uint32_t as_ioctl(uint32_t group, uint32_t nr, uint8_t *a, uint32_t size,
         uint64_t cpu = h->addr + buf_off, bytes = map_size ? map_size : h->orig_size;
         int big = (h->align & (as.big_page - 1)) == 0;
         if (flags & 1) {
-            if (as.nmaps == 4096) rt_fatal("switch1: nvdrv: too many GPU mappings");
-            as.maps[as.nmaps++] = (struct Mapping){va, cpu, bytes, 1, big};
+            map_push((struct Mapping){va, cpu, bytes, 1, big});
             gmmu_map(va, cpu, bytes);
         } else {
             uint64_t page = big ? as.big_page : 0x1000, aligned = (bytes + page - 1) & ~(page - 1);
             if (!(va = va_alloc(big, aligned, page))) return NV_INSUFFICIENT_MEMORY;
-            if (as.nmaps == 4096) rt_fatal("switch1: nvdrv: too many GPU mappings");
-            as.maps[as.nmaps++] = (struct Mapping){va, cpu, aligned, 0, big};
+            map_push((struct Mapping){va, cpu, aligned, 0, big});
             gmmu_map(va, cpu, aligned);
             memcpy(a + 32, &va, 8);
         }

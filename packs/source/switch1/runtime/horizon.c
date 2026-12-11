@@ -71,18 +71,25 @@ typedef struct {
     uint32_t state, attr, perm;
 } Region;
 
-static Region regions[4096];
-static int nregions;
+static Region *regions;
+static int nregions, regions_cap;
 static pthread_mutex_t mem_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t heap_size;
 
-#define MAX_REGIONS 4096
 #define ATTR_LOCKED 1
 #define ATTR_PHYS 0x80000000u
 
 // Sets [addr, addr + size) to one region (MS_FREE: none), splitting what it overlaps.
 static void region_set(uint64_t addr, uint64_t size, uint32_t state, uint32_t attr, uint32_t perm) {
-    static Region tmp[MAX_REGIONS];
+    static Region *tmp;
+    static int tmp_cap;
+    // Every input region can split in two, plus the new one.
+    int need = nregions * 2 + 2;
+    if (need > tmp_cap) {
+        tmp_cap = need * 2;
+        tmp = realloc(tmp, (size_t)tmp_cap * sizeof(Region));
+        if (!tmp) rt_fatal("switch1: out of memory");
+    }
     int n = 0;
     uint64_t end = addr + size;
     for (int i = 0; i < nregions; i++) {
@@ -94,7 +101,6 @@ static void region_set(uint64_t addr, uint64_t size, uint32_t state, uint32_t at
         }
         if (r.addr < addr) tmp[n++] = (Region){r.addr, addr - r.addr, r.state, r.attr, r.perm};
         if (rend > end) tmp[n++] = (Region){end, rend - end, r.state, r.attr, r.perm};
-        if (n > MAX_REGIONS - 2) rt_fatal("switch1: too many memory regions");
     }
     if (state != MS_FREE) tmp[n++] = (Region){addr, size, state, attr, perm};
     for (int i = 1; i < n; i++)
@@ -113,6 +119,11 @@ static void region_set(uint64_t addr, uint64_t size, uint32_t state, uint32_t at
             p->size += tmp[i].size;
         else
             tmp[m++] = tmp[i];
+    }
+    if (m > regions_cap) {
+        regions_cap = m * 2;
+        regions = realloc(regions, (size_t)regions_cap * sizeof(Region));
+        if (!regions) rt_fatal("switch1: out of memory");
     }
     memcpy(regions, tmp, (size_t)m * sizeof(Region));
     nregions = m;
@@ -553,8 +564,13 @@ void plat_svc(ThCtx *c, uint32_t imm) {
     if (trace && imm != 0x21 && imm != 0x18 && imm != 0x1a && imm != 0x1b && imm != 0x1c && imm != 0x1d && imm != 0x0b && imm != 0x1e) {
         uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], a3 = c->x[3];
         svc_dispatch(c, imm);
-        fprintf(stderr, "[svc] %#x(%#llx, %#llx, %#llx, %#llx) -> %#llx\n", imm, (unsigned long long)a0, (unsigned long long)a1,
-                (unsigned long long)a2, (unsigned long long)a3, (unsigned long long)c->x[0]);
+        fprintf(stderr, "[svc] %#x(%#llx, %#llx, %#llx, %#llx) -> %#llx, %#llx\n", imm, (unsigned long long)a0,
+                (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3, (unsigned long long)c->x[0],
+                (unsigned long long)c->x[1]);
+    } else if (trace && imm == 0x18 && (int64_t)c->x[3] < 0 && c->x[2] > 0 && c->x[2] <= 0x40) {
+        // An unbounded wait is where a stalled title is usually stuck: show what it waits on.
+        fprintf(stderr, "[svc] wait on %#x (+%d more), no timeout\n", *(const uint32_t *)c->x[1], (int)c->x[2] - 1);
+        svc_dispatch(c, imm);
     } else {
         svc_dispatch(c, imm);
     }

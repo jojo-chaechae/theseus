@@ -163,7 +163,8 @@ fn address_mode(gpu: &Gpu, wrap: u32, filter: u32) -> Result<vk::SamplerAddressM
 }
 
 /// A sampler's create info from its entry.
-pub fn sampler(gpu: &Gpu, s: &Tsc) -> Result<vk::SamplerCreateInfo<'static>, String> {
+/// The border colour too if it is none of the three Vulkan has built in.
+pub fn sampler(gpu: &Gpu, s: &Tsc) -> Result<(vk::SamplerCreateInfo<'static>, Option<[f32; 4]>), String> {
     let filter = |f| match f {
         1 => Ok(vk::Filter::NEAREST),
         2 => Ok(vk::Filter::LINEAR),
@@ -173,12 +174,17 @@ pub fn sampler(gpu: &Gpu, s: &Tsc) -> Result<vk::SamplerCreateInfo<'static>, Str
         return Err(format!("sampler reduction {}", s.reduction));
     }
     let modes: Vec<_> = s.wrap.iter().map(|&w| address_mode(gpu, w, s.min)).collect::<Result<_, _>>()?;
+    let mut custom = None;
     let border = if modes.contains(&vk::SamplerAddressMode::CLAMP_TO_BORDER) {
         match s.border {
             [0.0, 0.0, 0.0, 0.0] => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
             [0.0, 0.0, 0.0, 1.0] => vk::BorderColor::FLOAT_OPAQUE_BLACK,
             [1.0, 1.0, 1.0, 1.0] => vk::BorderColor::FLOAT_OPAQUE_WHITE,
-            b => return Err(format!("border color {b:?}")),
+            b if gpu.custom_border_color => {
+                custom = Some(b);
+                vk::BorderColor::FLOAT_CUSTOM_EXT
+            }
+            b => return Err(format!("border color {b:?} on {}", gpu.name)),
         }
     } else {
         vk::BorderColor::FLOAT_TRANSPARENT_BLACK
@@ -191,6 +197,12 @@ pub fn sampler(gpu: &Gpu, s: &Tsc) -> Result<vk::SamplerCreateInfo<'static>, Str
         m => return Err(format!("mipmap filter {m}")),
     };
     let min_lod = if s.mip == 1 { 0.0 } else { s.min_lod };
+    if std::env::var_os("THESEUS_LIST_SAMPLERS").is_some() {
+        eprintln!(
+            "[sampler] mip {} lod {}..{} bias {} min {} mag {}",
+            s.mip, min_lod, max_lod, s.lod_bias, s.min, s.mag
+        );
+    }
     let aniso = (1u32 << s.anisotropy) as f32;
     let anisotropic = s.anisotropy > 0 && gpu.features.sampler_anisotropy != 0;
     let compare = [
@@ -203,7 +215,7 @@ pub fn sampler(gpu: &Gpu, s: &Tsc) -> Result<vk::SamplerCreateInfo<'static>, Str
         vk::CompareOp::GREATER_OR_EQUAL,
         vk::CompareOp::ALWAYS,
     ];
-    Ok(vk::SamplerCreateInfo::default()
+    let info = vk::SamplerCreateInfo::default()
         .mag_filter(filter(s.mag)?)
         .min_filter(filter(s.min)?)
         .mipmap_mode(mip)
@@ -217,5 +229,6 @@ pub fn sampler(gpu: &Gpu, s: &Tsc) -> Result<vk::SamplerCreateInfo<'static>, Str
         .compare_op(compare[s.compare.unwrap_or(0) as usize])
         .min_lod(min_lod)
         .max_lod(max_lod)
-        .border_color(border))
+        .border_color(border);
+    Ok((info, custom))
 }

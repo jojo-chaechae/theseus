@@ -281,6 +281,16 @@ static void hid_handle(SObj *self, Req *r) {
     case 123: // SetNpadJoyAssignmentModeSingle
     case 124: // SetNpadJoyAssignmentModeDual: a Pro Controller has no Joy-Con to assign
     case 1000: // SetNpadCommunicationMode
+    case 300:  // ActivateConsoleSixAxisSensor
+    case 301:  // StartConsoleSixAxisSensor
+    case 302:  // StopConsoleSixAxisSensor
+    case 303:  // ActivateSevenSixAxisSensor
+    case 304:  // StartSevenSixAxisSensor
+    case 305:  // StopSevenSixAxisSensor
+    case 306:  // InitializeSevenSixAxisSensor(two transfer memories): there is no sensor to feed
+    case 307:  // FinalizeSevenSixAxisSensor
+    case 308:  // SetSevenSixAxisSensorFusionStrength
+    case 310:  // ResetSevenSixAxisSensorTimestamp
         return;
     case 82: // IsSixAxisSensorAtRest
         out_u32(r, 1);

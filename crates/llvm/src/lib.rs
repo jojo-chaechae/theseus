@@ -55,6 +55,94 @@ fn fail_ord(o: Ord) -> &'static str {
     }
 }
 
+fn successors(t: &Term) -> Vec<usize> {
+    match t {
+        Term::Br(b) => vec![b.0 as usize],
+        Term::CondBr(_, a, b) => vec![a.0 as usize, b.0 as usize],
+        Term::Switch(_, cases) => cases.iter().map(|(_, b)| b.0 as usize).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether an instruction can change memory or hand control to code that can (calls, atomics,
+/// fences, supervisor calls), which keeps LLVM from reusing loads across it.
+fn writes_memory(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Store(..)
+            | Op::AtomicStore(..)
+            | Op::Rmw(..)
+            | Op::Cmpxchg(..)
+            | Op::Fence
+            | Op::Call(..)
+            | Op::CallIndirect(..)
+            | Op::Svc { .. }
+            | Op::SysWrite(..)
+    )
+}
+
+/// The blocks that belong to a loop with no store, call or atomic in it, found from the backward
+/// edges (to a block at a lower or equal guest address): a spin on a lock word, a flag another
+/// thread sets. Plain loads there must not be hoisted out of the loop. Loops that do write or call
+/// are left alone; LLVM has to reload across those.
+fn poll_blocks(f: &Function) -> Vec<bool> {
+    let n = f.blocks.len();
+    let mut poll = vec![false; n];
+    let succ: Vec<Vec<usize>> = f.blocks.iter().map(|b| successors(&b.term)).collect();
+    let mut pred: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b, ss) in succ.iter().enumerate() {
+        for &s in ss {
+            pred[s].push(b);
+        }
+    }
+    let has_load = |b: usize| f.blocks[b].insts.iter().any(|i| matches!(i.op, Op::Load(..)));
+    let pure = |b: usize| !f.blocks[b].insts.iter().any(|i| writes_memory(&i.op));
+    for b in 0..n {
+        for &h in &succ[b] {
+            if f.blocks[h].addr > f.blocks[b].addr {
+                continue;
+            }
+            // The loop: what reaches b without passing h, that h reaches without passing b's
+            // own loop back to h again.
+            let mut body = vec![false; n];
+            body[h] = true;
+            let mut stack = Vec::new();
+            if !body[b] {
+                body[b] = true;
+                stack.push(b);
+            }
+            while let Some(x) = stack.pop() {
+                for &p in &pred[x] {
+                    if !body[p] {
+                        body[p] = true;
+                        stack.push(p);
+                    }
+                }
+            }
+            let mut fwd = vec![false; n];
+            fwd[h] = true;
+            let mut stack = vec![h];
+            while let Some(x) = stack.pop() {
+                for &s in &succ[x] {
+                    if body[s] && !fwd[s] {
+                        fwd[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+            let members: Vec<usize> = (0..n).filter(|&i| body[i] && fwd[i]).collect();
+            if members.len() <= 16 && members.iter().all(|&i| pure(i)) {
+                for &i in &members {
+                    if has_load(i) {
+                        poll[i] = true;
+                    }
+                }
+            }
+        }
+    }
+    poll
+}
+
 /// Context fields: flags are bytes, everything else 8-byte aligned (the i128 monitor value too).
 fn ctx_align(ty: Ty) -> u32 {
     if ty == Ty::I1 { 1 } else { 8 }
@@ -221,6 +309,8 @@ struct FnEmit<'a> {
     locs: Vec<Loc>,
     sync: &'a SyncPolicy,
     tmp: u32,
+    /// The block being emitted is part of a loop that only reads memory (see [`poll_blocks`]).
+    poll: bool,
 }
 
 /// Which locations a sync point writes or reads.
@@ -234,7 +324,7 @@ enum Sync {
 
 impl<'a> FnEmit<'a> {
     fn new(m: &'a mut Module, f: &'a Function, sync: &'a SyncPolicy) -> Self {
-        FnEmit { m, f, locs: f.locs_used().into_iter().collect(), sync, tmp: 0 }
+        FnEmit { m, f, locs: f.locs_used().into_iter().collect(), sync, tmp: 0, poll: false }
     }
 
     fn synced(&self, at: Sync) -> Vec<Loc> {
@@ -484,8 +574,10 @@ impl<'a> FnEmit<'a> {
         }
         self.reload(Sync::All);
         self.line("br label %b0");
+        let poll = poll_blocks(f);
         for (i, b) in f.blocks.iter().enumerate() {
             writeln!(self.m.out, "b{i}:  ; {:#x}", b.addr).unwrap();
+            self.poll = poll[i];
             for inst in &b.insts {
                 self.inst(inst.dst, &inst.op);
             }
@@ -733,7 +825,10 @@ impl<'a> FnEmit<'a> {
                 let p = self.t();
                 let s = format!("{p} = inttoptr i64 {} to ptr", self.v(*a));
                 self.line(s);
-                self.line(format!("{d} = load {ty}, ptr {p}, align 1"));
+                // A load in a loop that never writes memory is a poll for another thread: LLVM
+                // would hoist it and spin forever on the first value.
+                let vol = if self.poll { "volatile " } else { "" };
+                self.line(format!("{d} = load {vol}{ty}, ptr {p}, align 1"));
             }
             Op::Store(a, v) => {
                 let ty = self.ty(*v);

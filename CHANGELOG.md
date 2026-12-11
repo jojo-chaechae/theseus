@@ -4,6 +4,15 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` boots The Legend of Zelda: Breath of the Wild through its opening cutscene (the Shrine
+  of Resurrection). A pass that renders a mip chain into the levels of the texture it samples no
+  longer reads the level it writes (the bloom and depth-of-field chain turned the frame yellow with
+  infinities), and a level narrower than its pitch-rounded target is matched. Added cube array
+  textures, texture sample bias, custom border colours, layered colour and depth targets and
+  clears, volatile polling loops in lifted code (the lifter hoisted the loads), growable nvdrv maps
+  and memory regions, and stubs for the services the game asks for. Debug aids: `THESEUS_DUMP_STATS`,
+  `THESEUS_DUMP_TARGET`, `THESEUS_DUMP_LIMIT`, `THESEUS_DUMP_SPIRV`, `THESEUS_LIST_DRAWS`,
+  `THESEUS_LIST_TEX`, `THESEUS_LIST_SAMPLERS`, `THESEUS_SKIP_PROG`, `THESEUS_NO_BLEND`.
 - `switch1` renders Tears of the Kingdom about 30% faster: textures are re-hashed once per guest
   submission (and less often when unchanged) instead of at every host submission, the hash is
   vectorized, the stale-copy bookkeeping no longer scans every texture and upload on each write, a

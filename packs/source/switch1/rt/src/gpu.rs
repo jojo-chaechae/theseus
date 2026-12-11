@@ -397,10 +397,15 @@ impl State {
 
     /// Render target `i` (0x200 + 0x10 i: address, width, height, format, tile mode), if it is
     /// one: RtControl's count (0x487) covers it and it has a format and an address.
-    fn color_target(&self, sub: usize, i: usize) -> Option<Surface> {
+    ///
+    /// A layer of an array target (`layer` more than the base layer the target is set to) is a
+    /// surface of its own: each lies a layer stride (word 7, in words) after the one before, and
+    /// textures read the array back through guest memory.
+    fn color_target(&self, sub: usize, i: usize, layer: u32) -> Option<Surface> {
         let r = &self.regs[sub];
         let rt = &r[0x200 + i * 0x10..];
         let (va, format, tile) = (va_of(rt[0], rt[1]), rt[4], rt[5]);
+        let va = va + ((rt[8] + layer) as u64) * ((rt[7] as u64) << 2);
         if i >= (r[0x487] & 0xf) as usize || format == 0 || va == 0 {
             return None;
         }
@@ -413,8 +418,8 @@ impl State {
         } else {
             (rt[2], Layout::Block(tile >> 4 & 0xf))
         };
-        if rt[6] & 0xffff > 1 || rt[8] != 0 {
-            fatal(format!("render target {i} has layers ({:#x}, base {}), which are not implemented", rt[6], rt[8]));
+        if rt[6] & 0xffff > 1 {
+            fatal(format!("render target {i} has layers ({:#x}), which are not implemented", rt[6]));
         }
         Some(Surface { va, width, height: rt[3], format, depth: false, layout })
     }
@@ -466,12 +471,15 @@ impl State {
 
     /// The depth buffer (Zeta 0x3f8: address, format, tile mode; size 0x48a), if ZetaEnable
     /// (0x54e) is set.
-    fn depth_target(&self, sub: usize) -> Option<Surface> {
+    /// Layer `layer` of an array depth buffer is a surface of its own, a layer stride (0x3fc, in
+    /// words) after the one before.
+    fn depth_target(&self, sub: usize, layer: u32) -> Option<Surface> {
         let r = &self.regs[sub];
         if r[0x54e] & 1 == 0 {
             return None;
         }
         let (va, format, tile) = (va_of(r[0x3f8], r[0x3f9]), r[0x3fa], r[0x3fb]);
+        let va = va + (layer as u64) * ((r[0x3fc] as u64) << 2);
         if tile >> 12 & 1 != 0 {
             fatal("a pitch-linear depth buffer is not implemented".into());
         }
@@ -490,18 +498,16 @@ impl State {
     /// ClearStencil (0x368). With ClearControl's (0x43e) bit 8, only scissor 0 (0x380) is cleared.
     fn clear(&mut self, sub: usize, v: u32) {
         let r = &self.regs[sub];
-        if v >> 10 & 0xffff != 0 {
-            fatal(format!("a clear of layer {} is not implemented", v >> 10 & 0xffff));
-        }
+        let layer = v >> 10 & 0xffff;
         let mut rect = [0, 0, u32::MAX, u32::MAX];
         if r[0x43e] >> 8 & 1 != 0 && r[0x380] & 1 != 0 {
             let (x0, x1, y0, y1) = (r[0x381] & 0xffff, r[0x381] >> 16, r[0x382] & 0xffff, r[0x382] >> 16);
             rect = [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)];
         }
         let channels = v >> 2 & 0xf;
-        let color = (channels != 0).then(|| self.color_target(sub, (v >> 6 & 0xf) as usize)).flatten();
-        let depth = (v & 3 != 0).then(|| self.depth_target(sub)).flatten();
-        if self.trace != 0 {
+        let color = (channels != 0).then(|| self.color_target(sub, (v >> 6 & 0xf) as usize, layer)).flatten();
+        let depth = (v & 3 != 0).then(|| self.depth_target(sub, layer)).flatten();
+        if self.trace != 0 || std::env::var_os("THESEUS_LIST_CLEARS").is_some() {
             let f = |i: usize| f32::from_bits(r[i]);
             eprintln!(
                 "[gpu] clear {v:#x}: {color:x?} {depth:x?} rect {rect:?} values {:?} {} {}",
@@ -556,8 +562,8 @@ impl State {
         }
         let draw = Draw {
             regs: r,
-            colors: (0..count).map(|i| self.color_target(sub, i)).collect(),
-            depth: self.depth_target(sub),
+            colors: (0..count).map(|i| self.color_target(sub, i, 0)).collect(),
+            depth: self.depth_target(sub, 0),
             vertex: base + r[0x811] as u64,
             fragment: (r[0x850] & 1 != 0).then(|| base + r[0x851] as u64),
             cbufs: [self.cbufs[0], self.cbufs[4]],

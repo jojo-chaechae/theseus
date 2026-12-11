@@ -210,6 +210,11 @@ pub unsafe extern "C" fn switch1_display_frame(
         fatal(format!("a frame queued with buffer transform {transform:#x} is not supported"));
     }
     let flip_v = transform == 2;
+    if std::env::var_os("THESEUS_TRACE_PRESENT").is_some() {
+        eprintln!("[present] {:#x} {width}x{height} pitch {pitch} layout {layout} crop {:?}", mem as usize, unsafe {
+            std::slice::from_raw_parts(crop, 4)
+        });
+    }
     if format != FORMAT_A8B8G8R8 {
         fatal(format!("frames in color format {format:#x} are not supported"));
     }

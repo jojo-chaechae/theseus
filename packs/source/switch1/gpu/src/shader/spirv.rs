@@ -198,6 +198,7 @@ pub const MODEL_GL_COMPUTE: u32 = 5;
 pub const MODE_LOCAL_SIZE: u32 = 17;
 pub const MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 pub const MODE_DEPTH_REPLACING: u32 = 12;
+pub const IMAGE_OPERANDS_BIAS: u32 = 1;
 pub const IMAGE_OPERANDS_LOD: u32 = 2;
 pub const IMAGE_OPERANDS_CONST_OFFSET: u32 = 8;
 

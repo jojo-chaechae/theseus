@@ -5,7 +5,7 @@
 //!
 //! Vulkan 1.3 is required: drawing uses dynamic rendering.
 
-use ash::{khr, vk};
+use ash::{ext, khr, vk};
 use std::ffi::{CStr, c_char};
 use std::sync::{Arc, Mutex};
 
@@ -35,6 +35,8 @@ pub struct Gpu {
     pub features: vk::PhysicalDeviceFeatures,
     /// Samplers can mirror once and clamp to the edge (Vulkan 1.2's samplerMirrorClampToEdge).
     pub mirror_clamp_to_edge: bool,
+    /// Samplers can have any border colour (VK_EXT_custom_border_color, without a format).
+    pub custom_border_color: bool,
     /// The most anisotropy a sampler may ask for.
     pub max_anisotropy: f32,
 }
@@ -103,7 +105,19 @@ impl Gpu {
             .map_err(vkerr("vkEnumerateDeviceExtensionProperties"))?;
         let swapchain =
             surface && dext.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == khr::swapchain::NAME));
-        let dext: Vec<*const c_char> = if swapchain { vec![khr::swapchain::NAME.as_ptr()] } else { vec![] };
+        let mut custom_border_color =
+            dext.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == ext::custom_border_color::NAME));
+        if custom_border_color {
+            let mut cb = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut cb);
+            // SAFETY: valid physical device and query chain.
+            unsafe { instance.get_physical_device_features2(physical, &mut f2) };
+            custom_border_color = cb.custom_border_colors != 0 && cb.custom_border_color_without_format != 0;
+        }
+        let mut dext: Vec<*const c_char> = if swapchain { vec![khr::swapchain::NAME.as_ptr()] } else { vec![] };
+        if custom_border_color {
+            dext.push(ext::custom_border_color::NAME.as_ptr());
+        }
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
         // Optional features the device has are turned on; dynamic rendering is required.
@@ -140,13 +154,19 @@ impl Gpu {
         let mut v11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default().sampler_mirror_clamp_to_edge(mirror_clamp_to_edge);
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
-        let dinfo = vk::DeviceCreateInfo::default()
+        let mut cbf = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default()
+            .custom_border_colors(custom_border_color)
+            .custom_border_color_without_format(custom_border_color);
+        let mut dinfo = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qinfo)
             .enabled_extension_names(&dext)
             .enabled_features(&features)
             .push_next(&mut v11)
             .push_next(&mut v12)
             .push_next(&mut v13);
+        if custom_border_color {
+            dinfo = dinfo.push_next(&mut cbf);
+        }
         // SAFETY: valid create info.
         let device = unsafe { instance.create_device(physical, &dinfo, None) }.map_err(vkerr("vkCreateDevice"))?;
         // SAFETY: the queue the device was made with.
@@ -163,6 +183,7 @@ impl Gpu {
             name,
             features,
             mirror_clamp_to_edge,
+            custom_border_color,
             max_anisotropy,
         })
     }

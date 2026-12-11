@@ -403,6 +403,8 @@ pub struct Renderer {
     dump: Option<(std::path::PathBuf, std::ops::Range<u64>)>,
     /// `THESEUS_DUMP_SECS=<first>-<last>` writes the draws of those seconds after start instead.
     dump_secs: Option<std::ops::Range<u64>>,
+    /// Host addresses of the colour targets the draw being recorded renders to.
+    drawing: Vec<usize>,
     started: std::time::Instant,
 }
 
@@ -497,6 +499,7 @@ impl Renderer {
             epoch: 1,
             draws: 0,
             dump: dump_draws(),
+            drawing: vec![],
             dump_secs: std::env::var("THESEUS_DUMP_SECS").ok().and_then(|v| {
                 let (a, b) = v.split_once('-')?;
                 Some(a.parse().ok()?..b.parse::<u64>().ok()? + 1)
@@ -1226,6 +1229,12 @@ impl Renderer {
                 fatal(format!("the {stage:?} program at {va:#x}: {e}"))
             }
         };
+        // THESEUS_DUMP_SPIRV=<dir> writes each translated program as <dir>/<stage>-<address>.spv.
+        if let Some(dir) = std::env::var_os("THESEUS_DUMP_SPIRV") {
+            let bytes: Vec<u8> = shader.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{stage:?}-{va:x}.spv")), bytes);
+            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{stage:?}-{va:x}.bin")), &code);
+        }
         // SAFETY: valid device; the code is SPIR-V.
         let module = check(
             unsafe {
@@ -1384,8 +1393,13 @@ impl Renderer {
             return s;
         }
         let tsc = Tsc::decode(w);
-        let info = textures::sampler(&self.gpu, &tsc)
+        let (mut info, custom) = textures::sampler(&self.gpu, &tsc)
             .unwrap_or_else(|e| fatal(format!("a sampler ({tsc:?}) with {e} is not implemented")));
+        let mut border = vk::SamplerCustomBorderColorCreateInfoEXT::default();
+        if let Some(c) = custom {
+            border = border.custom_border_color(vk::ClearColorValue { float32: c });
+            info = info.push_next(&mut border);
+        }
         // SAFETY: valid device and create info.
         let s = check(unsafe { self.gpu.device.create_sampler(&info, None) }, "vkCreateSampler");
         self.samplers.insert(*w, s);
@@ -1458,6 +1472,7 @@ impl Renderer {
             shader::TextureKind::D2 => vk::ImageViewType::TYPE_2D,
             shader::TextureKind::D2Array => vk::ImageViewType::TYPE_2D_ARRAY,
             shader::TextureKind::Cube => vk::ImageViewType::CUBE,
+            shader::TextureKind::CubeArray => vk::ImageViewType::CUBE_ARRAY,
             shader::TextureKind::D3 => vk::ImageViewType::TYPE_3D,
             k => fatal(format!("{k:?} textures are not implemented")),
         };
@@ -1494,6 +1509,27 @@ impl Renderer {
 
         // A target the GPU rendered there.
         let host = crate::gpu::translate(tic.address, 1) as usize;
+        if env_flag!("THESEUS_LIST_TEX")
+            && (self.dump.as_ref().is_some_and(|(_, r)| r.contains(&self.draws))
+                || self.dump_secs.as_ref().is_some_and(|r| r.contains(&self.started.elapsed().as_secs())))
+        {
+            let t = self.targets.get(&host);
+            eprintln!(
+                "[tex] draw {} {:#x} fmt {:#x} {:?} {}x{} levels {} ({}..={}) depth {} types {:?} target {:?}",
+                self.draws,
+                tic.address,
+                tic.format,
+                tic.kind,
+                tic.width,
+                tic.height,
+                tic.levels,
+                tic.min_level,
+                tic.max_level,
+                tic.depth,
+                tic.types,
+                t.map(|t| (t.surface.width, t.surface.height, t.surface.depth))
+            );
+        }
         // A texture of another shape than the color target at its address reads the target's
         // memory as the GPU would (below), with what the GPU rendered written back first.
         // (A depth buffer of the texture's size is its first layer and level: the rest is not
@@ -1553,6 +1589,8 @@ impl Renderer {
         // rendered not in guest memory yet, is copied into the texture's image below; the rest are
         // written back first.
         let mut overlay = vec![];
+        // The lowest level (of layer 0) a target the draw renders to lies at.
+        let mut cap = u32::MAX;
         let over: Vec<usize> =
             self.targets.values().filter(|t| t.host < host + size && host < t.host + t.size).map(|t| t.host).collect();
         if !over.is_empty() {
@@ -1562,6 +1600,20 @@ impl Renderer {
             let plain = f.astc.is_none() && !f.z24s8 && tic.kind != Kind::D3;
             for h in over {
                 let t = &self.targets[&h];
+                if self.drawing.contains(&h) {
+                    if env_flag!("THESEUS_LIST_TEX") {
+                        eprintln!(
+                            "[tex]   drawing to {h:#x} ({}x{}) over texture {host:#x}, levels at {:x?}",
+                            t.surface.width,
+                            t.surface.height,
+                            list.iter().map(|l| (host + l.offset, l.width, l.height)).collect::<Vec<_>>()
+                        );
+                    }
+                    if let Some(i) = list.iter().position(|l| host + l.offset == t.host) {
+                        cap = cap.min((i as u32 % tic.levels).saturating_sub(1));
+                    }
+                    continue;
+                }
                 if !t.newer {
                     continue;
                 }
@@ -1575,8 +1627,14 @@ impl Renderer {
                             host + l.offset == t.host
                                 && l.width % bw == 0
                                 && l.height % bh == 0
-                                && (l.width / bw, l.height / bh) == (s.width, s.height)
                                 && f.bytes == s.bpp()
+                                && l.height / bh == s.height
+                                // (A level narrower than its target: the pitch is rounded up to a
+                                // gob, 64 bytes wide, and the game renders to the rounded size.)
+                                && {
+                                    let gob = (64 / f.bytes).max(1);
+                                    (l.width / bw).div_ceil(gob) == s.width.div_ceil(gob)
+                                }
                         })
                     })
                     .flatten();
@@ -1660,13 +1718,27 @@ impl Renderer {
             }
             (t.hash, t.checked) = (h, epoch);
         }
+        // A level the draw renders to is not sampled (the game builds a mip chain by rendering to
+        // each level from the one before): the view stops below the lowest.
         for (i, h) in overlay {
             let t = &self.targets[&h];
             if !t.newer {
                 continue;
             }
             let (version, src, aspect) = (t.version, t.image.image, t.image.aspect);
-            let (w, hh) = (t.surface.width, t.surface.height);
+            // (A target can be wider than its level: the pitch rounds up.)
+            let (w, hh) =
+                (t.surface.width.min(list[i].width / f.block.0), t.surface.height.min(list[i].height / f.block.1));
+            if env_flag!("THESEUS_LIST_TEX")
+                && self.dump_secs.as_ref().is_some_and(|r| r.contains(&self.started.elapsed().as_secs()))
+            {
+                eprintln!(
+                    "[tex]   overlay level {i} of {:#x} from target {h:#x} version {version} newer {} copied {:?}",
+                    self.textures[tw].host,
+                    t.newer,
+                    self.textures[tw].copied.get(&i)
+                );
+            }
             if self.textures[tw].copied.get(&i) == Some(&(h, version)) {
                 continue;
             }
@@ -1702,7 +1774,10 @@ impl Renderer {
             format: f.vk,
             swizzle: textures::swizzle(tic, f.z24s8),
             aspect: vk::ImageAspectFlags::COLOR,
-            levels: levels(tic.levels),
+            levels: {
+                let (first, count) = levels(tic.levels);
+                (first, count.min((cap.saturating_add(1)).saturating_sub(first).max(1)))
+            },
             layers: view_layers,
         };
         t.image.view_of(&v).unwrap_or_else(|e| fatal(e))
@@ -1842,12 +1917,28 @@ impl Renderer {
     /// the work is done (see [`Renderer::sync`]); programs that do not translate are skipped.
     pub fn dispatch(&mut self, d: &Dispatch) {
         perf::add(&perf::DISPATCHES, 1);
+        if env_flag!("THESEUS_SKIP_COMPUTE") {
+            return;
+        }
         let count = d.grid.iter().map(|&n| n as u64).product::<u64>();
         if count == 0 || d.block.contains(&0) {
             return;
         }
         let opts = Options { descriptor_set: 0, local_size: d.block, shared_size: d.shared, ..Default::default() };
         let Some(i) = self.shader(Stage::Compute, d.program, &opts) else { return };
+        if env_flag!("THESEUS_LIST_DRAWS")
+            && self.dump_secs.as_ref().is_some_and(|r| r.contains(&self.started.elapsed().as_secs()))
+        {
+            eprintln!(
+                "[list] compute {:x} grid {:?} block {:?} shared {:#x} writes {} cbufs {:x?}",
+                d.program,
+                d.grid,
+                d.block,
+                d.shared,
+                self.shaders[i].shader.writes,
+                d.cbufs.iter().filter(|c| c.0 != 0).collect::<Vec<_>>()
+            );
+        }
         if d.grid.iter().any(|&n| n > 65535) || d.block.iter().product::<u32>() > 1024 || d.shared > 32768 {
             fatal(format!(
                 "a compute launch of {:?} groups of {:?} with {:#x} bytes of shared memory",
@@ -1911,6 +2002,12 @@ impl Renderer {
     }
 
     pub fn draw(&mut self, d: &Draw) {
+        // THESEUS_SKIP_PROG=<hex>[,<hex>] drops the draws of those vertex programs, for debugging.
+        if let Some(v) = std::env::var_os("THESEUS_SKIP_PROG")
+            && v.to_string_lossy().split(',').any(|p| p == format!("{:x}", d.vertex & 0xf_ffff_ffff))
+        {
+            return;
+        }
         let t = std::time::Instant::now();
         self.draw_inner(d);
         perf::add(&perf::DRAWS, 1);
@@ -1955,6 +2052,7 @@ impl Renderer {
         // Attachments.
         let mut area = (u32::MAX, u32::MAX);
         let mut colors = vec![];
+        self.drawing.clear();
         for c in &d.colors {
             colors.push(match *c {
                 Some(s) => {
@@ -1963,7 +2061,10 @@ impl Renderer {
                     t.newer = true;
                     t.version = write_count();
                     area = (area.0.min(t.image.width), area.1.min(t.image.height));
-                    (t.image.view, t.image.format, kind)
+                    let out = (t.image.view, t.image.format, kind);
+                    let host = t.host;
+                    self.drawing.push(host);
+                    out
                 }
                 None => (vk::ImageView::null(), vk::Format::UNDEFINED, Kind::Float),
             });
@@ -2158,7 +2259,10 @@ impl Renderer {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let b = pipeline::blend_attachment(r, i);
+                let mut b = pipeline::blend_attachment(r, i);
+                if std::env::var("THESEUS_NO_BLEND").is_ok_and(|v| v == format!("{:x}", d.vertex & 0xf_ffff_ffff)) {
+                    b = b.blend_enable(false);
+                }
                 // Integer formats do not blend.
                 if c.2 == Kind::Float || c.1 == vk::Format::UNDEFINED { b } else { b.blend_enable(false) }
             })
@@ -2357,8 +2461,66 @@ impl Renderer {
                     .collect::<Vec<_>>(),
             );
         }
+        if env_flag!("THESEUS_LIST_DRAWS")
+            && self.dump_secs.as_ref().is_some_and(|r| r.contains(&self.started.elapsed().as_secs()))
+        {
+            eprintln!(
+                "[list] {} {}x{} v{:x} f{:x} colors {:x?} {topology:?} n{count} x{} z{} s{} zc{:#x} blend {:?} mask {:?} sc {:?}",
+                self.draws,
+                area.0,
+                area.1,
+                d.vertex & 0xf_ffff_ffff,
+                d.fragment.map(|f| f & 0xf_ffff_ffff).unwrap_or(0),
+                d.colors.iter().flatten().map(|c| (c.va & 0xf_ffff_ffff, c.format)).collect::<Vec<_>>(),
+                d.instances,
+                depth_test as u8,
+                stencil_test as u8,
+                r[0x4c3],
+                blends.first().map(|b| (
+                    b.blend_enable,
+                    b.src_color_blend_factor.as_raw(),
+                    b.dst_color_blend_factor.as_raw()
+                )),
+                blends.first().map(|b| b.color_write_mask.as_raw()),
+                (scissor.offset.x, scissor.offset.y, scissor.extent.width, scissor.extent.height)
+            );
+            for (st, set) in d.cbufs.iter().enumerate() {
+                let mut h = 0xcbf29ce484222325u64;
+                let mut vas = vec![];
+                for &(va, size) in set {
+                    if va == 0 || size == 0 {
+                        continue;
+                    }
+                    let len = crate::gpu::mapped(va, size as u64).min(0x400) as usize;
+                    vas.push(va);
+                    if len != 0 {
+                        // SAFETY: mapped guest memory.
+                        let b = unsafe {
+                            std::slice::from_raw_parts(crate::gpu::translate(va, len as u64) as *const u8, len)
+                        };
+                        for &x in b {
+                            h = (h ^ x as u64).wrapping_mul(0x100000001b3);
+                        }
+                    }
+                }
+                eprintln!("[list]   stage {st} cbuf hash {h:x} {:x?}", vas);
+                if let Some(&(va, size)) = set.get(3).filter(|c| c.0 != 0 && c.1 != 0) {
+                    let len = crate::gpu::mapped(va, size as u64).min(0x40) as usize;
+                    if len != 0 {
+                        // SAFETY: mapped guest memory.
+                        let w = unsafe {
+                            std::slice::from_raw_parts(crate::gpu::translate(va, len as u64) as *const f32, len / 4)
+                        };
+                        eprintln!("[list]   stage {st} cbuf 3 {:?}", w);
+                    }
+                }
+            }
+        }
         // THESEUS_DUMP_AREA=<width>x<height> keeps only the draws of that area.
         let only = std::env::var("THESEUS_DUMP_AREA").map_or(true, |v| v == format!("{}x{}", area.0, area.1))
+            && std::env::var("THESEUS_DUMP_TARGET").map_or(true, |v| {
+                d.colors.iter().flatten().any(|c| v.split(',').any(|t| t == format!("{:x}", c.va & 0xf_ffff_ffff)))
+            })
             && std::env::var("THESEUS_DUMP_PROG")
                 .map_or(true, |v| v.split(',').any(|p| p == format!("{:x}", d.vertex & 0xf_ffff_ffff)));
         if let Some((dir, range)) = self.dump.clone()
@@ -2369,7 +2531,12 @@ impl Renderer {
                 | crate::DUMP_ON.load(std::sync::atomic::Ordering::Relaxed)
             && only
         {
-            for (i, s) in d.colors.iter().enumerate() {
+            // THESEUS_DUMP_LIMIT=<n> stops after n draws.
+            static DUMPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let limit =
+                std::env::var("THESEUS_DUMP_LIMIT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(u64::MAX);
+            let skip = DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= limit;
+            for (i, s) in d.colors.iter().enumerate().filter(|_| !skip) {
                 if let Some(s) = s {
                     self.write_out(
                         s,
@@ -2400,10 +2567,120 @@ impl Renderer {
         unsafe { self.gpu.device.cmd_copy_image_to_buffer(c, img, vk::ImageLayout::GENERAL, buf.buffer, &[region]) };
         self.barrier();
         self.finish();
+        if env_flag!("THESEUS_DUMP_STATS") {
+            // The raw values of a float target: first channel's minimum, mean and maximum, and the number of NaNs.
+            let half = |h: u16| {
+                let (e, m) = ((h >> 10 & 31) as i32, (h & 1023) as f32);
+                let v = if e == 0 {
+                    m * 2f32.powi(-24)
+                } else if e == 31 {
+                    f32::INFINITY
+                } else {
+                    (1.0 + m / 1024.0) * 2f32.powi(e - 15)
+                };
+                if h & 0x8000 != 0 { -v } else { v }
+            };
+            if format == vk::Format::B10G11R11_UFLOAT_PACK32 {
+                let f = |v: u32, m: u32| {
+                    let (e, fr) = ((v >> m) as i32, (v & ((1 << m) - 1)) as f32 / (1 << m) as f32);
+                    if e == 0 {
+                        fr * 2f32.powi(-14)
+                    } else if e == 31 {
+                        f32::INFINITY
+                    } else {
+                        (1.0 + fr) * 2f32.powi(e - 15)
+                    }
+                };
+                let (mut sum, mut max, mut zero) = ([0f64; 3], [0f32; 3], [0u64; 3]);
+                let n = buf.bytes().len() / 4;
+                let mut inf = (u32::MAX, 0u32, u32::MAX, 0u32, 0u64);
+                for (k, p) in buf.bytes().chunks_exact(4).enumerate() {
+                    let v = u32::from_le_bytes(p.try_into().unwrap());
+                    let c = [f(v & 0x7ff, 6), f(v >> 11 & 0x7ff, 6), f(v >> 22, 5)];
+                    if c.iter().any(|x| x.is_infinite()) {
+                        let (x, y) = (k as u32 % w, k as u32 / w);
+                        inf = (inf.0.min(x), inf.1.max(x), inf.2.min(y), inf.3.max(y), inf.4 + 1);
+                    }
+                    for k in 0..3 {
+                        sum[k] += c[k] as f64;
+                        max[k] = max[k].max(c[k]);
+                        zero[k] += (c[k] == 0.0) as u64;
+                    }
+                }
+                eprintln!(
+                    "[raw] {} B10G11R11 mean {:.3} {:.3} {:.3} max {:.1} {:.1} {:.1} zero {:.0}% {:.0}% {:.0}%",
+                    path.file_name().unwrap().to_string_lossy(),
+                    sum[0] / n as f64,
+                    sum[1] / n as f64,
+                    sum[2] / n as f64,
+                    max[0],
+                    max[1],
+                    max[2],
+                    zero[0] as f64 * 100.0 / n as f64,
+                    zero[1] as f64 * 100.0 / n as f64,
+                    zero[2] as f64 * 100.0 / n as f64
+                );
+                if inf.4 > 0 {
+                    eprintln!(
+                        "[raw]   {}x{}: {} infinite pixels, x {}..={} y {}..={}",
+                        w, h, inf.4, inf.0, inf.1, inf.2, inf.3
+                    );
+                }
+            }
+            let raw: Option<Vec<f32>> = match format {
+                vk::Format::R32_SFLOAT => {
+                    Some(buf.bytes().chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
+                }
+                vk::Format::R16G16B16A16_SFLOAT => {
+                    Some(buf.bytes().chunks_exact(8).map(|b| half(u16::from_le_bytes([b[0], b[1]]))).collect())
+                }
+                vk::Format::R16_SFLOAT => {
+                    Some(buf.bytes().chunks_exact(2).map(|b| half(u16::from_le_bytes([b[0], b[1]]))).collect())
+                }
+                _ => None,
+            };
+            if let Some(v) = raw {
+                let (mut lo, mut hi, mut sum, mut nan) = (f32::MAX, f32::MIN, 0f64, 0);
+                for &x in &v {
+                    if x.is_nan() {
+                        nan += 1;
+                    } else {
+                        lo = lo.min(x);
+                        hi = hi.max(x);
+                        sum += x as f64;
+                    }
+                }
+                eprintln!(
+                    "[raw] {} {format:?} min {lo} mean {} max {hi} nan {nan}",
+                    path.file_name().unwrap().to_string_lossy(),
+                    sum / v.len() as f64
+                );
+            }
+        }
         let Some(rgba) = to_rgba(format, buf.bytes()) else {
             eprintln!("[gpu] cannot write out {format:?}");
             return;
         };
+        if env_flag!("THESEUS_DUMP_STATS") {
+            let n = (rgba.len() / 4) as f64;
+            let mut mean = [0f64; 3];
+            let mut sat = 0u64;
+            for p in rgba.chunks_exact(4) {
+                for k in 0..3 {
+                    mean[k] += p[k] as f64 / n;
+                }
+                sat += (p[0] == 255 || p[1] == 255 || p[2] == 255) as u64;
+            }
+            eprintln!(
+                "[stats] {} mean {:.1} {:.1} {:.1} saturated {:.1}%",
+                path.file_name().unwrap().to_string_lossy(),
+                mean[0],
+                mean[1],
+                mean[2],
+                sat as f64 * 100.0 / n
+            );
+            return;
+        }
         std::fs::write(path, crate::png::encode(&rgba, w, h))
             .unwrap_or_else(|e| fatal(format!("{}: {e}", path.display())));
     }
@@ -2441,6 +2718,14 @@ fn to_rgba(format: vk::Format, bytes: &[u8]) -> Option<Vec<u8>> {
             .flat_map(|p| {
                 let v = u32::from_le_bytes(p.try_into().unwrap());
                 [unorm(small(v & 0x7ff, 6)), unorm(small(v >> 11 & 0x7ff, 6)), unorm(small(v >> 22, 5)), 255]
+            })
+            .collect(),
+        F::A2B10G10R10_UNORM_PACK32 => bytes
+            .chunks(4)
+            .flat_map(|p| {
+                let v = u32::from_le_bytes(p.try_into().unwrap());
+                let c = |s: u32| ((v >> s & 0x3ff) as f32 / 1023.0 * 255.0 + 0.5) as u8;
+                [c(0), c(10), c(20), 255]
             })
             .collect(),
         F::R16G16B16A16_SFLOAT => bytes

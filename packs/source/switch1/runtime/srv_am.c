@@ -420,6 +420,15 @@ static void common_state_getter(SObj *self, Req *r) {
         return;
     case 66: // SetCpuBoostMode: clocks are the host's
         return;
+    case 50: // IsVrModeEnabled
+    case 55: // IsInControllerFirmwareUpdateSection
+        *(uint8_t *)out_reserve(r, 1) = 0;
+        return;
+    case 51: // SetVrModeEnabled
+    case 52: // SetLcdBacklighOffEnabled
+    case 53: // BeginVrModeEx
+    case 54: // EndVrModeEx: there is no VR mode
+        return;
     case 900: // SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled
         return;
     }

@@ -275,6 +275,13 @@ AnyPS5's `TechnicalDebt.md`.
   target (the color lookup tables Tears of the Kingdom bakes while it loads) still writes back to
   guest memory and uploads the texture again at each use, about a frame per second there.
   `THESEUS_SKIP_SMALL_TARGETS=1` drops the draws into targets of at most 256 pixels. [perf]
+- A texture sampled while a draw renders to one of its levels is viewed only below the lowest such
+  level (a mip chain rendered level by level, where the hardware's implicit level would be the
+  one being written); a draw that writes a level and reads a higher one, or a layer of the
+  texture, is not handled. [correctness]
+- Breath of the Wild: the Shrine of Resurrection leaves the top half of the frame (and Link)
+  unrendered in places; the scene is washed out and Link is not shaded. Not diagnosed.
+  [correctness]
 - Real dumps are not part of any automated test. [test-gap]
 
 ## Source pack: a64-linux-test

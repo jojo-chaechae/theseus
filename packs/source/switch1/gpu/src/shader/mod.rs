@@ -84,6 +84,7 @@ pub enum TextureKind {
     D2Array,
     D3,
     Cube,
+    CubeArray,
 }
 
 /// `Texture::cbuf` of a texture whose handle is in the draw's texture constant buffer.
