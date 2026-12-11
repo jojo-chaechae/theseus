@@ -129,4 +129,6 @@ pub struct Shader {
     pub outputs: u32,
     /// A compute program that stores to global memory: its storage buffers are writable.
     pub writes: bool,
+    /// A fragment program that writes the depth of its fragments.
+    pub depth: bool,
 }

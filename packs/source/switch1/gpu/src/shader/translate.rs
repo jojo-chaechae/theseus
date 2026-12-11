@@ -3574,6 +3574,7 @@ impl<'o> T<'o> {
             textures: self.textures.iter().map(|t| t.0).collect(),
             storage: if self.storage_vars.is_empty() { vec![] } else { self.storage },
             writes: self.writes,
+            depth: self.builtins.contains_key(&BUILTIN_FRAG_DEPTH),
             inputs: mask(&mut self.inputs.keys().copied()),
             outputs,
             spirv: self.m.finish(header, first),

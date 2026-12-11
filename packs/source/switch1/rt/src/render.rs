@@ -2412,9 +2412,11 @@ impl Renderer {
             dev.cmd_set_primitive_restart_enable(c, restart);
             dev.cmd_set_cull_mode(c, pipeline::cull_mode(r[0x646], r[0x648]));
             dev.cmd_set_front_face(c, pipeline::front_face(r[0x647], r[0x4eb]));
-            // The hardware writes depth whenever writes are enabled, tested or not; Vulkan writes
-            // only with the test on, which then always passes.
-            let depth_write = has(vk::ImageAspectFlags::DEPTH) && r[0x4ba] & 1 != 0;
+            // With the test off the hardware writes depth only from a program that exports it (a
+            // full-screen pass that reads the depth it renders over would flatten it otherwise);
+            // Vulkan writes only with the test on, which then always passes.
+            let exports = fi.is_some_and(|f| self.shaders[f].shader.depth);
+            let depth_write = has(vk::ImageAspectFlags::DEPTH) && r[0x4ba] & 1 != 0 && (depth_test || exports);
             dev.cmd_set_depth_test_enable(c, depth_test || depth_write);
             dev.cmd_set_depth_write_enable(c, depth_write);
             dev.cmd_set_depth_compare_op(
@@ -2505,7 +2507,7 @@ impl Renderer {
             && self.dump_secs.as_ref().is_some_and(|r| r.contains(&self.started.elapsed().as_secs()))
         {
             eprintln!(
-                "[list] {} {}x{} v{:x} f{:x} colors {:x?} {topology:?} n{count} x{} z{} s{} zc{:#x} blend {:?} mask {:?} sc {:?} zeta {:x?} zr {:?} bias {}",
+                "[list] {} {}x{} v{:x} f{:x} colors {:x?} {topology:?} n{count} x{} z{} s{} zc{:#x} zw{} blend {:?} mask {:?} sc {:?} zeta {:x?} zr {:?} bias {}",
                 self.draws,
                 area.0,
                 area.1,
@@ -2516,6 +2518,7 @@ impl Renderer {
                 depth_test as u8,
                 stencil_test as u8,
                 r[0x4c3],
+                r[0x4ba] & 1,
                 blends.first().map(|b| (
                     b.blend_enable,
                     b.src_color_blend_factor.as_raw(),
