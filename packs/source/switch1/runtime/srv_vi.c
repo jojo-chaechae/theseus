@@ -47,6 +47,11 @@ static struct {
     int started;
 } vi = {.lock = PTHREAD_MUTEX_INITIALIZER, .released = PTHREAD_COND_INITIALIZER};
 
+// Frames queued on any layer since boot (vi_frames: hid replays recorded input by it).
+static uint64_t queued_frames;
+
+uint64_t vi_frames(void) { return __atomic_load_n(&queued_frames, __ATOMIC_RELAXED); }
+
 // ---- the display thread ----------------------------------------------------------------------
 
 // With vi.lock held.
@@ -282,6 +287,7 @@ static int32_t transact(Layer *l, uint32_t code, In *in, Out *o) {
         memcpy(&l->slots[s].transform, input + 32, sizeof l->slots[s].transform);
         l->slots[s].state = SLOT_QUEUED;
         l->slots[s].frame = ++l->frames;
+        __atomic_add_fetch(&queued_frames, 1, __ATOMIC_RELAXED);
         l->queue[l->nqueue++] = (int)s;
         queue_output(o, l);
         return ST_OK;

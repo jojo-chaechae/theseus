@@ -235,6 +235,8 @@ extern const uint64_t switch1_user_id[2];
 
 // A new layer on the default display (srv_vi.c); am creates the title's.
 uint64_t vi_layer_new(void);
+// How many frames the title has queued to vi since it started.
+uint64_t vi_frames(void);
 
 // The GPU (rt/src/gpu.rs): runs a submission's GPFIFO entries, with nvdrv's lock held. gpu_translate
 // (srv_nvdrv.c) is the guest memory behind a GPU address range; an unmapped one stops the program.

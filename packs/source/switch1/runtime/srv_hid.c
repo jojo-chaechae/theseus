@@ -1,8 +1,9 @@
 // "hid": controllers. Input reaches a title through a 0x40000-byte shared memory block of ring
 // buffers (LIFOs) the service appends to and the title's SDK reads. One Pro Controller is
 // connected as player 1; a sampling thread appends its state to the LIFO every 4 ms. Its input is
-// a gamepad or else the display window's keyboard (rt/, switch1_input: buttons and both sticks)
-// and a script (THESEUS_INPUT, see input_parse). The keyboard has no right stick.
+// a gamepad or else the display window's keyboard (rt/, switch1_input: buttons and both sticks),
+// a script (THESEUS_INPUT, see input_parse) and a recording (THESEUS_INPUT_REPLAY, see
+// replay_load). The keyboard has no right stick.
 #define _GNU_SOURCE // nanosleep
 #include "horizon.h"
 
@@ -56,12 +57,14 @@ static struct {
 } hid = {.lock = PTHREAD_MUTEX_INITIALIZER, .supported_styles = 0xffffffff, .hold_type = 1, .vibration_permitted = 1,
            .vibration = {{0, 160, 0, 320}, {0, 160, 0, 320}}};
 
-// Scripted input: THESEUS_INPUT is a list of presses "<seconds>:<button>[+<button>...]"
-// separated by spaces, each held for PRESS_MS from that many seconds after hid starts.
-// Buttons are named as on the controller (nn::hid::NpadButton bits).
-enum { PRESS_MS = 100, MAX_PRESSES = 256 };
+// Scripted input: THESEUS_INPUT is a list of presses "<seconds>:<button>[+<button>...][*<hold>]"
+// separated by spaces, each held for PRESS_MS (or <hold> seconds) from that many seconds after hid
+// starts. Buttons are named as on the controller (nn::hid::NpadButton bits); sleft, sup, sright and
+// sdown push the left stick all the way (and set its direction bits, as the controller does).
+enum { PRESS_MS = 100, MAX_PRESSES = 256, STICK_BITS = 16, STICK_MAX = 0x7fff };
 static struct {
     uint64_t at_ms[MAX_PRESSES];
+    uint64_t hold_ms[MAX_PRESSES];
     uint64_t buttons[MAX_PRESSES];
     int n;
     struct timespec start;
@@ -69,7 +72,8 @@ static struct {
 
 static uint64_t button_bit(const char *name, size_t len) {
     static const char *const names[] = {"a", "b", "x", "y", "lstick", "rstick", "l", "r",
-                                        "zl", "zr", "plus", "minus", "left", "up", "right", "down"};
+                                        "zl", "zr", "plus", "minus", "left", "up", "right", "down",
+                                        "sleft", "sup", "sright", "sdown"};
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
         if (strlen(names[i]) == len && strncasecmp(names[i], name, len) == 0) return 1ull << i;
     rt_fatal("switch1: hid: THESEUS_INPUT names a button \"%.*s\" that does not exist", (int)len, name);
@@ -91,12 +95,19 @@ static void input_parse(void) {
         s = end + 1;
         uint64_t buttons = 0;
         for (;;) {
-            size_t len = strcspn(s, "+ ");
+            size_t len = strcspn(s, "+ *");
             buttons |= button_bit(s, len);
             s += len;
             if (*s != '+') break;
             s++;
         }
+        double hold = PRESS_MS / 1000.0;
+        if (*s == '*') {
+            hold = strtod(s + 1, &end);
+            if (end == s + 1 || hold <= 0) rt_fatal("switch1: hid: THESEUS_INPUT: expected a hold in seconds at \"%s\"", s);
+            s = end;
+        }
+        input.hold_ms[input.n] = (uint64_t)(hold * 1000);
         input.at_ms[input.n] = (uint64_t)(at * 1000);
         input.buttons[input.n++] = buttons;
     }
@@ -108,8 +119,94 @@ static uint64_t input_buttons(void) {
     uint64_t ms = (uint64_t)(t.tv_sec - input.start.tv_sec) * 1000 + (uint64_t)((t.tv_nsec - input.start.tv_nsec) / 1000000);
     uint64_t b = 0;
     for (int i = 0; i < input.n; i++)
-        if (ms >= input.at_ms[i] && ms < input.at_ms[i] + PRESS_MS) b |= input.buttons[i];
+        if (ms >= input.at_ms[i] && ms < input.at_ms[i] + input.hold_ms[i]) b |= input.buttons[i];
     return b;
+}
+
+// Recorded input. THESEUS_INPUT_RECORD=<file> writes a line "<frame> <buttons> <lx> <ly> <rx> <ry>"
+// (buttons in hex, the NpadButton bits; sticks -0x7fff..0x7fff) whenever the state the title is
+// given changes, <frame> being how many frames it had queued to vi then (vi_frames).
+// THESEUS_INPUT_REPLAY=<file> gives the title those states again at those frames, the live
+// controller and THESEUS_INPUT adding to them. The clock is frames, not time, so a run that is
+// slower or faster than the recorded one (shaders compiled or cached) sees its input at the same
+// point in the game; the title is not deterministic, so a long replay can still drift. Each state
+// is kept for at least one frame, so a press shorter than a frame is not lost.
+typedef struct {
+    uint64_t frame, buttons;
+    int32_t stick[4];
+} Recorded;
+
+static struct {
+    FILE *out;
+    Recorded last;
+    int any;
+    Recorded *in;
+    size_t n, next;
+    uint64_t applied_at; // the frame the latest replayed state was first given at
+} rec;
+
+static int recorded_parse(const char *line, Recorded *r) {
+    unsigned long long frame, buttons;
+    long v[4];
+    char extra;
+    if (sscanf(line, "%llu %llx %ld %ld %ld %ld %c", &frame, &buttons, &v[0], &v[1], &v[2], &v[3], &extra) != 6) return 0;
+    r->frame = frame;
+    r->buttons = buttons;
+    for (int i = 0; i < 4; i++) {
+        if (v[i] < -STICK_MAX || v[i] > STICK_MAX) return 0;
+        r->stick[i] = (int32_t)v[i];
+    }
+    return 1;
+}
+
+static void replay_load(void) {
+    const char *path = getenv("THESEUS_INPUT_REPLAY");
+    if (path) {
+        FILE *f = fopen(path, "r");
+        if (!f) rt_fatal("switch1: hid: cannot open THESEUS_INPUT_REPLAY %s", path);
+        size_t cap = 0;
+        char line[256];
+        for (int no = 1; fgets(line, sizeof line, f); no++) {
+            if (line[0] == '#' || line[0] == '\n') continue;
+            if (rec.n == cap) {
+                cap = cap ? cap * 2 : 1024;
+                rec.in = realloc(rec.in, cap * sizeof *rec.in);
+                if (!rec.in) rt_fatal("switch1: hid: out of memory reading THESEUS_INPUT_REPLAY");
+            }
+            if (!recorded_parse(line, &rec.in[rec.n]) || (rec.n && rec.in[rec.n].frame < rec.in[rec.n - 1].frame))
+                rt_fatal("switch1: hid: THESEUS_INPUT_REPLAY %s line %d is not \"<frame> <buttons> <lx> <ly> <rx> <ry>\" "
+                         "with frames in order: %s", path, no, line);
+            rec.n++;
+        }
+        fclose(f);
+    }
+    path = getenv("THESEUS_INPUT_RECORD");
+    if (path) {
+        rec.out = fopen(path, "w");
+        if (!rec.out) rt_fatal("switch1: hid: cannot create THESEUS_INPUT_RECORD %s", path);
+        fprintf(rec.out, "# frame buttons lx ly rx ry\n");
+        fflush(rec.out);
+    }
+}
+
+// The recorded state for now, or NULL before the first.
+static const Recorded *replay_state(uint64_t frame) {
+    while (rec.next < rec.n && rec.in[rec.next].frame <= frame && (rec.next == 0 || frame > rec.applied_at)) {
+        rec.next++;
+        rec.applied_at = frame;
+    }
+    return rec.next ? &rec.in[rec.next - 1] : NULL;
+}
+
+static void record(uint64_t frame, uint64_t buttons, const int32_t stick[4]) {
+    if (!rec.out) return;
+    if (rec.any && rec.last.buttons == buttons && memcmp(rec.last.stick, stick, sizeof rec.last.stick) == 0) return;
+    rec.any = 1;
+    rec.last.buttons = buttons;
+    memcpy(rec.last.stick, stick, sizeof rec.last.stick);
+    if (fprintf(rec.out, "%llu %llx %d %d %d %d\n", (unsigned long long)frame, (unsigned long long)buttons, stick[0], stick[1],
+                stick[2], stick[3]) < 0 || fflush(rec.out) != 0)
+        rt_fatal("switch1: hid: cannot write THESEUS_INPUT_RECORD");
 }
 
 static void w32(uint64_t off, uint32_t v) { memcpy(hid.view + off, &v, 4); }
@@ -187,7 +284,20 @@ static void *sampler(void *arg) {
             uint8_t st[GENERIC_STATE] = {0};
             memcpy(st, &s, 8);
             int32_t stick[4];
-            uint64_t buttons = input_buttons() | switch1_input(stick);
+            uint64_t scripted = input_buttons();
+            uint64_t buttons = scripted | switch1_input(stick);
+            if (scripted >> STICK_BITS & 0xf) {
+                stick[0] = (scripted >> (STICK_BITS + 2) & 1 ? STICK_MAX : 0) - (scripted >> STICK_BITS & 1 ? STICK_MAX : 0);
+                stick[1] = (scripted >> (STICK_BITS + 1) & 1 ? STICK_MAX : 0) - (scripted >> (STICK_BITS + 3) & 1 ? STICK_MAX : 0);
+            }
+            uint64_t frame = vi_frames();
+            const Recorded *r = replay_state(frame);
+            if (r) {
+                buttons |= r->buttons;
+                for (int i = 0; i < 4; i++)
+                    if (!stick[i]) stick[i] = r->stick[i];
+            }
+            record(frame, buttons, stick);
             memcpy(st + 8, &buttons, 8);
             memcpy(st + 16, stick, 16);
             uint32_t attributes = 1 | 2; // connected, wired
@@ -215,6 +325,7 @@ static void hid_init(void) {
         hid.view = view;
         layout_init();
         input_parse();
+        replay_load();
         pthread_t t;
         if (pthread_create(&t, NULL, sampler, NULL) != 0) rt_fatal("switch1: hid: cannot start the sampling thread");
         pthread_detach(t);

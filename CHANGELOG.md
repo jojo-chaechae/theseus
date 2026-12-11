@@ -4,6 +4,11 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` records and replays input: `THESEUS_INPUT_RECORD=<file>` writes player 1's buttons and
+  sticks at each change with the frame the game was at, `THESEUS_INPUT_REPLAY=<file>` gives them
+  back at the same frames, so a walk played once by hand can be repeated to compare builds at the
+  same spot. `THESEUS_INPUT` can push the left stick (`sleft sup sright sdown`) and hold a step
+  (`*<seconds>`).
 - `switch1` samples the whole mip chain of a texture a draw renders into. Breath of the Wild builds
   its bloom by rendering each level of one texture from another and picks the level a pass reads
   with the sampler's LOD range; the view used to stop below the level being drawn, so the upsample

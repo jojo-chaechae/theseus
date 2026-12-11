@@ -53,7 +53,7 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   player 1's controller. Lifted, the reference game runs past its startup and shows its title
   screen logo about 85 seconds in (the movie behind it is not decoded, so the backdrop is
   black), without a fatal error for at least two minutes. It sees player 1's controller and
-  reacts to scripted presses (`THESEUS_INPUT`).
+  reacts to scripted presses (`THESEUS_INPUT`) and recorded input (`THESEUS_INPUT_REPLAY`).
 - `switch1` graphics (started): Maxwell shader programs translate to SPIR-V
   ([gpu/src/shader](../packs/source/switch1/gpu/src/shader/mod.rs)); the 16 programs the reference
   game's intro draws with all translate and pass `spirv-val`. Clears and draws run on the host

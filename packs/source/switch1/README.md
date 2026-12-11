@@ -98,8 +98,15 @@ RomFS is read from `romfs.bin` and save data lives in `save/<program id>/` next 
 `THESEUS_TRACE_NV=1` prints every GPU driver ioctl, `THESEUS_TRACE_GPU=1` every command list
 (`=2` every method), `THESEUS_TRACE_VI=1` every buffer queue transaction.
 `THESEUS_INPUT` presses player 1's buttons on a schedule: space-separated `<seconds>:<buttons>`
-steps, buttons joined by `+` (`a b x y l r zl zr plus minus left up right down lstick rstick`),
-each held 100 ms from that many seconds after `hid` starts, e.g. `THESEUS_INPUT="40:a 45:plus"`.
+steps, buttons joined by `+` (`a b x y l r zl zr plus minus left up right down lstick rstick`, and
+`sleft sup sright sdown` for the left stick pushed all the way), each held 100 ms (or `*<seconds>`)
+from that many seconds after `hid` starts, e.g. `THESEUS_INPUT="40:a 45:plus 50:sup+sleft*2.5"`.
+`THESEUS_INPUT_RECORD=<file>` writes player 1's state as the game gets it (lines `<frame> <buttons
+hex> <lx> <ly> <rx> <ry>`, one per change, `<frame>` counting the frames the game queued to `vi`),
+and `THESEUS_INPUT_REPLAY=<file>` plays such a file back at the same frames, live input and
+`THESEUS_INPUT` adding to it. Frames rather than seconds keep a replay in step when a run is
+slower or faster than the recorded one (shader compilation, caches); the game is not
+deterministic, so a long replay can still drift. Each recorded state is held for at least a frame.
 Keys: X Z S A for A B X Y, Q W 1 2 for L R ZL ZR, Return and Backspace for plus and minus, I J K L
 for the d-pad, the arrows for the left stick. A gamepad (SDL3, hot-pluggable, the first connected
 one) works too, also while the window is not focused: the face buttons by position (the bottom one
