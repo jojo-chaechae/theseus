@@ -14,9 +14,6 @@
 enum { MSG_FOCUS_STATE_CHANGED = 15, MSG_OPERATION_MODE_CHANGED = 30, MSG_PERFORMANCE_MODE_CHANGED = 31 };
 
 // What the title sees of the console; one place to change it.
-#define OPERATION_MODE 0 // handheld
-#define DISPLAY_WIDTH 1280
-#define DISPLAY_HEIGHT 720
 #define APPLET_RESOURCE_USER_ID 0x51ull
 
 // The account the title was started with (acc must report the same).

@@ -589,3 +589,12 @@ int plat_syswrite(ThCtx *c, uint32_t reg, uint64_t v) {
     (void)c, (void)reg, (void)v;
     return 0;
 }
+
+int console_docked(void) {
+    static int docked = -1;
+    if (docked < 0) {
+        const char *v = getenv("THESEUS_DOCKED");
+        docked = v != NULL && v[0] != '\0' && v[0] != '0';
+    }
+    return docked;
+}

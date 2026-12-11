@@ -14,8 +14,6 @@
 enum {
     VI_OPERATION_FAILED = 0x272, // vi (114): operation failed (1)
     VI_NOT_FOUND = 0xe72,         // not found (7)
-    DISPLAY_W = 1280,
-    DISPLAY_H = 720,
     SLOTS = 64,
     GRAPHIC_BUFFER = 0x16c, // NvGraphicBuffer
     FENCE = 0x24,           // num fences, 4 x {id, value}
@@ -234,7 +232,7 @@ static void no_fence(Out *o) {
 }
 
 static void queue_output(Out *o, Layer *l) {
-    uint32_t q[4] = {DISPLAY_W, DISPLAY_H, 0, (uint32_t)l->nqueue};
+    uint32_t q[4] = {DISPLAY_WIDTH, DISPLAY_HEIGHT, 0, (uint32_t)l->nqueue};
     wr(o, q, 16);
 }
 
@@ -297,8 +295,8 @@ static int32_t transact(Layer *l, uint32_t code, In *in, Out *o) {
     case 9: { // Query(what) -> value
         uint32_t what = rd32(in), v;
         switch (what) {
-        case 0: v = DISPLAY_W; break;  // width
-        case 1: v = DISPLAY_H; break;  // height
+        case 0: v = DISPLAY_WIDTH; break;  // width
+        case 1: v = DISPLAY_HEIGHT; break;  // height
         case 2: v = 1; break;          // format: RGBA8888
         case 3: v = 1; break;          // min undequeued buffers
         case 10: v = 0; break;         // consumer usage bits
@@ -448,8 +446,8 @@ static void display_handle(SObj *self, Req *r) {
     case 1101: // SetDisplayEnabled
         return;
     case 1102: // GetDisplayResolution(display) -> width, height
-        out_u64(r, DISPLAY_W);
-        out_u64(r, DISPLAY_H);
+        out_u64(r, DISPLAY_WIDTH);
+        out_u64(r, DISPLAY_HEIGHT);
         return;
     case 2020: { // OpenLayer(display name, layer, aruid) -> size, B native window
         uint64_t id = in_u64(r, 0x40);

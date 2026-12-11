@@ -105,7 +105,9 @@ for the d-pad, the arrows for the left stick. A gamepad (SDL3, hot-pluggable, th
 one) works too, also while the window is not focused: the face buttons by position (the bottom one
 is B), both sticks with a 12% dead zone, the triggers as ZL and ZR. `THESEUS_HEADLESS=1` opens no window;
 `THESEUS_SCREENSHOT=<dir>` writes the frame on screen as `frame-<second>.png` each second it
-changed.
+changed. `THESEUS_DOCKED=1` reports docked mode (operation and performance mode 1, a 1920x1080
+display) to the game; Breath of the Wild then renders at 1600x900 instead of 1280x720, which
+removes the stepped edges around small glowing objects that the handheld resolution shows.
 
 Library applets (`srv_am.c`): the software keyboard (0x11) is created by `ILibraryAppletCreator`,
 takes the config storage (0x3d4 bytes, then the initial text) and replies with the name: the

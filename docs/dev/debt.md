@@ -138,7 +138,7 @@ AnyPS5's `TechnicalDebt.md`.
 - IPC: no exchange (W) buffers, no TIPC, no SendAsyncRequestWithUserBuffer; replies carry no
   static descriptors for what they wrote to C buffers; the pointer buffer size is a fixed 0x8000
   ([ipc.c](../../packs/source/switch1/runtime/ipc.c)). [correctness]
-- `appletOE`: always one application, in focus, in handheld mode at 1280x720; the only message
+- `appletOE`: always one application, in focus, in handheld mode at 1280x720 (docked at 1920x1080 with `THESEUS_DOCKED=1`, fixed for the run); the only message
   is the first FocusStateChanged; settings for screenshots, sleep, recording and focus handling
   are accepted and dropped; the only launch parameter is the preselected user, a fixed user ID
   shared with the account service; the language is en-US; the pseudo device ID is fixed
@@ -149,7 +149,7 @@ AnyPS5's `TechnicalDebt.md`.
   is made by the builder with a list holding no words, so no name is ever rejected
   ([srv_am.c](../../packs/source/switch1/runtime/srv_am.c),
   [sysdata.rs](../../packs/source/switch1/src/sysdata.rs)). [correctness]
-- `apm` reports handheld mode and stores configurations without effect; `aoc:u` reports no
+- `apm` reports handheld mode (docked with `THESEUS_DOCKED=1`) and stores configurations without effect; `aoc:u` reports no
   add-on content; `pctl` reports no restrictions; `lm` prints only the text of log packets.
   [correctness]
 - The core runtime allocates an 8 MiB main stack this pack does not use (the title's stack comes

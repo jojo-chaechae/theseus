@@ -21,8 +21,8 @@ static void apm_handle(SObj *self, Req *r) {
     case 0: // OpenSession
         out_object(r, sobj_new("apm:ISession", session_handle, NULL));
         return;
-    case 1: // GetPerformanceMode: handheld
-        out_u32(r, 0);
+    case 1: // GetPerformanceMode
+        out_u32(r, OPERATION_MODE);
         return;
     }
     unknown_cmd(self, r);

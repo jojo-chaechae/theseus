@@ -218,6 +218,12 @@ Buf buf_in(Req *r, int i);
 Buf buf_out(Req *r, int i);
 _Noreturn void unknown_cmd(SObj *self, Req *r);
 
+// THESEUS_DOCKED=1: the console reports docked mode and a 1920x1080 display (the title renders larger).
+int console_docked(void);
+#define DISPLAY_WIDTH (console_docked() ? 1920u : 1280u)
+#define DISPLAY_HEIGHT (console_docked() ? 1080u : 720u)
+#define OPERATION_MODE (console_docked() ? 1 : 0)
+
 void svc_connect_to_named_port(ThCtx *c);
 void svc_send_sync_request(ThCtx *c, uint64_t msg, uint32_t handle);
 

@@ -4,6 +4,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` can run the game in docked mode: `THESEUS_DOCKED=1` makes `am`, `apm` and `vi` report
+  docked mode and a 1920x1080 display. Breath of the Wild renders at 1600x900 then, and the stepped
+  outlines around fireflies, glowing orbs and the Sheikah terminal runes that the 1280x720 handheld
+  resolution shows are gone.
 - `switch1` takes input from a gamepad (SDL3): buttons by position, both analog sticks, the
   triggers as ZL and ZR, hot-plugging, and it keeps working while the window is not focused. The
   keyboard still works.
