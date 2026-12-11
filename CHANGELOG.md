@@ -4,6 +4,13 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` no longer loses a condition variable wake-up: WaitProcessWideKey set the variable's
+  waiter flag after it gave up the mutex, so a signaler that took the mutex in between skipped its
+  signal and the waiter slept forever. Breath of the Wild stopped at boot in about half of the runs
+  (the main thread waiting for workers that were never woken). The shader translator treats TMML
+  as a result-writing instruction, which fixes a fatal error. Debug aids: `THESEUS_DUMP_STEP`,
+  `THESEUS_DUMP_SAMPLED`, `THESEUS_TRACE_RETARGET`, `THESEUS_TRACE_CV`; the draw list shows the
+  depth buffer, depth range and polygon offset.
 - `switch1` boots The Legend of Zelda: Breath of the Wild through its opening cutscene (the Shrine
   of Resurrection). A pass that renders a mip chain into the levels of the texture it samples no
   longer reads the level it writes (the bloom and depth-of-field chain turned the frame yellow with

@@ -728,7 +728,10 @@ impl Renderer {
             self.targets.values().filter(|t| t.host < host + size && host < t.host + t.size).map(|t| t.host).collect();
         let (mut covered, mut inherit) = (false, None);
         if !stale.is_empty() {
-            if env_flag!("THESEUS_TRACE_FLUSH") {
+            if env_flag!("THESEUS_TRACE_FLUSH")
+                || (env_flag!("THESEUS_TRACE_RETARGET")
+                    && self.dump_secs.as_ref().is_some_and(|r| r.contains(&self.started.elapsed().as_secs())))
+            {
                 eprintln!(
                     "[retarget] {}x{} fmt {:#x} at {host:#x} over {} targets",
                     s.width,
@@ -1626,7 +1629,10 @@ impl Renderer {
             for h in over {
                 let t = &self.targets[&h];
                 if self.drawing.contains(&h) {
-                    if env_flag!("THESEUS_LIST_TEX") {
+                    if env_flag!("THESEUS_LIST_TEX")
+                        && (self.dump.as_ref().is_some_and(|(_, r)| r.contains(&self.draws))
+                            || self.dump_secs.as_ref().is_some_and(|r| r.contains(&self.started.elapsed().as_secs())))
+                    {
                         eprintln!(
                             "[tex]   drawing to {h:#x} ({}x{}) over texture {host:#x}, levels at {:x?}",
                             t.surface.width,
@@ -2496,7 +2502,7 @@ impl Renderer {
             && self.dump_secs.as_ref().is_some_and(|r| r.contains(&self.started.elapsed().as_secs()))
         {
             eprintln!(
-                "[list] {} {}x{} v{:x} f{:x} colors {:x?} {topology:?} n{count} x{} z{} s{} zc{:#x} blend {:?} mask {:?} sc {:?}",
+                "[list] {} {}x{} v{:x} f{:x} colors {:x?} {topology:?} n{count} x{} z{} s{} zc{:#x} blend {:?} mask {:?} sc {:?} zeta {:x?} zr {:?} bias {}",
                 self.draws,
                 area.0,
                 area.1,
@@ -2513,7 +2519,10 @@ impl Renderer {
                     b.dst_color_blend_factor.as_raw()
                 )),
                 blends.first().map(|b| b.color_write_mask.as_raw()),
-                (scissor.offset.x, scissor.offset.y, scissor.extent.width, scissor.extent.height)
+                (scissor.offset.x, scissor.offset.y, scissor.extent.width, scissor.extent.height),
+                d.depth.as_ref().map(|z| (z.va & 0xf_ffff_ffff, z.format)),
+                (viewport.min_depth, viewport.max_depth),
+                bias_enable
             );
             for (st, set) in d.cbufs.iter().enumerate() {
                 let mut h = 0xcbf29ce484222325u64;
@@ -2568,13 +2577,34 @@ impl Renderer {
             static DUMPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let limit =
                 std::env::var("THESEUS_DUMP_LIMIT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(u64::MAX);
-            let skip = DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= limit;
+            // THESEUS_DUMP_STEP=<n> writes every nth draw only.
+            let step = std::env::var("THESEUS_DUMP_STEP").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).max(1);
+            let n = DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let skip = n >= limit || !n.is_multiple_of(step);
             for (i, s) in d.colors.iter().enumerate().filter(|_| !skip) {
                 if let Some(s) = s {
                     self.write_out(
                         s,
                         &dir.join(format!("draw-{:06}-{i}-{:x}-v{:x}.png", self.draws, s.va, d.vertex & 0xf_ffff_ffff)),
                     );
+                }
+            }
+        }
+        // THESEUS_DUMP_SAMPLED=<hex address>,..: with the dump window and filters above, also
+        // writes those targets (what the draw samples, say) as they are before the draw is recorded.
+        if let Some((dir, range)) = self.dump.clone()
+            && let Ok(v) = std::env::var("THESEUS_DUMP_SAMPLED")
+            && self
+                .dump_secs
+                .as_ref()
+                .map_or(range.contains(&self.draws), |r| r.contains(&self.started.elapsed().as_secs()))
+            && only()
+        {
+            for va in v.split(',').filter_map(|a| u64::from_str_radix(a, 16).ok()) {
+                let host = crate::gpu::translate(va, 1) as usize;
+                if let Some(t) = self.targets.get(&host).filter(|t| !t.surface.depth) {
+                    let s = t.surface;
+                    self.write_out(&s, &dir.join(format!("sampled-{:06}-{va:x}.png", self.draws)));
                 }
             }
         }

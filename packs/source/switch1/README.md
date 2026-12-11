@@ -140,6 +140,12 @@ targets, programs, constant buffer 3 and sampled textures, `THESEUS_LIST_SAMPLER
 dispatches, `THESEUS_NO_BLEND=<vertex program hex>` draws with a program without blending,
 `THESEUS_TRACE_PRESENT=1` prints each frame presented, `THESEUS_TRACE_PERF=1` per-second renderer
 counters, `THESEUS_TRACE_SETTLE=1` each read of guest memory that waits for the GPU, with its caller.
+`THESEUS_DUMP_STEP=<n>` writes every nth dumped draw only, `THESEUS_DUMP_SAMPLED=<hex[,hex...]>` also
+writes those targets (what a filtered draw samples) before each dumped draw, and `THESEUS_TRACE_RETARGET=1`
+prints the targets dropped for an overlapping one during the `THESEUS_DUMP_SECS` window. The draw list
+ends with the depth buffer (address, format), the viewport's depth range and whether the polygon offset is on.
+`THESEUS_TRACE_SVC=1` prints each svc with the calling thread, `THESEUS_TRACE_CV=1` each condition variable
+wait and signal, and `kill -USR1 <pid>` what each guest thread waits on.
 A vertex shader's position output starts as (0, 0, 0, 1), as on the hardware: the full-screen
 passes only store x and y.
 

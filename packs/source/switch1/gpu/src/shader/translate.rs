@@ -1525,7 +1525,7 @@ impl<'o> T<'o> {
             if matches!(op, Op::BRA | Op::BRX | Op::EXIT | Op::SYNC | Op::BRK | Op::CONT) {
                 return None;
             }
-            if bits(insn, 0, 8) != reg || matches!(op, Op::SSY | Op::PBK | Op::PCNT) {
+            if bits(insn, 0, 8) != reg || matches!(op, Op::SSY | Op::PBK | Op::PCNT) || !writes_gpr(op) {
                 continue;
             }
             if bits(insn, 16, 3) != PT || bit(insn, 19) {
@@ -3579,6 +3579,41 @@ impl<'o> T<'o> {
             spirv: self.m.finish(header, first),
         }
     }
+}
+
+/// Whether the low byte of `op`'s encoding names a general register it writes (comparisons write
+/// predicates there, stores read a register there).
+fn writes_gpr(op: Op) -> bool {
+    use Op::*;
+    !matches!(
+        op,
+        FSETP_cbuf
+            | FSETP_reg
+            | FSETP_imm
+            | ISETP_cbuf
+            | ISETP_reg
+            | ISETP_imm
+            | DSETP_cbuf
+            | DSETP_reg
+            | DSETP_imm
+            | HSETP2_cbuf
+            | HSETP2_reg
+            | HSETP2_imm
+            | PSETP
+            | CSETP
+            | VSETP
+            | R2P_cbuf
+            | R2P_reg
+            | R2P_imm
+            | ST
+            | STG
+            | STL
+            | STP
+            | STS
+            | RED
+            | SUST
+            | AST
+    )
 }
 
 #[cfg(test)]

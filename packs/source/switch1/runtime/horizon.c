@@ -564,13 +564,16 @@ void plat_svc(ThCtx *c, uint32_t imm) {
     if (trace && imm != 0x21 && imm != 0x18 && imm != 0x1a && imm != 0x1b && imm != 0x1c && imm != 0x1d && imm != 0x0b && imm != 0x1e) {
         uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], a3 = c->x[3];
         svc_dispatch(c, imm);
-        fprintf(stderr, "[svc] %#x(%#llx, %#llx, %#llx, %#llx) -> %#llx, %#llx\n", imm, (unsigned long long)a0,
+        fprintf(stderr, "[svc] t%llu %#x(%#llx, %#llx, %#llx, %#llx) -> %#llx, %#llx\n", (unsigned long long)self()->tid, imm, (unsigned long long)a0,
                 (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3, (unsigned long long)c->x[0],
                 (unsigned long long)c->x[1]);
     } else if (trace && imm == 0x18 && (int64_t)c->x[3] < 0 && c->x[2] > 0 && c->x[2] <= 0x40) {
         // An unbounded wait is where a stalled title is usually stuck: show what it waits on.
-        fprintf(stderr, "[svc] wait on %#x (+%d more), no timeout\n", *(const uint32_t *)c->x[1], (int)c->x[2] - 1);
+        KObj *o = handle_get(*(const uint32_t *)c->x[1]);
+        fprintf(stderr, "[svc] wait on %#x (%s) (+%d more), no timeout\n", *(const uint32_t *)c->x[1],
+                o && o->label ? o->label : "?", (int)c->x[2] - 1);
         svc_dispatch(c, imm);
+        fprintf(stderr, "[svc] wait done\n");
     } else {
         svc_dispatch(c, imm);
     }

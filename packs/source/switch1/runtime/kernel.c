@@ -211,6 +211,12 @@ void svc_arbitrate_unlock(ThCtx *c) {
     c->x[0] = RC_SUCCESS;
 }
 
+static int trace_cv(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("THESEUS_TRACE_CV") != NULL;
+    return v;
+}
+
 void svc_wait_process_wide_key(ThCtx *c) {
     uint64_t addr = c->x[0], key = c->x[1];
     uint32_t tag = (uint32_t)c->x[2];
@@ -221,8 +227,11 @@ void svc_wait_process_wide_key(ThCtx *c) {
     }
     KObj *me = self();
     pthread_mutex_lock(&klock);
+    if (trace_cv()) fprintf(stderr, "[cv] t%llu wait key %#llx mutex %#llx timeout %lld\n", (unsigned long long)me->tid, (unsigned long long)key, (unsigned long long)addr, (long long)timeout);
+    // The key tells signalers (who skip the call when it is zero) there are waiters; it is set
+    // before the mutex is given up, or a signal made by the mutex's next owner would be lost.
+    if (timeout != 0) __atomic_store_n(user32(key), 1, __ATOMIC_SEQ_CST);
     release_lock(me, addr);
-    __atomic_store_n(user32(key), 1, __ATOMIC_SEQ_CST);
     uint32_t rc = RC_TIMED_OUT;
     if (timeout != 0) {
         me->wait_kind = W_CONDVAR;
@@ -258,11 +267,14 @@ void svc_signal_process_wide_key(ThCtx *c) {
     uint64_t key = c->x[0];
     int32_t count = (int32_t)c->x[1];
     pthread_mutex_lock(&klock);
+    int woken = 0;
     for (int n = 0; count <= 0 || n < count; n++) {
         KObj *t = best_waiter(W_CONDVAR, key, NULL, NULL);
         if (!t) break;
         cv_wake(t);
+        woken++;
     }
+    if (trace_cv()) fprintf(stderr, "[cv] t%llu signal key %#llx count %d woke %d\n", (unsigned long long)self()->tid, (unsigned long long)key, count, woken);
     if (!best_waiter(W_CONDVAR, key, NULL, NULL)) __atomic_store_n(user32(key), 0, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&klock);
     c->x[0] = RC_SUCCESS;

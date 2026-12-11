@@ -288,7 +288,11 @@ AnyPS5's `TechnicalDebt.md`.
   (copies into the stream, or descriptors aliasing the storage copy) removed those waits but was
   slower in measurement (cause not found). [perf]
 - Breath of the Wild: the Shrine of Resurrection leaves the top half of the frame (and Link)
-  unrendered in places; the scene is washed out and Link is not shaded. Not diagnosed.
+  unrendered in places; the scene is washed out and Link is not shaded. The lit-scene passes draw
+  full-screen triangles with an EQUAL depth test against a D16 "id" depth the previous draw wrote
+  from a G-buffer channel; drawing them with ALWAYS lights the landscape, so those tests reject
+  pixels that should pass. The depth image is not dropped between the two (no retarget); the
+  G-buffer channel the id pass reads holds only Link and a block, no terrain. Not diagnosed.
   [correctness]
 - Real dumps are not part of any automated test. [test-gap]
 
