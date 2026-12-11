@@ -2412,8 +2412,11 @@ impl Renderer {
             dev.cmd_set_primitive_restart_enable(c, restart);
             dev.cmd_set_cull_mode(c, pipeline::cull_mode(r[0x646], r[0x648]));
             dev.cmd_set_front_face(c, pipeline::front_face(r[0x647], r[0x4eb]));
-            dev.cmd_set_depth_test_enable(c, depth_test);
-            dev.cmd_set_depth_write_enable(c, depth_test && r[0x4ba] & 1 != 0);
+            // The hardware writes depth whenever writes are enabled, tested or not; Vulkan writes
+            // only with the test on, which then always passes.
+            let depth_write = has(vk::ImageAspectFlags::DEPTH) && r[0x4ba] & 1 != 0;
+            dev.cmd_set_depth_test_enable(c, depth_test || depth_write);
+            dev.cmd_set_depth_write_enable(c, depth_write);
             dev.cmd_set_depth_compare_op(
                 c,
                 if depth_test { pipeline::compare(r[0x4c3]) } else { vk::CompareOp::ALWAYS },
@@ -2590,6 +2593,45 @@ impl Renderer {
                 }
             }
         }
+        // THESEUS_DUMP_DEPTH=1: the depth buffer of each dumped draw too.
+        if let Some((dir, range)) = self.dump.clone()
+            && env_flag!("THESEUS_DUMP_DEPTH")
+            && self
+                .dump_secs
+                .as_ref()
+                .map_or(range.contains(&self.draws), |r| r.contains(&self.started.elapsed().as_secs()))
+            && only()
+            && let Some(z) = d.depth
+        {
+            let step = std::env::var("THESEUS_DUMP_STEP").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).max(1);
+            if self.draws.is_multiple_of(step) {
+                self.write_depth(&z, &dir.join(format!("depth-{:06}-{:x}.png", self.draws, z.va & 0xf_ffff_ffff)));
+            }
+        }
+        // THESEUS_DUMP_CBUF=1: with the dump window and filters above, also prints the fragment
+        // stage's constant buffer 0 and the first words of the global memory its descriptors name.
+        if self.dump.is_some()
+            && env_flag!("THESEUS_DUMP_CBUF")
+            && self.dump_secs.as_ref().is_some_and(|r| r.contains(&self.started.elapsed().as_secs()))
+            && only()
+            && let (cb0, size) = d.cbufs[1][0]
+            && cb0 != 0
+        {
+            let words = Self::mem(crate::gpu::translate(cb0, size as u64) as usize, size as usize)
+                .chunks(4)
+                .map(|w| f32::from_le_bytes(w.try_into().unwrap()))
+                .collect::<Vec<_>>();
+            eprintln!("[cbuf] draw {} cb0 {cb0:x} {size:#x}: {:?}", self.draws, &words[..words.len().min(64)]);
+            for k in 0..(size / 16) {
+                if let Some((host, len)) = Self::storage_range(cb0, k * 16) {
+                    let w = Self::mem(host, len.min(64))
+                        .chunks(4)
+                        .map(|w| f32::from_le_bytes(w.try_into().unwrap()))
+                        .collect::<Vec<_>>();
+                    eprintln!("[cbuf]   +{:#x} len {len:#x}: {w:?}", k * 16);
+                }
+            }
+        }
         // THESEUS_DUMP_SAMPLED=<hex address>,..: with the dump window and filters above, also
         // writes those targets (what the draw samples, say) as they are before the draw is recorded.
         if let Some((dir, range)) = self.dump.clone()
@@ -2605,10 +2647,50 @@ impl Renderer {
                 if let Some(t) = self.targets.get(&host).filter(|t| !t.surface.depth) {
                     let s = t.surface;
                     self.write_out(&s, &dir.join(format!("sampled-{:06}-{va:x}.png", self.draws)));
+                } else {
+                    eprintln!("[dump] draw {} {va:x} (host {host:x}) is not a color target", self.draws);
                 }
             }
         }
         self.draws += 1;
+    }
+
+    /// Writes depth target `s` (D32F or D16) to a PNG file at `path` as grey, white near and black
+    /// far on a logarithmic scale of 1 - depth, for debugging.
+    fn write_depth(&mut self, s: &Surface, path: &std::path::Path) {
+        let host = crate::gpu::translate(s.va, 1) as usize;
+        let Some(t) = self.targets.get(&host) else { return };
+        let (img, format, w, h) = (t.image.image, t.image.format, t.image.width, t.image.height);
+        let bpp = match format {
+            vk::Format::D32_SFLOAT => 4,
+            vk::Format::D16_UNORM => 2,
+            _ => return,
+        };
+        let mut buf = Buffer::readback(&self.gpu, w as u64 * h as u64 * bpp, vk::BufferUsageFlags::TRANSFER_DST)
+            .unwrap_or_else(|e| fatal(e));
+        self.barrier();
+        let c = self.cmd();
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::DEPTH).layer_count(1),
+            )
+            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+        // SAFETY: recording; the buffer is read once the work is done.
+        unsafe { self.gpu.device.cmd_copy_image_to_buffer(c, img, vk::ImageLayout::GENERAL, buf.buffer, &[region]) };
+        self.barrier();
+        self.finish();
+        let d: Vec<f32> = if bpp == 4 {
+            buf.bytes().chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+        } else {
+            buf.bytes().chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]) as f32 / 65535.0).collect()
+        };
+        let mut rgba = Vec::with_capacity(d.len() * 4);
+        for v in d {
+            let g = (255.0 * (1.0 - (1.0 - v + 1e-7).ln() / 1e-7f32.ln())).clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[g, g, g, 255]);
+        }
+        std::fs::write(path, crate::png::encode(&rgba, w, h))
+            .unwrap_or_else(|e| fatal(format!("{}: {e}", path.display())));
     }
 
     /// Writes color target `s` to a PNG file at `path`, for debugging.
@@ -2803,6 +2885,30 @@ fn to_rgba(format: vk::Format, bytes: &[u8]) -> Option<Vec<u8>> {
                 [unorm(h(0)), unorm(h(1)), unorm(h(2)), unorm(h(3))]
             })
             .collect(),
+        // Single-channel floats are shown as grey of x / (1 + x), so any range stays ordered.
+        F::R16_SFLOAT | F::R32_SFLOAT => {
+            let grey = |x: f32| {
+                let x = if x.is_nan() { 0.0 } else { x.max(0.0) };
+                unorm(if x.is_infinite() { 1.0 } else { x / (1.0 + x) })
+            };
+            if format == F::R32_SFLOAT {
+                bytes
+                    .chunks(4)
+                    .flat_map(|p| [grey(f32::from_le_bytes(p.try_into().unwrap())); 3].into_iter().chain([255]))
+                    .collect()
+            } else {
+                bytes
+                    .chunks(2)
+                    .flat_map(|p| {
+                        let v = u16::from_le_bytes([p[0], p[1]]) as u32;
+                        let (s, e, m) = (v >> 15, (v >> 10 & 0x1f) as i32, (v & 0x3ff) as f32 / 1024.0);
+                        let x = if e == 0 { m * 2f32.powi(-14) } else { (1.0 + m) * 2f32.powi(e - 15) };
+                        let g = grey(if s != 0 { -x } else { x });
+                        [g, g, g, 255]
+                    })
+                    .collect()
+            }
+        }
         _ => return None,
     })
 }

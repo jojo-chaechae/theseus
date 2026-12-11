@@ -144,6 +144,8 @@ counters, `THESEUS_TRACE_SETTLE=1` each read of guest memory that waits for the 
 writes those targets (what a filtered draw samples) before each dumped draw, and `THESEUS_TRACE_RETARGET=1`
 prints the targets dropped for an overlapping one during the `THESEUS_DUMP_SECS` window. The draw list
 ends with the depth buffer (address, format), the viewport's depth range and whether the polygon offset is on.
+`THESEUS_DUMP_DEPTH=1` also writes each dumped draw's depth buffer as grey (white near, log scale) and
+`THESEUS_DUMP_CBUF=1` prints the fragment stage's constant buffer 0 and the memory its descriptors name.
 `THESEUS_TRACE_SVC=1` prints each svc with the calling thread, `THESEUS_TRACE_CV=1` each condition variable
 wait and signal, and `kill -USR1 <pid>` what each guest thread waits on.
 A vertex shader's position output starts as (0, 0, 0, 1), as on the hardware: the full-screen
