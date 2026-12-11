@@ -1,8 +1,8 @@
 // "hid": controllers. Input reaches a title through a 0x40000-byte shared memory block of ring
 // buffers (LIFOs) the service appends to and the title's SDK reads. One Pro Controller is
 // connected as player 1; a sampling thread appends its state to the LIFO every 4 ms. Its input is
-// the display window's keyboard (rt/, switch1_keyboard: buttons and the left stick) and a script
-// (THESEUS_INPUT, see input_parse). The right stick stays centered.
+// a gamepad or else the display window's keyboard (rt/, switch1_input: buttons and both sticks)
+// and a script (THESEUS_INPUT, see input_parse). The keyboard has no right stick.
 #define _GNU_SOURCE // nanosleep
 #include "horizon.h"
 
@@ -186,10 +186,10 @@ static void *sampler(void *arg) {
             uint64_t s = ++hid.sampling;
             uint8_t st[GENERIC_STATE] = {0};
             memcpy(st, &s, 8);
-            int32_t stick[2];
-            uint64_t buttons = input_buttons() | switch1_keyboard(stick);
+            int32_t stick[4];
+            uint64_t buttons = input_buttons() | switch1_input(stick);
             memcpy(st + 8, &buttons, 8);
-            memcpy(st + 16, stick, 8);
+            memcpy(st + 16, stick, 16);
             uint32_t attributes = 1 | 2; // connected, wired
             memcpy(st + 0x20, &attributes, 4);
             lifo_push(OFF_NPAD + NP_LIFOS, st, GENERIC_STATE, s);

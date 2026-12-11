@@ -235,10 +235,11 @@ AnyPS5's `TechnicalDebt.md`.
 - Display: each frame is deswizzled on the CPU and uploaded, on vi's display thread, which also
   owns the window (SDL video is not on the main thread)
   ([rt/src/lib.rs](../../packs/source/switch1/rt/src/lib.rs)). [perf]
-- `hid`: one Pro Controller as player 1 whose input is the display window's keyboard (fixed keys,
-  the left stick only at full deflection) and a press script (`THESEUS_INPUT`). The right stick
-  stays centered, the
-  six-axis sensor at rest; vibration values are kept and nothing vibrates
+- `hid`: one Pro Controller as player 1 whose input is the first gamepad SDL finds (buttons by
+  position, both sticks, triggers as ZL and ZR; no remapping, no more than one player), else the
+  display window's keyboard (fixed keys, the left stick only at full deflection), and a press
+  script (`THESEUS_INPUT`). The six-axis sensor is at rest, touch is not delivered, and vibration
+  values are kept but nothing vibrates
   ([srv_hid.c](../../packs/source/switch1/runtime/srv_hid.c)). [silent-stub]
 - `audout:u`: buffers are played through the sink at the output rate; without an audio device
   (or with `THESEUS_HEADLESS`) the sink only keeps time. Volume scales the samples; PCM16 only

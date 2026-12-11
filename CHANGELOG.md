@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` takes input from a gamepad (SDL3): buttons by position, both analog sticks, the
+  triggers as ZL and ZR, hot-plugging, and it keeps working while the window is not focused. The
+  keyboard still works.
 - `switch1` no longer loses a condition variable wake-up: WaitProcessWideKey set the variable's
   waiter flag after it gave up the mutex, so a signaler that took the mutex in between skipped its
   signal and the waiter slept forever. Breath of the Wild stopped at boot in about half of the runs

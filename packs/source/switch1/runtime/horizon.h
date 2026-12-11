@@ -248,7 +248,7 @@ void switch1_display_frame(const void *mem, uint64_t size, uint32_t width, uint3
                            uint32_t layout, uint32_t block_height_log2, uint64_t format, const int32_t crop[4],
                            uint32_t transform);
 void switch1_display_poll(void);
-uint64_t switch1_keyboard(int32_t stick[2]);
+uint64_t switch1_input(int32_t sticks[4]);
 
 // sm.c and the services it lists (srv_*.c)
 SObj *sm_open(void);

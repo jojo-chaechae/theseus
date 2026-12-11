@@ -4,7 +4,7 @@
 //! [`switch1_display_frame`] and calls [`switch1_display_poll`] on the ticks between. The first
 //! call opens a window; the thread that makes it is the only one that touches it. The Vulkan
 //! device ([`host_gpu`]) is opened once, by the window or by the GPU's first rendering, and
-//! shared. The keyboard stands in for player 1's controller ([`switch1_keyboard`]).
+//! shared. A gamepad, or else the keyboard, is player 1's controller ([`switch1_input`]).
 //!
 //! `THESEUS_HEADLESS=1` opens no window. `THESEUS_SCREENSHOT=<dir>` writes each second's frame to
 //! `<dir>/frame-<second>.png` when it differs from the second before's. Frames the GPU rendered
@@ -16,7 +16,7 @@ extern crate theseus_rt;
 
 use std::ffi::{CString, c_char};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use switch1_gpu::surface;
@@ -102,6 +102,50 @@ static DUMP_ARM: AtomicBool = AtomicBool::new(false);
 pub(crate) static DUMP_ON: AtomicBool = AtomicBool::new(false);
 const KEY_F10: u32 = 67;
 
+/// The gamepad that drives player 1 (the first connected; `NO_PAD` when none), the connected ones
+/// in order, and its NpadButton bits, axes (left x, y, right x, y: SDL's, y down; then the left and
+/// right triggers) and the digital state of the triggers.
+const NO_PAD: u32 = u32::MAX;
+static PAD: AtomicU32 = AtomicU32::new(NO_PAD);
+static PADS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static PAD_BUTTONS: AtomicU64 = AtomicU64::new(0);
+static PAD_AXES: [AtomicI32; 6] = [const { AtomicI32::new(0) }; 6];
+/// A trigger counts as pressed (ZL, ZR) past this deflection (of 32767).
+const TRIGGER_PRESS: i32 = 8000;
+/// The left and right stick's radial dead zone (of 32767): drift below it reads as centered.
+const STICK_DEAD_ZONE: f64 = 0.12 * 32767.0;
+
+/// The NpadButton bit for an SDL_GamepadButton, by position (the bottom button is B, as on the
+/// Pro Controller whatever its label), or the d-pad and sticks' clicks.
+fn pad_bit(button: u8) -> Option<u32> {
+    Some(match button {
+        0 => 1,   // south: B
+        1 => 0,   // east: A
+        2 => 3,   // west: Y
+        3 => 2,   // north: X
+        4 => 11,  // back: Minus
+        6 => 10,  // start: Plus
+        7 => 4,   // left stick click
+        8 => 5,   // right stick click
+        9 => 6,   // left shoulder: L
+        10 => 7,  // right shoulder: R
+        11 => 13, // d-pad up
+        12 => 15, // d-pad down
+        13 => 12, // d-pad left
+        14 => 14, // d-pad right
+        _ => return None,
+    })
+}
+
+/// Makes a gamepad's state player 1's, or clears it when none is left.
+fn pad_select(pads: &[u32]) {
+    PAD.store(pads.first().copied().unwrap_or(NO_PAD), Ordering::Relaxed);
+    PAD_BUTTONS.store(0, Ordering::Relaxed);
+    for a in &PAD_AXES {
+        a.store(0, Ordering::Relaxed);
+    }
+}
+
 /// The NpadButton bit for an SDL scancode, or the arrow keys' stick directions as 16..20.
 fn key_bit(scancode: u32) -> Option<u32> {
     Some(match scancode {
@@ -134,6 +178,44 @@ fn pump(screen: &mut Screen) {
                 eprintln!("theseus: switch1: quitting (the window was closed, or the program was interrupted)");
                 std::process::exit(0);
             }
+            sdl::Event::PadAdded { pad } => {
+                let mut pads = PADS.lock().unwrap();
+                pads.push(pad);
+                if PAD.load(Ordering::Relaxed) == NO_PAD {
+                    pad_select(&pads);
+                }
+            }
+            sdl::Event::PadRemoved { pad } => {
+                let mut pads = PADS.lock().unwrap();
+                pads.retain(|&p| p != pad);
+                if PAD.load(Ordering::Relaxed) == pad {
+                    pad_select(&pads);
+                }
+            }
+            sdl::Event::PadButton { pad, button, down } if pad == PAD.load(Ordering::Relaxed) => {
+                if let Some(b) = pad_bit(button) {
+                    if down {
+                        PAD_BUTTONS.fetch_or(1 << b, Ordering::Relaxed);
+                    } else {
+                        PAD_BUTTONS.fetch_and(!(1 << b), Ordering::Relaxed);
+                    }
+                }
+            }
+            sdl::Event::PadAxis { pad, axis, value } if pad == PAD.load(Ordering::Relaxed) => {
+                if let Some(a) = PAD_AXES.get(axis as usize) {
+                    a.store(value as i32, Ordering::Relaxed);
+                }
+                if axis == 4 || axis == 5 {
+                    // ZL and ZR are buttons on the Pro Controller: the triggers' travel is digital.
+                    let bit = 1u64 << (axis as u32 + 4);
+                    if value as i32 > TRIGGER_PRESS {
+                        PAD_BUTTONS.fetch_or(bit, Ordering::Relaxed);
+                    } else {
+                        PAD_BUTTONS.fetch_and(!bit, Ordering::Relaxed);
+                    }
+                }
+            }
+            sdl::Event::PadButton { .. } | sdl::Event::PadAxis { .. } => {}
             sdl::Event::Key { scancode, down } => {
                 if scancode == KEY_F9 && down {
                     BURST.store(BURST_FRAMES, Ordering::Relaxed);
@@ -166,20 +248,33 @@ pub extern "C" fn switch1_display_poll() {
     }
 }
 
-/// Player 1's buttons from the keyboard; `stick` gets the left stick, x then y (up positive).
+/// Player 1's buttons from the gamepad and the keyboard; `sticks` gets the left stick's x and y,
+/// then the right's (up positive, full deflection 0x7fff). A gamepad's stick wins over the
+/// keyboard's arrow keys, which stand in for the left stick.
 ///
 /// # Safety
-/// `stick` points to two writable i32.
+/// `sticks` points to four writable i32.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn switch1_keyboard(stick: *mut i32) -> u64 {
+pub unsafe extern "C" fn switch1_input(sticks: *mut i32) -> u64 {
     let k = KEYS.load(Ordering::Relaxed);
     let axis = |neg: u32, pos: u32| ((k >> pos & 1) as i32 - (k >> neg & 1) as i32) * 0x7fff;
-    // SAFETY: the caller's two i32.
+    let pad = |x: usize, y: usize| {
+        let (x, y) = (PAD_AXES[x].load(Ordering::Relaxed) as f64, PAD_AXES[y].load(Ordering::Relaxed) as f64);
+        if x.hypot(y) < STICK_DEAD_ZONE { (0, 0) } else { (x.min(32767.0) as i32, (-y).min(32767.0) as i32) }
+    };
+    let (lx, ly) = match pad(0, 1) {
+        (0, 0) => (axis(16, 18), axis(19, 17)),
+        p => p,
+    };
+    let (rx, ry) = pad(2, 3);
+    // SAFETY: the caller's four i32.
     unsafe {
-        *stick = axis(16, 18);
-        *stick.add(1) = axis(19, 17);
+        *sticks = lx;
+        *sticks.add(1) = ly;
+        *sticks.add(2) = rx;
+        *sticks.add(3) = ry;
     }
-    k
+    k | PAD_BUTTONS.load(Ordering::Relaxed)
 }
 
 const LAYOUT_PITCH: u32 = 1;

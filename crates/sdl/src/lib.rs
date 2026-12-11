@@ -18,6 +18,7 @@ struct SdlEvent {
 
 const SDL_INIT_AUDIO: u32 = 0x10;
 const SDL_INIT_VIDEO: u32 = 0x20;
+const SDL_INIT_GAMEPAD: u32 = 0x2000;
 const SDL_AUDIO_S16: u32 = 0x8010;
 const SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK: u32 = 0xffff_ffff;
 const SDL_WINDOW_RESIZABLE: u64 = 0x20;
@@ -26,6 +27,11 @@ const SDL_EVENT_QUIT: u32 = 0x100;
 const SDL_EVENT_WINDOW_CLOSE_REQUESTED: u32 = 0x210;
 const SDL_EVENT_KEY_DOWN: u32 = 0x300;
 const SDL_EVENT_KEY_UP: u32 = 0x301;
+const SDL_EVENT_GAMEPAD_AXIS_MOTION: u32 = 0x650;
+const SDL_EVENT_GAMEPAD_BUTTON_DOWN: u32 = 0x651;
+const SDL_EVENT_GAMEPAD_BUTTON_UP: u32 = 0x652;
+const SDL_EVENT_GAMEPAD_ADDED: u32 = 0x653;
+const SDL_EVENT_GAMEPAD_REMOVED: u32 = 0x654;
 
 #[repr(C)]
 struct SdlAudioSpec {
@@ -41,6 +47,7 @@ struct SdlAudioStream {
 
 unsafe extern "C" {
     fn SDL_Init(flags: u32) -> bool;
+    fn SDL_SetHint(name: *const c_char, value: *const c_char) -> bool;
     fn SDL_InitSubSystem(flags: u32) -> bool;
     fn SDL_OpenAudioDeviceStream(
         device: u32,
@@ -56,6 +63,10 @@ unsafe extern "C" {
     fn SDL_Vulkan_CreateSurface(w: *mut SdlWindow, instance: *mut c_void, alloc: *const c_void, out: *mut u64) -> bool;
     fn SDL_GetWindowSizeInPixels(w: *mut SdlWindow, width: *mut c_int, height: *mut c_int) -> bool;
     fn SDL_PollEvent(e: *mut SdlEvent) -> bool;
+    fn SDL_OpenGamepad(id: u32) -> *mut c_void;
+    fn SDL_GetGamepadFromID(id: u32) -> *mut c_void;
+    fn SDL_CloseGamepad(pad: *mut c_void);
+    fn SDL_GetGamepadName(pad: *mut c_void) -> *const c_char;
 }
 
 fn error(what: &str) -> String {
@@ -63,11 +74,32 @@ fn error(what: &str) -> String {
     format!("{what}: {}", unsafe { CStr::from_ptr(SDL_GetError()) }.to_string_lossy())
 }
 
-/// A key's state change, by SDL scancode.
+/// A key's or a gamepad's state change: keys by SDL scancode, gamepads by instance id (`pad`),
+/// SDL_GamepadButton and SDL_GamepadAxis (axes -32768 to 32767, triggers 0 to 32767).
 #[derive(Clone, Copy, Debug)]
 pub enum Event {
     Quit,
-    Key { scancode: u32, down: bool },
+    Key {
+        scancode: u32,
+        down: bool,
+    },
+    PadButton {
+        pad: u32,
+        button: u8,
+        down: bool,
+    },
+    PadAxis {
+        pad: u32,
+        axis: u8,
+        value: i16,
+    },
+    /// A gamepad was connected (and opened) or removed.
+    PadAdded {
+        pad: u32,
+    },
+    PadRemoved {
+        pad: u32,
+    },
 }
 
 pub struct Window {
@@ -83,7 +115,10 @@ impl Window {
         let t = CString::new(title).map_err(|e| e.to_string())?;
         // SAFETY: plain SDL calls with valid arguments.
         unsafe {
-            if !SDL_Init(SDL_INIT_VIDEO) {
+            // A gamepad keeps working while the window is not focused (the game is played with
+            // the terminal or another window in front, too).
+            SDL_SetHint(c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS".as_ptr(), c"1".as_ptr());
+            if !SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD) {
                 return Err(error("SDL_Init"));
             }
             let raw =
@@ -127,6 +162,44 @@ impl Window {
                     if e.rest[33] == 0 {
                         v.push(Event::Key { scancode, down: e.kind == SDL_EVENT_KEY_DOWN });
                     }
+                }
+                // SDL_GamepadButtonEvent and SDL_GamepadAxisEvent: the instance id at byte 16, the
+                // button or axis at 20, then the button's state at 21 or the axis value at 24.
+                SDL_EVENT_GAMEPAD_BUTTON_DOWN | SDL_EVENT_GAMEPAD_BUTTON_UP => v.push(Event::PadButton {
+                    pad: u32::from_ne_bytes(e.rest[12..16].try_into().unwrap()),
+                    button: e.rest[16],
+                    down: e.kind == SDL_EVENT_GAMEPAD_BUTTON_DOWN,
+                }),
+                SDL_EVENT_GAMEPAD_AXIS_MOTION => v.push(Event::PadAxis {
+                    pad: u32::from_ne_bytes(e.rest[12..16].try_into().unwrap()),
+                    axis: e.rest[16],
+                    value: i16::from_ne_bytes(e.rest[20..22].try_into().unwrap()),
+                }),
+                SDL_EVENT_GAMEPAD_ADDED => {
+                    let pad = u32::from_ne_bytes(e.rest[12..16].try_into().unwrap());
+                    // SAFETY: SDL opens the gamepad it just announced; its name is SDL's string.
+                    let name = unsafe {
+                        let g = SDL_OpenGamepad(pad);
+                        if g.is_null() {
+                            eprintln!("theseus: sdl: cannot open gamepad {pad}: {}", error("SDL_OpenGamepad"));
+                            continue;
+                        }
+                        CStr::from_ptr(SDL_GetGamepadName(g)).to_string_lossy().into_owned()
+                    };
+                    eprintln!("theseus: sdl: gamepad {pad} connected: {name}");
+                    v.push(Event::PadAdded { pad });
+                }
+                SDL_EVENT_GAMEPAD_REMOVED => {
+                    let pad = u32::from_ne_bytes(e.rest[12..16].try_into().unwrap());
+                    // SAFETY: closes the handle SDL_OpenGamepad returned, if there is one.
+                    unsafe {
+                        let g = SDL_GetGamepadFromID(pad);
+                        if !g.is_null() {
+                            SDL_CloseGamepad(g);
+                        }
+                    }
+                    eprintln!("theseus: sdl: gamepad {pad} removed");
+                    v.push(Event::PadRemoved { pad });
                 }
                 _ => {}
             }

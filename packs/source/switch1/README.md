@@ -89,7 +89,7 @@ frame's headers again from the picture info and probability tables and decodes i
 `THESEUS_TRACE_VIDEO=1` prints each command buffer's methods and the frames decoded. `vi` serves a layer's buffer queue over
 binder parcels; a 60 Hz thread takes queued buffers, hands the one it puts on screen to the
 display (`rt/`, Rust: a window through SDL3, Vulkan) and signals vsync. `hid` keeps the input
-shared memory with one Pro Controller, driven by the window's keyboard. `audren:u` answers update requests and renders voices (PCM16, float, mono ADPCM) through the
+shared memory with one Pro Controller, driven by a gamepad or the window's keyboard. `audren:u` answers update requests and renders voices (PCM16, float, mono ADPCM) through the
 mix graph on a thread paced by the sink's queue; `audout:u` plays appended PCM buffers. Both feed
 an SDL3 audio stream (`sink.c`); with `THESEUS_HEADLESS` or no device the sink only keeps time.
 `THESEUS_AUDIO=<prefix>` also writes each stream's samples to
@@ -101,7 +101,9 @@ RomFS is read from `romfs.bin` and save data lives in `save/<program id>/` next 
 steps, buttons joined by `+` (`a b x y l r zl zr plus minus left up right down lstick rstick`),
 each held 100 ms from that many seconds after `hid` starts, e.g. `THESEUS_INPUT="40:a 45:plus"`.
 Keys: X Z S A for A B X Y, Q W 1 2 for L R ZL ZR, Return and Backspace for plus and minus, I J K L
-for the d-pad, the arrows for the left stick. `THESEUS_HEADLESS=1` opens no window;
+for the d-pad, the arrows for the left stick. A gamepad (SDL3, hot-pluggable, the first connected
+one) works too, also while the window is not focused: the face buttons by position (the bottom one
+is B), both sticks with a 12% dead zone, the triggers as ZL and ZR. `THESEUS_HEADLESS=1` opens no window;
 `THESEUS_SCREENSHOT=<dir>` writes the frame on screen as `frame-<second>.png` each second it
 changed.
 
