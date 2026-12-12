@@ -206,8 +206,9 @@ AnyPS5's `TechnicalDebt.md`.
 - Shader global memory: LDG finds its storage buffers only from descriptors in constant buffer 0
   at 0x100-0x700 (NVN's layout); reads past the end of a buffer return 0. Compute shaders
   translate STG, RED, ATOM, LDS/STS, BAR and SHFL; a writing shader's buffers are copied, and
-  changed words are written back to guest memory when the GPU finishes, so every draw after a
-  writing dispatch waits for it (`Renderer::sync`). A storage buffer slot that is not 4-byte
+  changed words are written back to guest memory when the GPU finishes. A launch or draw in the
+  same submission reads them from the GPU copy; a read after the submission ends waits for it
+  (`Renderer::sync`). A storage buffer slot that is not 4-byte
   aligned is treated as unbound. Compute shaders with multisampled TLDS, surface stores or
   64-bit atomics are skipped ([translate.rs](../../packs/source/switch1/gpu/src/shader/translate.rs)).
   [correctness]
@@ -295,9 +296,10 @@ AnyPS5's `TechnicalDebt.md`.
   when their memory is reused) wait for all recorded work (`settle`, `finish`), so the CPU's
   recording and the GPU's execution do not overlap. Breath of the Wild's opening cutscene runs
   at about 8 fps (40k draws/s: 400 ms/s recording, 400 ms/s waiting); skipping compute
-  launches or raising the GPU clock does not change that. Forwarding compute writes on the GPU
-  (copies into the stream, or descriptors aliasing the storage copy) removed those waits but was
-  slower in measurement (cause not found). [perf]
+  launches or raising the GPU clock does not change that. Compute writes are now read on the GPU
+  within a submission, and textures over targets of before wait only for the levels the sampler
+  reaches; about two target readbacks per frame still wait, and the wait absorbs all queued GPU
+  work, which this GPU runs at its idle clock because CPU and GPU work in turn. [perf]
 - Breath of the Wild: the lit-scene passes of the Shrine of Resurrection draw full-screen triangles
   with an EQUAL depth test against a D16 "id" depth the previous draw wrote from a G-buffer
   channel; drawing them with ALWAYS lights the landscape, so those tests may reject pixels that

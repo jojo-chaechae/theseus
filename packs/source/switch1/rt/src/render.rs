@@ -377,6 +377,8 @@ struct Writeback {
     /// to once the program is done, in memory the CPU reads fast.
     src: (vk::Buffer, u64),
     back: Option<Buffer>,
+    /// A later launch of the same submission wrote the copy again: `back` is copied anew.
+    again: bool,
     before: Vec<u8>,
 }
 
@@ -1182,34 +1184,113 @@ impl Renderer {
 
     /// `len` bytes of guest memory at host address `host`, in the stream.
     fn guest(&mut self, host: usize, len: usize) -> (vk::Buffer, u64) {
-        // What a compute program wrote there has to be in guest memory first (this may drop the
-        // copies below).
-        self.settle(host, len);
+        // What a compute program of this submission wrote is read from its copy.
+        if let Some(b) = self.forward(host, len) {
+            return b;
+        }
+        // What one of an earlier submission wrote has to be in guest memory first (this may drop
+        // the copies below); what one of this submission's wrote is copied over guest memory's.
+        let gpu = self.on_gpu(host, len);
+        if !gpu {
+            self.settle(host, len);
+        }
         if let Some(&b) = self.uploads.get(&(host, len)) {
             return b;
         }
         let (buf, off, dst) = self.stream(len as u64);
         copy_guest(&mut dst[..len], host);
+        if gpu {
+            self.compose(host, len, (buf, off));
+        }
         self.uploads.insert((host, len), (buf, off));
         self.upload_longest = self.upload_longest.max(len);
         (buf, off)
     }
 
+    /// The copy of `len` bytes at host address `host` that a compute program recorded in the
+    /// submission being recorded wrote, if one holds all of them (at an offset a binding allows).
+    /// It is current for what is recorded after: a barrier follows each launch that writes.
+    fn forward(&self, host: usize, len: usize) -> Option<(vk::Buffer, u64)> {
+        let k = self.forward_index(host, len)?;
+        let w = &self.writebacks[k];
+        Some((w.src.0, w.src.1 + (host - w.host) as u64))
+    }
+
+    fn forward_index(&self, host: usize, len: usize) -> Option<usize> {
+        if !self.recording {
+            return None;
+        }
+        let k = self.writebacks.iter().rposition(|w| w.host < host + len && host < w.host + w.before.len())?;
+        let w = &self.writebacks[k];
+        let inside = w.host <= host && host + len <= w.host + w.before.len();
+        (w.slot == self.current && inside && ((host - w.host.min(host)) as u64).is_multiple_of(ALIGN)).then_some(k)
+    }
+
+    /// Whether what was written over `len` bytes at host address `host` is all on the GPU in this
+    /// submission: no target's copy is on its way to guest memory there, and every compute
+    /// program that wrote there was recorded in this submission ([`compose`](Self::compose)).
+    fn on_gpu(&self, host: usize, len: usize) -> bool {
+        self.recording
+            && !self.pending.iter().any(|p| p.host < host + len && host < p.host + p.size)
+            && self
+                .writebacks
+                .iter()
+                .filter(|w| w.host < host + len && host < w.host + w.before.len())
+                .all(|w| w.slot == self.current)
+    }
+
+    /// Copies what the compute programs of this submission wrote over `len` bytes at host address
+    /// `host` into `dst` (which holds guest memory's bytes), in the order they wrote, for what is
+    /// recorded after.
+    fn compose(&mut self, host: usize, len: usize, dst: (vk::Buffer, u64)) {
+        let hits: Vec<_> = self
+            .writebacks
+            .iter()
+            .filter(|w| w.host < host + len && host < w.host + w.before.len())
+            .map(|w| {
+                let (a, b) = (w.host.max(host), (w.host + w.before.len()).min(host + len));
+                (
+                    w.src.0,
+                    vk::BufferCopy::default()
+                        .src_offset(w.src.1 + (a - w.host) as u64)
+                        .dst_offset(dst.1 + (a - host) as u64)
+                        .size((b - a) as u64),
+                )
+            })
+            .collect();
+        if hits.is_empty() {
+            return;
+        }
+        let c = self.cmd();
+        for (src, region) in hits {
+            // SAFETY: recording outside a rendering; the buffers live until the slot is done; the
+            // barrier after each launch that writes orders this after it.
+            unsafe { self.gpu.device.cmd_copy_buffer(c, src, dst.0, &[region]) };
+        }
+        self.barrier();
+    }
+
+    /// Drops the stream's copies of guest memory over `len` bytes at host address `host`.
+    fn drop_uploads(&mut self, host: usize, len: usize) {
+        if self.uploads.is_empty() {
+            return;
+        }
+        // Uploads starting in [host - longest, host + len) are the candidates.
+        let from = (host.saturating_sub(self.upload_longest), 0);
+        let hit: Vec<_> = self
+            .uploads
+            .range(from..(host + len, 0))
+            .map(|(&k, _)| k)
+            .filter(|&(h, l)| h < host + len && host < h + l)
+            .collect();
+        for k in hit {
+            self.uploads.remove(&k);
+        }
+    }
+
     /// The GPU wrote `len` bytes of guest memory at host address `host`: copies of it are stale.
     pub fn written(&mut self, host: usize, len: usize) {
-        if !self.uploads.is_empty() {
-            // Uploads starting in [host - longest, host + len) are the candidates.
-            let from = (host.saturating_sub(self.upload_longest), 0);
-            let hit: Vec<_> = self
-                .uploads
-                .range(from..(host + len, 0))
-                .map(|(&k, _)| k)
-                .filter(|&(h, l)| h < host + len && host < h + l)
-                .collect();
-            for k in hit {
-                self.uploads.remove(&k);
-            }
-        }
+        self.drop_uploads(host, len);
         if len == 0 || !(host >> 16..=(host + len - 1) >> 16).any(|p| self.texture_pages.contains(&p)) {
             return;
         }
@@ -1384,15 +1465,46 @@ impl Renderer {
                     dst.fill(0);
                     (buffer, offset, 4)
                 }
+                Some((host, len)) if writes && self.forward(host, len).is_some() => {
+                    // A copy an earlier launch of this submission wrote: written in place, after
+                    // what read it.
+                    let k = self.forward_index(host, len).unwrap();
+                    let (buffer, offset) = self.forward(host, len).unwrap();
+                    self.barrier();
+                    self.writebacks[k].again = true;
+                    self.drop_uploads(host, len);
+                    (buffer, offset, len as u64)
+                }
                 Some((host, len)) if writes => {
-                    let (buffer, offset) = *own.entry((host, len)).or_insert_with(|| {
-                        let (buffer, offset, dst) = self.stream(len as u64);
-                        copy_guest(&mut dst[..len], host);
-                        let slot = self.current;
-                        let before = Self::mem(host, len).to_vec();
-                        self.writebacks.push(Writeback { slot, host, src: (buffer, offset), back: None, before });
-                        (buffer, offset)
-                    });
+                    let (buffer, offset) = match own.get(&(host, len)) {
+                        Some(&b) => b,
+                        None => {
+                            let gpu = self.on_gpu(host, len);
+                            if !gpu {
+                                self.settle(host, len);
+                            }
+                            let (buffer, offset, dst) = self.stream(len as u64);
+                            copy_guest(&mut dst[..len], host);
+                            let before = Self::mem(host, len).to_vec();
+                            if gpu {
+                                // What this submission's launches wrote there, which the program
+                                // starts from (and writes back with its own changes).
+                                self.compose(host, len, (buffer, offset));
+                            }
+                            let slot = self.current;
+                            self.writebacks.push(Writeback {
+                                slot,
+                                host,
+                                src: (buffer, offset),
+                                back: None,
+                                again: false,
+                                before,
+                            });
+                            self.drop_uploads(host, len);
+                            own.insert((host, len), (buffer, offset));
+                            (buffer, offset)
+                        }
+                    };
                     (buffer, offset, len as u64)
                 }
                 Some((host, len)) => {
@@ -2161,10 +2273,13 @@ impl Renderer {
                 d.grid, d.block, d.shared
             ));
         }
-        // What an earlier launch wrote to what this one reads has to be in guest memory first.
+        // What a launch of an earlier submission wrote to what this one reads has to be in guest
+        // memory first; one of this submission's is read from its copy.
         let storage = self.shaders[i].shader.storage.clone();
         for &off in &storage {
-            if let Some((host, len)) = Self::storage_range(d.cbufs[0].0, off) {
+            if let Some((host, len)) = Self::storage_range(d.cbufs[0].0, off)
+                && !self.on_gpu(host, len)
+            {
                 self.settle(host, len);
             }
         }
@@ -2172,8 +2287,9 @@ impl Renderer {
         for (n, &(va, size)) in d.cbufs.iter().enumerate() {
             if mask >> n & 1 != 0 && va != 0 && size != 0 {
                 let len = crate::gpu::mapped(va, size as u64) as usize;
-                if len != 0 {
-                    self.settle(crate::gpu::translate(va, len as u64) as usize, len);
+                let host = crate::gpu::translate(va, len as u64) as usize;
+                if len != 0 && !self.on_gpu(host, len) {
+                    self.settle(host, len);
                 }
             }
         }
@@ -2197,14 +2313,22 @@ impl Renderer {
             self.barrier();
             // Copies of what it wrote, to memory the CPU reads fast.
             for k in 0..self.writebacks.len() {
-                if self.writebacks[k].back.is_some() {
+                let w = &mut self.writebacks[k];
+                if w.back.is_some() && !w.again {
                     continue;
                 }
-                let (src, len) = (self.writebacks[k].src, self.writebacks[k].before.len() as u64);
-                let gpu = self.gpu.clone();
-                let back = pooled(&mut self.read_pool, &gpu, len, true);
+                w.again = false;
+                let (src, len) = (w.src, w.before.len() as u64);
+                let back = match w.back.take() {
+                    Some(b) => b,
+                    None => {
+                        let gpu = self.gpu.clone();
+                        pooled(&mut self.read_pool, &gpu, len, true)
+                    }
+                };
                 let region = vk::BufferCopy::default().src_offset(src.1).size(len);
-                // SAFETY: recording; the buffers live until the slot is done.
+                // SAFETY: recording; the buffers live until the slot is done; the barrier above
+                // orders this copy after the launch and an earlier copy into `back`.
                 unsafe { self.gpu.device.cmd_copy_buffer(c, src.0, back.buffer, &[region]) };
                 self.writebacks[k].back = Some(back);
             }

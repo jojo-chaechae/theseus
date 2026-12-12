@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` reads what a compute launch wrote from the GPU when a later launch or draw of the same
+  submission reads it (as storage, a constant buffer or index data) instead of waiting for the GPU
+  to finish and copying it back. Breath of the Wild's gameplay waited about 70 times a second.
 - `switch1` keeps recently used render targets and transfer buffers available for reuse when
   the pools fill up.
 - `switch1` reuses the transfer buffer for depth comparisons on color textures and skips the
