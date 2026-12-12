@@ -1,8 +1,14 @@
 // The runtime platform layer (PAL): what the core runtime and source platform packs need from the
-// host OS beyond C and POSIX threads. One implementation per host OS family in runtime/pal/; the
-// builder compiles the one for the target and defines its THESEUS_PAL_<NAME> macro:
+// host OS. One implementation per host OS family in runtime/pal/; the builder compiles the one for
+// the target and defines its THESEUS_PAL_<NAME> macro:
 //   posix  Linux (and later macOS, Android)
 //   orbis  PS4, as a payload of the console's ELF loader
+//
+// Outside the PAL, runtime C uses only what means the same on every host: the C library's string,
+// memory, formatting and environment functions, write and _exit, setjmp, and POSIX threads. Every
+// call whose constants or structures differ between hosts (mappings, files, clocks, signals, error
+// numbers) goes through here. The ps4 target compiles with the OpenOrbis headers, which carry
+// Linux values, against the console's FreeBSD-based system libraries.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -13,18 +19,35 @@
 size_t pal_page_size(void);
 
 // Maps [addr, addr + size) read-write and zero-filled at exactly addr, failing instead of replacing
-// a mapping already there. addr and size are multiples of the page size. Returns 0 or an errno
-// value.
+// a mapping already there. addr and size are multiples of the page size. Returns 0 or the host's
+// error number (for strerror).
 int pal_map_fixed(uint64_t addr, uint64_t size);
 
+// Maps size bytes read-write and zero-filled anywhere; NULL when it cannot.
+void *pal_map(size_t size);
+
+// Maps a file read-only for the life of the program. Returns 0 or the host's error number.
+int pal_map_file(const char *path, const uint8_t **data, size_t *size);
+
+// Monotonic time in nanoseconds.
+uint64_t pal_now_ns(void);
+
 // Address-keyed waiting (Linux futex, FreeBSD umtx): pal_wait sleeps while *addr == expected, at
-// most timeout_ns (negative: no limit). Returns 0 when woken (spuriously too), or EAGAIN (the value
-// differed), ETIMEDOUT or EINTR. pal_wake wakes up to n waiters on addr (INT32_MAX: all).
+// most timeout_ns (negative: no limit). pal_wake wakes up to n waiters on addr (INT32_MAX: all).
+enum {
+    PAL_WOKEN, // woken, or spuriously: the caller checks its condition again
+    PAL_AGAIN, // *addr was not expected
+    PAL_TIMEDOUT,
+    PAL_INTERRUPTED,
+};
 int pal_wait(uint32_t *addr, uint32_t expected, int64_t timeout_ns);
 void pal_wake(uint32_t *addr, int32_t n);
 
-// The host pc in a signal handler's ucontext, or 0 where the PAL cannot tell.
-uint64_t pal_fault_pc(const void *ucontext);
+// Memory faults (SIGSEGV, SIGBUS): report is called on the faulting thread with the address, the
+// host pc (0 where the PAL cannot tell) and whether it was a bus error; then the host's default
+// action runs (a crash report, under a debugger a stop). report may only use async-signal-safe
+// calls.
+void pal_on_fault(void (*report)(uint64_t addr, uint64_t pc, int bus));
 
 // One pointer per host thread for the core runtime's own state. The core does not use ELF TLS
 // (__thread): the PS4's ELF loader does not set it up for the payload.

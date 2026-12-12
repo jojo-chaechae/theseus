@@ -369,6 +369,7 @@ AnyPS5's `TechnicalDebt.md`.
   fatal ([linux.c](../../packs/source/a64-linux-test/runtime/linux.c)). [correctness]
 - `futex` wake returns 0, not the number of threads woken: the PAL's wake does not report it.
   [silent-stub]
+- A failed `write` returns EIO whatever the host's error was. [silent-stub]
 - `exit` on the main thread ends the process even while other threads run; thread ids are the
   pack's own (1000 up), not the host's. [correctness]
 - The initial stack has argc 0, no argv, no environment and no auxv entries. [correctness]

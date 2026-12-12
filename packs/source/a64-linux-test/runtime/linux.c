@@ -4,7 +4,6 @@
 #include "theseus/pal.h"
 #include "theseus/rt.h"
 
-#include <errno.h>
 #include <sched.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -24,6 +23,14 @@ static LinuxThread *me(void) {
     LinuxThread *t = rt_thread_data();
     return t ? t : &main_thread;
 }
+
+// Linux error numbers, as the guest sees them.
+enum {
+    L_EINTR = 4,
+    L_EIO = 5,
+    L_EAGAIN = 11,
+    L_ETIMEDOUT = 110,
+};
 
 enum {
     L_FUTEX_WAIT = 0,
@@ -82,8 +89,6 @@ static _Noreturn void thread_exit(int code) {
     rt_thread_exit();
 }
 
-static uint64_t ret(long r) { return r < 0 ? (uint64_t)(int64_t)-errno : (uint64_t)r; }
-
 void plat_start(ThCtx *c, uint64_t stack_top) {
     // Linux's initial stack: argc, argv[] NULL, envp[] NULL, auxv AT_NULL.
     uint64_t sp = (stack_top - 64) & ~15ull;
@@ -96,8 +101,9 @@ void plat_svc(ThCtx *c, uint32_t imm) {
     (void)imm;
     switch (c->x[8]) {
     case 64: { // write
+        // Error numbers differ between hosts (see pal.h); every failure is EIO here.
         ssize_t r = write((int)c->x[0], (const void *)c->x[1], (size_t)c->x[2]);
-        c->x[0] = r < 0 ? (uint64_t)(int64_t)-errno : (uint64_t)r;
+        c->x[0] = r < 0 ? (uint64_t)-L_EIO : (uint64_t)r;
         return;
     }
     case 93: // exit
@@ -112,8 +118,9 @@ void plat_svc(ThCtx *c, uint32_t imm) {
         int cmd = (int)c->x[1] & ~L_FUTEX_PRIVATE_FLAG;
         if (cmd == L_FUTEX_WAIT) {
             const int64_t *ts = (const int64_t *)c->x[3]; // tv_sec, tv_nsec: the same on both sides
-            int e = pal_wait((uint32_t *)c->x[0], (uint32_t)c->x[2], ts ? ts[0] * 1000000000 + ts[1] : -1);
-            c->x[0] = e ? (uint64_t)(int64_t)-e : 0;
+            static const int64_t err[] = {[PAL_WOKEN] = 0, [PAL_AGAIN] = -L_EAGAIN, [PAL_TIMEDOUT] = -L_ETIMEDOUT,
+                                          [PAL_INTERRUPTED] = -L_EINTR};
+            c->x[0] = (uint64_t)err[pal_wait((uint32_t *)c->x[0], (uint32_t)c->x[2], ts ? ts[0] * 1000000000 + ts[1] : -1)];
             return;
         }
         if (cmd == L_FUTEX_WAKE) {
@@ -125,7 +132,8 @@ void plat_svc(ThCtx *c, uint32_t imm) {
         rt_fatal("a64-linux-test: futex op %#llx", (unsigned long long)c->x[1]);
     }
     case 124: // sched_yield
-        c->x[0] = ret(sched_yield());
+        sched_yield();
+        c->x[0] = 0;
         return;
     case 178: // gettid
         c->x[0] = (uint64_t)me()->tid;

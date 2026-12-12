@@ -3,19 +3,14 @@
 #include "theseus/pal.h"
 #include "theseus/rt.h"
 
-#include <errno.h>
-#include <fcntl.h>
+// OS calls beyond those pal.h lists as the same everywhere go through the PAL.
 #include <pthread.h>
 #include <setjmp.h>
-#include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -165,9 +160,8 @@ uint64_t rt_sysread(ThCtx *c, uint32_t reg) {
         return 19200000;
     case TH_SYS_CNTPCT_EL0:
     case TH_SYS_CNTVCT_EL0: {
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        return (uint64_t)ts.tv_sec * 19200000ull + (uint64_t)ts.tv_nsec * 192ull / 10000ull;
+        uint64_t ns = pal_now_ns();
+        return ns / 1000000000u * 19200000ull + ns % 1000000000u * 192ull / 10000ull;
     }
     case TH_SYS_CTR_EL0:
         return 0x8444c004; // 64-byte lines, as common Cortex cores report
@@ -299,19 +293,6 @@ int rt_image_segment(int i, uint64_t *vaddr, uint64_t *memsz, uint32_t *flags) {
     return 1;
 }
 
-// The guest ELF file's bytes, mapped (or the copy the program carries) for the life of the program.
-static const uint8_t *read_image(const char *path, size_t *len) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) rt_fatal("image %s: %s", path, strerror(errno));
-    struct stat st;
-    fstat(fd, &st);
-    *len = (size_t)st.st_size;
-    uint8_t *b = mmap(NULL, *len, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (b == MAP_FAILED) rt_fatal("image %s: %s", path, strerror(errno));
-    return b;
-}
-
 static void load_image(const uint8_t *b, size_t len) {
     if (len < 64 || memcmp(b, "\x7f" "ELF", 4) != 0) rt_fatal("image: not an ELF file");
 
@@ -401,27 +382,14 @@ const char *th_game_setting(const char *name) {
     rt_fatal("the game pack has no setting %s", name);
 }
 
-static void on_fault(int sig, siginfo_t *si, void *uc) {
+static void report_fault(uint64_t addr, uint64_t pc, int bus) {
     char msg[256];
-    unsigned long long host_pc = pal_fault_pc(uc);
     uint64_t fn = rt_interp_current();
-    int n = snprintf(msg, sizeof msg, "theseus: %s at address %#llx (host pc %#llx)%s", sig == SIGBUS ? "bus error" : "memory fault",
-                     (unsigned long long)(uintptr_t)si->si_addr, host_pc, fn ? "" : "\n");
+    int n = snprintf(msg, sizeof msg, "theseus: %s at address %#llx (host pc %#llx)%s", bus ? "bus error" : "memory fault",
+                     (unsigned long long)addr, (unsigned long long)pc, fn ? "" : "\n");
     if (fn && n > 0 && (size_t)n < sizeof msg)
         n += snprintf(msg + n, sizeof msg - (size_t)n, ", interpreting guest function %#llx\n", (unsigned long long)fn);
     if (n > 0) write(2, msg, (size_t)n < sizeof msg ? (size_t)n : sizeof msg - 1);
-    signal(sig, SIG_DFL);
-    raise(sig);
-}
-
-static void install_fault_report(void) {
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_sigaction = on_fault;
-    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGSEGV, &sa, NULL);
-    sigaction(SIGBUS, &sa, NULL);
 }
 
 int main(int argc, char **argv) {
@@ -436,19 +404,21 @@ int main(int argc, char **argv) {
     if (!path && theseus_image_data) {
         image = theseus_image_data, image_size = theseus_image_size;
     } else {
-        image = read_image(path ? path : theseus_image_path, &image_size);
+        if (!path) path = theseus_image_path;
+        int e = pal_map_file(path, &image, &image_size);
+        if (e) rt_fatal("image %s: %s", path, strerror(e));
     }
     load_image(image, image_size);
     const char *miss_log = getenv("THESEUS_MISS_LOG");
     if (!miss_log) miss_log = theseus_miss_log;
     rt_interp_init(image, image_size, miss_log, theseus_fn_table, theseus_fn_count);
-    install_fault_report();
+    pal_on_fault(report_fault);
 
     static ThCtx ctx;
     ctx.excl_addr = ~0ull;
     size_t stack_size = 8u << 20;
-    void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (stack == MAP_FAILED) rt_fatal("cannot allocate the guest stack");
+    void *stack = pal_map(stack_size);
+    if (!stack) rt_fatal("cannot allocate the guest stack");
     ctx.x[30] = 0; // returning from the entry ends the program (see thread_main)
     plat_start(&ctx, (uint64_t)stack + stack_size);
     for (uint64_t pc = theseus_entry; pc; pc = ctx.pc) rt_lookup(&ctx, pc)(&ctx);

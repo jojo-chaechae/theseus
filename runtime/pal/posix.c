@@ -3,9 +3,12 @@
 #include "theseus/pal.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -35,22 +38,74 @@ int pal_map_fixed(uint64_t addr, uint64_t size) {
     return 0;
 }
 
+void *pal_map(size_t size) {
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+int pal_map_file(const char *path, const uint8_t **data, size_t *size) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return errno;
+    struct stat st;
+    if (fstat(fd, &st)) {
+        int e = errno;
+        close(fd);
+        return e;
+    }
+    void *p = st.st_size ? mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0) : (void *)"";
+    int e = errno;
+    close(fd);
+    if (p == MAP_FAILED) return e;
+    *data = p, *size = (size_t)st.st_size;
+    return 0;
+}
+
+uint64_t pal_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+
 int pal_wait(uint32_t *addr, uint32_t expected, int64_t timeout_ns) {
     struct timespec ts, *t = NULL;
     if (timeout_ns >= 0) {
         ts.tv_sec = timeout_ns / 1000000000, ts.tv_nsec = timeout_ns % 1000000000;
         t = &ts;
     }
-    if (syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, expected, t, NULL, 0) == 0) return 0;
-    return errno;
+    if (syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, expected, t, NULL, 0) == 0) return PAL_WOKEN;
+    switch (errno) {
+    case EAGAIN:
+        return PAL_AGAIN;
+    case ETIMEDOUT:
+        return PAL_TIMEDOUT;
+    default:
+        return PAL_INTERRUPTED;
+    }
 }
 
 void pal_wake(uint32_t *addr, int32_t n) { syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0); }
 
-uint64_t pal_fault_pc(const void *uc) {
+static void (*fault_report)(uint64_t addr, uint64_t pc, int bus);
+
+static void on_fault(int sig, siginfo_t *si, void *uc) {
+    uint64_t pc = 0;
 #if defined(__x86_64__)
-    return (uint64_t)((const ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
+    pc = (uint64_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
 #elif defined(__aarch64__)
-    return (uint64_t)((const ucontext_t *)uc)->uc_mcontext.pc;
+    pc = (uint64_t)((ucontext_t *)uc)->uc_mcontext.pc;
 #endif
+    fault_report((uint64_t)(uintptr_t)si->si_addr, pc, sig == SIGBUS);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+void pal_on_fault(void (*report)(uint64_t addr, uint64_t pc, int bus)) {
+    fault_report = report;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_fault;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
 }
