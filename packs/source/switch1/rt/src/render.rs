@@ -337,6 +337,7 @@ struct Part {
 /// A texture made from guest memory: its image, the guest memory (host address and size) and
 /// that memory's hash when it was copied, and the submission it was last checked in.
 struct Texture {
+    registration: u64,
     /// Changes on guest uploads and on each level copied from a target.
     version: u64,
     image: Image,
@@ -680,6 +681,7 @@ struct DirectView {
 /// without changing the handle, so compare both entries before reusing the pair.
 #[derive(Clone, Copy)]
 struct Sample {
+    registrations: [u64; 2],
     header: [u32; 8],
     sampler: [u32; 8],
     kind: shader::TextureKind,
@@ -2218,8 +2220,15 @@ impl Renderer {
                 r[0x55f], r[0x559]
             ));
         }
-        let tw = read_words::<8>(va_of(r[0x55d], r[0x55e]) + ti as u64 * 32);
-        let sw = read_words::<8>(va_of(r[0x557], r[0x558]) + si as u64 * 32);
+        let header = va_of(r[0x55d], r[0x55e]);
+        let sampler = va_of(r[0x557], r[0x558]);
+        let tw = read_words::<8>(header + ti as u64 * 32);
+        let sw = read_words::<8>(sampler + si as u64 * 32);
+        let registrations = if env_flag!("THESEUS_NVN_RECORD") {
+            [textures::registration(header, ti, false, &tw), textures::registration(sampler, si, true, &sw)]
+        } else {
+            [0; 2]
+        };
         // A header is often used with several samplers. Mix both indices and keep
         // two candidates per bucket, promoting the last hit to the front.
         let hash = ti.wrapping_mul(0x9e37_79b9) ^ si.wrapping_mul(0x85eb_ca6b);
@@ -2229,6 +2238,7 @@ impl Renderer {
             for index in slot..slot + 2 {
                 let Some(hit) = &self.samples[index] else { continue };
                 if hit.kind == t.kind
+                    && hit.registrations == registrations
                     && hit.header == tw
                     && hit.sampler == sw
                     && self.epoch <= hit.direct.until
@@ -2285,10 +2295,11 @@ impl Renderer {
             k => fatal(format!("{k:?} textures are not implemented")),
         };
         let tsc = Tsc::decode(&sw);
-        let (view, direct) = self.texture(&tw, &tic, ty, t.depth, (tsc.min_lod, tsc.max_lod));
+        let (view, direct) = self.texture(&tw, registrations[0], &tic, ty, t.depth, (tsc.min_lod, tsc.max_lod));
         if ordinary && let Some(direct) = direct {
             self.samples.swap(slot, slot + 1);
             self.samples[slot] = Some(Sample {
+                registrations,
                 header: tw,
                 sampler: sampler_entry,
                 kind: t.kind,
@@ -2307,6 +2318,7 @@ impl Renderer {
     fn texture(
         &mut self,
         tw: &[u32; 8],
+        registration: u64,
         tic: &Tic,
         ty: vk::ImageViewType,
         compare: bool,
@@ -2364,6 +2376,7 @@ impl Renderer {
         // storage was clear of GPU writes, and only until the next hash check or new writer.
         if !compare
             && let Some(t) = self.textures.get(tw)
+            && t.registration == registration
             && let Some((generation, kind, view)) = t.direct
             && ty == kind
             && t.host == host
@@ -2574,6 +2587,7 @@ impl Renderer {
             self.textures.insert(
                 *tw,
                 Texture {
+                    registration,
                     image,
                     host,
                     size,
@@ -2590,7 +2604,7 @@ impl Renderer {
         // A texture that has not changed for a while is checked every few submissions instead of at
         // each (up to 24): a change then shows up a fraction of a frame late, and re-hashing the
         // whole of memory every submission took a fifth of the render thread.
-        if epoch.wrapping_sub(t.checked) > t.stable.min(23) {
+        if registration != t.registration || epoch.wrapping_sub(t.checked) > t.stable.min(23) {
             let t0 = std::time::Instant::now();
             let h = tex::hash(mem);
             perf::add(&perf::HASHES, 1);
@@ -2610,7 +2624,7 @@ impl Renderer {
             } else {
                 t.stable += 1;
             }
-            (t.hash, t.checked) = (h, epoch);
+            (t.hash, t.checked, t.registration) = (h, epoch, registration);
         }
         // A level the draw renders to stays in the view, with what it held before the draw (as the
         // hardware reads it): the game builds a mip chain by rendering each level from another and

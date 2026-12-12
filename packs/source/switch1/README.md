@@ -231,6 +231,42 @@ says -1..1), scissor 0 (0x380), culling (0x646-0x648), depth (0x4b3, 0x4ba, 0x4c
 Indexed draws read IndexBuffer (0x5f2: address, 0x5f6 format u8/u16/u32, 0x5f7 first, 0x5f8
 count) with BaseVertex 0x50d; direct draws 0x35d first, 0x35e count; BaseInstance is 0x50e.
 
+### NVN resources
+
+`THESEUS_NVN_RECORD=1` enables `runtime/nvn_resources.c`. The guest still runs every function.
+Setters update copyable guest values. Initialize reads the supplied builder and Register reads
+the supplied view. Each slot owns its description even if the source is finalized. Each new
+registration gets a revision. The renderer matches a slot by translated pool base, index,
+kind and all 32 descriptor bytes. The driver's TIC and TSC feed the existing format, sampler
+and mip layout code. Re-registering a texture invalidates the fast view and content check
+even if the TIC is identical. Unmatched slots retain the original Maxwell checks.
+`THESEUS_TRACE_NVN_OPS=1` adds global registered and unmatched descriptor reads since the
+last report. An unchanged registration does not rule out CPU writes to texels.
+
+ABI sizes here and below use the Peanuts Native study header. To locate the following fields,
+run the original setters with distinct synthetic arguments on zeroed values and compare the
+changed bytes. Offsets are hexadecimal, fields little endian.
+
+| Value | Size | Fields |
+|---|---:|---|
+| Memory pool builder | 40 | flags 04, CPU base 10, size 18 |
+| Buffer builder | 40 | pool 10, byte offset 18, size 20 |
+| Texture builder | 80 | device 08, pool 10, offset 18, flags 20, target 24, width/height/depth 28/2c/30, levels 34, format 38, samples 3c, four 32-bit swizzles 40..4c, depth/stencil mode 50, packaged layout bits 54, stride 58 |
+| Texture view | 28 | 16-bit first layer and count 00/02, byte first level and count 04/05, target 06, enables 07 (bits 0..5 for levels, layers, format, swizzle, depth/stencil, target), format 08, four byte swizzles 0c |
+| Sampler builder | 60 | device 00, floats min/max LOD, bias and anisotropy 08..14, border 1c, packed wrap/reduction 2c..2d, min/mag nibbles 2e, comparison 2f |
+
+Texture target determines whether depth is a spatial extent or an array count. The default
+texture is target 1, one level, swizzles 2,3,4,5. Size2D also writes depth 1. The opaque
+memory pool, buffer, texture and sampler occupy 100, 30, c0 and 30 hex bytes respectively.
+TexturePool and SamplerPool are each 20 hex bytes. Initialize takes memory pool, byte offset
+and signed slot count in x1..x3. Register takes slot and object in w1/x2 and an optional view
+in x3 for textures. DeviceGetTextureHandle takes texture and sampler indices in w1/w2.
+Separate handles take one index. Preserve all 64 result bits. The shader-visible low word
+uses bits 0..19 for texture and 20..31 for sampler. The upper word can be nonzero.
+
+Run the synthetic resource test from the repository root with
+`clang -I runtime/include packs/source/switch1/tests/nvn_resources.c -pthread -o /tmp/test-resources && /tmp/test-resources`.
+
 ### NVN object and queue observations
 
 `runtime/nvn_trace.c` wraps the guest bootstrap loader and device procedure lookup. A

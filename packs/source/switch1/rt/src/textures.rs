@@ -232,3 +232,16 @@ pub fn sampler(gpu: &Gpu, s: &Tsc) -> Result<(vk::SamplerCreateInfo<'static>, Op
         .border_color(border);
     Ok((info, custom))
 }
+
+/// Identify a registered view by its pool storage and index. Zero keeps the Maxwell cache
+/// rules for unobserved pools and descriptors changed outside the registration API.
+pub fn registration(pool: u64, index: u32, sampler: bool, words: &[u32; 8]) -> u64 {
+    unsafe extern "C" {
+        fn nvn_descriptor(base: u64, index: u32, sampler: i32, words: *const u32) -> u64;
+    }
+    // Only the accessed slot is required to be mapped. Its translation may have changed.
+    let offset = u64::from(index) * 32;
+    let address = crate::gpu::translate(pool + offset, 32) as u64;
+    // SAFETY: words spans one descriptor and is borrowed only for this call.
+    unsafe { nvn_descriptor(address.wrapping_sub(offset), index, sampler.into(), words.as_ptr()) }
+}

@@ -1,5 +1,5 @@
 // From the repository root, compile with
-// clang -I runtime/include packs/source/switch1/{tests/nvn,runtime/nvn_trace}.c -pthread -o /tmp/test-nvn
+// clang -I runtime/include packs/source/switch1/{tests/nvn,runtime/nvn_trace,runtime/nvn_resources}.c -pthread -o /tmp/test-nvn
 #include "../runtime/horizon.h"
 #include "../runtime/nvn_ops.c"
 #include <assert.h>

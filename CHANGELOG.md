@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: `THESEUS_NVN_RECORD=1` tracks NVN resource lifetimes, handle mappings and
+  descriptor registrations. The Maxwell renderer checks registration changes on view reuse.
+
 - `switch1` records NVN object lifetimes and recent queue operations alongside the guest
   driver. `THESEUS_TRACE_NVN_OPS=1` reports per-queue serials and counts about once a second.
 

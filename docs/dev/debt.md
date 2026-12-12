@@ -115,6 +115,12 @@ AnyPS5's `TechnicalDebt.md`.
 - NVN wrappers see calls through addresses handed out by the loader. Direct lifted calls inside
   the driver bypass them. Different adapters at one address cannot be distinguished. [correctness]
 
+- [NVN resource recording](../../packs/source/switch1/runtime/nvn_resources.c) uses the tested
+  builder layouts. Copied objects can lack an initialization record. Only CPU-backed descriptor
+  pools resolve by address. Virtual mappings, storage writes and pending descriptor versions
+  are not tracked. The renderer still reads descriptors and hashes texels because registration
+  does not imply immutable contents. Two extra locked lookups per sample in recording mode.
+  [correctness] [perf]
 - NVN observations are a rolling history ordered after guest calls return. A replay consumer
   will need lossless publication in submission order, resource lifetimes through GPU completion,
   and synchronization across queue and surface operations. The history owns only the handle

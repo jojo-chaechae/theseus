@@ -16,12 +16,17 @@
 #define REPORT_SECS 10
 
 static int trace;
+static int record;
 static void get_proc(ThCtx *c, ThGuestFn original);
 
 // An adapter saves its typed arguments from ThCtx before calling original(c). The result
 // registers belong to the guest and may also be set by an adapter replacing the call.
 static NvnAdapter adapter_for(const char *name) {
     if (!strcmp(name, "nvnDeviceGetProcAddress")) return get_proc;
+    if (record) {
+        NvnAdapter adapter = nvn_resource_adapter(name);
+        if (adapter) return adapter;
+    }
     return nvn_ops_adapter(name);
 }
 
@@ -171,8 +176,9 @@ static void *report(void *arg) {
 
 void nvn_start(void) {
     trace = getenv("THESEUS_TRACE_NVN") != NULL;
+    record = getenv("THESEUS_NVN_RECORD") != NULL;
     int ops = getenv("THESEUS_TRACE_NVN_OPS") != NULL;
-    if (!trace && !ops && !cfg.nvn_bootstrap) return;
+    if (!trace && !ops && !record && !cfg.nvn_bootstrap) return;
     nvn_ops_start(ops);
     if (!cfg.nvn_bootstrap) rt_fatal("switch1: NVN trace: the title has no nvnBootstrapLoader");
     rt_replace(cfg.nvn_bootstrap, bootstrap);

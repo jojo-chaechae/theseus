@@ -102,6 +102,7 @@ static void lifetime(ThCtx *c, ThGuestFn original, enum Kind kind, int init) {
     uint64_t address = c->x[0], arg = c->x[1];
     original(c);
     if (init && !(uint8_t)c->x[0]) return;
+    if (kind == DEVICE) nvn_forget_handles(address);
     pthread_mutex_lock(&lock);
     Object **p = lookup(address, kind);
     retire(p);
@@ -143,12 +144,15 @@ static void report(uint64_t address, Stream *s, const Op *op) {
     s->counts[op->action]++;
     s->handles += op->count;
     if (now - s->since < 1000000000) return;
+    uint64_t known, unknown;
+    nvn_registration_counts(&known, &unknown);
     fprintf(stderr, "nvn ops: queue=%#" PRIx64 " serial=%" PRIu64 " %.3fs submit=%" PRIu64
             " handles=%" PRIu64 " fence=%" PRIu64 " wait=%" PRIu64 " flush=%" PRIu64
             " finish=%" PRIu64 " present=%" PRIu64 " global_host_waits=%" PRIu64
-            " global_acquires=%" PRIu64 "\n", address, s->serial, (now - s->since) / 1e9,
+            " global_acquires=%" PRIu64 " registered=%" PRIu64 " unmatched=%" PRIu64 "\n", address, s->serial, (now - s->since) / 1e9,
             s->counts[SUBMIT], s->handles, s->counts[FENCE], s->counts[WAIT], s->counts[FLUSH],
-            s->counts[FINISH], s->counts[PRESENT], host_waits - s->last_waits, acquires - s->last_acquires);
+            s->counts[FINISH], s->counts[PRESENT], host_waits - s->last_waits, acquires - s->last_acquires,
+            known, unknown);
     s->last_waits = host_waits;
     s->last_acquires = acquires;
     memset(s->counts, 0, sizeof s->counts);
