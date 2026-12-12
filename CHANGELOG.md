@@ -4,6 +4,11 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: marking the pages a draw reads in place skips ranges already marked for the
+  submission being recorded, and pages already at that mark, instead of an atomic maximum on
+  every page of every vertex and index range. The reference game's walk goes from about 85 to
+  about 88 fps (three interleaved runs each).
+
 - Release builds use fat LTO with one codegen unit. The reference game's walk goes from about
   84 to about 89 fps (render thread 8.3 to 7.7 ms a frame, three interleaved runs each).
 

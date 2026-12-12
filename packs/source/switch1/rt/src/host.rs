@@ -151,9 +151,26 @@ fn pages(host: usize, len: usize) -> impl Iterator<Item = &'static AtomicU64> {
 }
 
 /// Work that reaches timeline value `value` reads the `len` bytes at `host` in place.
+/// Draws read the same vertex and index ranges over and over, so the ranges already marked with
+/// `value` are remembered (by the render thread, the one caller) and skipped.
 pub fn mark(host: usize, len: usize, value: u64) {
+    thread_local! {
+        static SEEN: std::cell::RefCell<[(usize, usize, u64); 256]> = const { std::cell::RefCell::new([(0, 0, 0); 256]) };
+    }
+    let slot = ((host >> 4) ^ (len << 7) ^ (host >> 13)) & 255;
+    let fresh = SEEN.with_borrow_mut(|seen| {
+        let e = &mut seen[slot];
+        let fresh = *e != (host, len, value);
+        *e = (host, len, value);
+        fresh
+    });
+    if !fresh {
+        return;
+    }
     for p in pages(host, len) {
-        p.fetch_max(value, Relaxed);
+        if p.load(Relaxed) < value {
+            p.fetch_max(value, Relaxed);
+        }
     }
 }
 
