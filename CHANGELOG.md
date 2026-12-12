@@ -4,6 +4,11 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: finding the import that holds a range read in place asks a 64-slot cache of recent
+  finds (by 1 MiB block, emptied when an import is dropped) before the import tree. The reference
+  game's walk goes from about 88.5 to about 91 fps (render thread 7.8 to 7.5 ms a frame, three
+  interleaved runs each).
+
 - `switch1`: marking the pages a draw reads in place skips ranges already marked for the
   submission being recorded, and pages already at that mark, instead of an atomic maximum on
   every page of every vertex and index range. The reference game's walk goes from about 85 to

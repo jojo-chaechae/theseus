@@ -38,6 +38,10 @@ pub struct Imports {
     seq: u64,
     /// By start address; imports do not overlap.
     imports: BTreeMap<usize, Import>,
+    /// The import last found for each 1 MiB block (start, end, buffer; a null buffer for memory
+    /// that cannot be imported), so draws, which read the same few regions over and over, skip the
+    /// tree. Emptied whenever an import is dropped.
+    recent: [(usize, usize, vk::Buffer); 64],
 }
 
 impl Imports {
@@ -49,7 +53,7 @@ impl Imports {
             .map(|a| a as usize);
         // SAFETY: a plain read.
         let seq = unsafe { gpu_host_seq() };
-        Imports { gpu, align, seq, imports: BTreeMap::new() }
+        Imports { gpu, align, seq, imports: BTreeMap::new(), recent: [(0, 0, vk::Buffer::null()); 64] }
     }
 
     /// The buffer and offset that hold the `len` bytes at host address `host`, if they can be
@@ -61,6 +65,10 @@ impl Imports {
             return None;
         }
         self.poll(retired);
+        let slot = self.recent[(host >> 20) & 63];
+        if slot.0 <= host && host < slot.1 {
+            return (slot.2 != vk::Buffer::null() && host + len <= slot.1).then(|| (slot.2, (host - slot.0) as u64));
+        }
         let found = self.imports.range(..=host).next_back().filter(|(_, i)| host < i.hi);
         let (lo, i) = match found {
             Some((&lo, i)) => (lo, i),
@@ -74,6 +82,7 @@ impl Imports {
                 (lo, &*self.imports.entry(lo).or_insert(i))
             }
         };
+        self.recent[(host >> 20) & 63] = (lo, i.hi, i.buffer.as_ref().map_or(vk::Buffer::null(), |b| b.buffer));
         let b = i.buffer.as_ref()?;
         (host + len <= i.hi).then(|| (b.buffer, (host - lo) as u64))
     }
@@ -84,6 +93,7 @@ impl Imports {
         if unsafe { gpu_host_seq() } == self.seq {
             return;
         }
+        self.recent = [(0, 0, vk::Buffer::null()); 64];
         loop {
             let mut out = [0u64; 32];
             // SAFETY: room for 16 changes.
