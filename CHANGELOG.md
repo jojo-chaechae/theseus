@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` skips searches through queued GPU writes when no marked page overlaps an upload
+  or a guest memory read.
+
 - `switch1` copies 16-bit and 32-bit draw indices in fixed-width loops that also find the
   vertex range and replace primitive restart markers.
 

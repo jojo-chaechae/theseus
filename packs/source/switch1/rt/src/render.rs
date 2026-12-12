@@ -403,6 +403,26 @@ struct Writeback {
     before: Vec<u8>,
 }
 
+/// Coarse rejection for the outstanding GPU writes. Each bit covers a 64 KiB page,
+/// aliased every 4 GiB. A hit always goes through the exact range checks.
+struct WritePages(Box<[u64; 1024]>);
+
+impl WritePages {
+    fn pages(host: usize, len: usize) -> std::ops::RangeInclusive<usize> {
+        host >> 16..=(host + len.saturating_sub(1)) >> 16
+    }
+
+    fn insert(&mut self, host: usize, len: usize) {
+        for p in Self::pages(host, len) {
+            self.0[(p >> 6) % self.0.len()] |= 1 << (p & 63);
+        }
+    }
+
+    fn overlaps(&self, host: usize, len: usize) -> bool {
+        Self::pages(host, len).any(|p| self.0[(p >> 6) % self.0.len()] & (1 << (p & 63)) != 0)
+    }
+}
+
 pub struct Renderer {
     gpu: Arc<Gpu>,
     pool: vk::CommandPool,
@@ -436,6 +456,7 @@ pub struct Renderer {
     read_pool: Vec<Buffer>,
     /// Writebacks of dropped targets, oldest first.
     pending: Vec<Pending>,
+    write_pages: WritePages,
     /// Storage buffers compute programs wrote, to be written to guest memory when done.
     writebacks: Vec<Writeback>,
     spare: Vec<Image>,
@@ -545,6 +566,7 @@ impl Renderer {
             compare_copies: HashMap::new(),
             stage_pool: vec![],
             read_pool: vec![],
+            write_pages: WritePages(Box::new([0; 1024])),
             pending: vec![],
             writebacks: vec![],
             spare: vec![],
@@ -626,6 +648,9 @@ impl Renderer {
         }
         let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending).into_iter().partition(|p| f(p));
         self.pending = later;
+        if self.pending.is_empty() && self.writebacks.is_empty() {
+            self.write_pages.0.fill(0);
+        }
         for mut p in now {
             let rows = p.surface.width as usize * p.surface.bpp() as usize * p.surface.height as usize;
             p.surface.write(&p.buf.bytes()[..rows], Self::mem(p.host, p.size));
@@ -645,6 +670,9 @@ impl Renderer {
         }
         let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.writebacks).into_iter().partition(|w| f(w));
         self.writebacks = later;
+        if self.pending.is_empty() && self.writebacks.is_empty() {
+            self.write_pages.0.fill(0);
+        }
         for w in now {
             let len = w.before.len();
             let Some(mut back) = w.back else { continue };
@@ -683,6 +711,9 @@ impl Renderer {
     /// Makes guest memory current over `size` bytes at `host` for a reader of it.
     #[track_caller]
     fn settle(&mut self, host: usize, size: usize) {
+        if !self.write_pages.overlaps(host, size) {
+            return;
+        }
         if env_flag!("THESEUS_TRACE_SETTLE") {
             let wait = self.pending.iter().any(|p| p.host < host + size && host < p.host + p.size);
             let wb = self.writebacks.iter().any(|w| w.host < host + size && host < w.host + w.before.len());
@@ -1023,6 +1054,7 @@ impl Renderer {
             let slot = self.current;
             for (h, buf) in back {
                 let t = &self.targets[&h];
+                self.write_pages.insert(t.host, t.size);
                 self.pending.push(Pending { surface: t.surface, host: t.host, size: t.size, buf, slot });
             }
             return;
@@ -1269,16 +1301,20 @@ impl Renderer {
 
     /// `len` bytes of guest memory at host address `host`, in the stream.
     fn guest(&mut self, host: usize, len: usize) -> (vk::Buffer, u64) {
-        // What a compute program of this submission wrote is read from its copy.
-        if let Some(b) = self.forward(host, len) {
-            return b;
-        }
-        // What one of an earlier submission wrote has to be in guest memory first (this may drop
-        // the copies below); what one of this submission's wrote is copied over guest memory's.
-        let gpu = self.on_gpu(host, len);
-        if !gpu {
-            self.settle(host, len);
-        }
+        // Most reads cannot intersect any GPU write. Avoid walking the writebacks
+        // for forwarding, waiting and composing in that case.
+        let gpu = if self.write_pages.overlaps(host, len) {
+            if let Some(b) = self.forward(host, len) {
+                return b;
+            }
+            let gpu = self.on_gpu(host, len);
+            if !gpu {
+                self.settle(host, len);
+            }
+            gpu
+        } else {
+            false
+        };
         if let Some(&b) = self.uploads.get(&(host, len)) {
             return b;
         }
@@ -1577,6 +1613,7 @@ impl Renderer {
                             }
                             let slot = self.current;
                             self.hazards += 1;
+                            self.write_pages.insert(host, len);
                             self.writebacks.push(Writeback {
                                 slot,
                                 host,

@@ -290,6 +290,8 @@ AnyPS5's `TechnicalDebt.md`.
   texture is not copied in, so the draw reads it as last uploaded or copied. [correctness]
 - Creating any target or queuing any compute write invalidates the shortcut for all guest
   texture views, even those over unrelated memory. They are checked again on use. [perf]
+- The GPU write bitmap aliases pages 4 GiB apart and keeps bits until both write queues
+  drain. False positives cost a range scan. [perf]
 - Index uploads still scan every index for the vertex range on each draw. Quads and 8-bit
   indices use the general conversion loop. [perf]
 - Each slot retains descriptor sets in groups of 256 up to its peak usage. Every draw still
