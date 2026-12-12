@@ -802,12 +802,22 @@ impl Renderer {
                     inherit = Some(t.image.image);
                 }
             }
-            // Memory a depth buffer held all of has its contents on the host only (depth buffers
+            // Memory depth buffers held all of has its contents on the host only (depth buffers
             // are not written back), so what other targets write back there is not waited for.
-            let in_depth = stale.iter().any(|h| {
-                let t = &self.targets[h];
-                t.surface.depth && t.host <= host && host + size <= t.host + t.size
-            });
+            let mut depth: Vec<(usize, usize)> = stale
+                .iter()
+                .map(|h| &self.targets[h])
+                .filter(|t| t.surface.depth)
+                .map(|t| (t.host, t.host + t.size))
+                .collect();
+            depth.sort_unstable();
+            let mut reach = host;
+            for &(a, b) in &depth {
+                if a <= reach {
+                    reach = reach.max(b);
+                }
+            }
+            let in_depth = reach >= host + size;
             if !covered && !in_depth {
                 self.settle(host, size);
             }

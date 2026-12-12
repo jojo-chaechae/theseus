@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` does not wait for the GPU when a new color target lies inside memory several depth
+  buffers held together. Breath of the Wild puts a 640x360 target across two 736x720 depth
+  buffers each frame.
 - `switch1` keeps up to 256 MiB of returned transfer buffers instead of 48 buffers. Breath of the
   Wild returns about 120 compute readbacks a frame, so most were freed and made again each frame
   (about 26 ms a frame); its gameplay runs at 11 fps instead of 6.
