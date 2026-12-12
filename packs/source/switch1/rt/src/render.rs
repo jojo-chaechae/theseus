@@ -1007,7 +1007,7 @@ impl Renderer {
     fn begin(&mut self) -> vk::CommandBuffer {
         if !self.recording {
             let (slot, fence) = (self.current, self.slots[self.current].fence);
-            let t = std::time::Instant::now();
+            let t = perf::start();
             // SAFETY: the slot's last submission is waited for before its buffer is reused.
             unsafe { check(self.gpu.device.wait_for_fences(&[fence], true, u64::MAX), "vkWaitForFences") };
             perf::since(&perf::SLOT_WAITS_NS, t);
@@ -1326,7 +1326,7 @@ impl Renderer {
 
     /// Submits what was recorded and waits for all of it.
     fn finish(&mut self) {
-        let t = std::time::Instant::now();
+        let t = perf::start();
         self.finish_inner();
         perf::add(&perf::FINISHES, 1);
         perf::since(&perf::FINISH_NS, t);
@@ -2034,7 +2034,7 @@ impl Renderer {
         }
         // A known program whose code still is in guest memory, up to its end marker, needs no
         // second reading: the end is at the same place.
-        let t0 = std::time::Instant::now();
+        let t0 = perf::start();
         let skip = if stage == Stage::Compute { 0x50 } else { 0 };
         if let Some(known) = self.programs.get(&va) {
             for &i in known {
@@ -3041,13 +3041,13 @@ impl Renderer {
         registration: u64,
     ) {
         let epoch = self.epoch;
-        let t0 = std::time::Instant::now();
+        let t0 = perf::start();
         let h = tex::hash(mem);
         perf::add(&perf::HASHES, 1);
         perf::add(&perf::HASH_BYTES, mem.len() as u64);
         perf::since(&perf::HASH_NS, t0);
         if fresh || h != self.textures[tw].hash {
-            let t0 = std::time::Instant::now();
+            let t0 = perf::start();
             self.upload(tw, tic, f, list, mem, fresh);
             perf::add(&perf::UPLOADS, 1);
             perf::since(&perf::UPLOAD_NS, t0);
@@ -3243,7 +3243,7 @@ impl Renderer {
         {
             return;
         }
-        let t = std::time::Instant::now();
+        let t = perf::start();
         let mut scratch = std::mem::take(&mut self.scratch);
         self.draw_inner(d, &mut scratch);
         self.scratch = scratch;

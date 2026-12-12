@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: the renderer reads the clock for its per-second counters only with
+  `THESEUS_TRACE_PERF=1` (about 2% of the render thread otherwise).
+
 - `switch1`: a render target a clear replaces entirely is not first read from guest memory.
   The reference game's walk goes from about 57 to about 58 fps.
 

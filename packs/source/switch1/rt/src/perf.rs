@@ -33,9 +33,16 @@ pub fn add(c: &AtomicU64, n: u64) {
     c.fetch_add(n, Relaxed);
 }
 
+/// The time now, for [`since`], when the counters are printed: reading the clock costs.
+pub fn start() -> Option<Instant> {
+    enabled().then(Instant::now)
+}
+
 /// Adds the time since `t` to `c`.
-pub fn since(c: &AtomicU64, t: Instant) {
-    add(c, t.elapsed().as_nanos() as u64);
+pub fn since(c: &AtomicU64, t: Option<Instant>) {
+    if let Some(t) = t {
+        add(c, t.elapsed().as_nanos() as u64);
+    }
 }
 
 fn enabled() -> bool {
