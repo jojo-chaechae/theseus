@@ -293,6 +293,8 @@ AnyPS5's `TechnicalDebt.md`.
   all 4096 cached view and sampler pairs. They are checked again on use. [perf]
 - The GPU write bitmap aliases pages 4 GiB apart and keeps bits until both write queues
   drain. False positives cost a range scan. [perf]
+- Draws reuse scratch space but still decode the vertex layout and hash the pipeline key
+  even when none of those registers changed. [perf]
 - Index uploads still scan every index for the vertex range on each draw. Quads and 8-bit
   indices use the general conversion loop. [perf]
 - Each slot retains descriptor sets in groups of 256 up to its peak usage. Draws still update

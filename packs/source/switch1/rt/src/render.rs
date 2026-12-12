@@ -427,7 +427,7 @@ pub struct Draw<'a> {
     /// The 3D engine's registers.
     pub regs: &'a [u32],
     /// The color attachments, by fragment output.
-    pub colors: Vec<Option<Surface>>,
+    pub colors: &'a [Option<Surface>],
     pub depth: Option<Surface>,
     /// The programs' addresses.
     pub vertex: u64,
@@ -512,7 +512,22 @@ struct Sample {
     pair: (vk::ImageView, vk::Sampler),
 }
 
+/// Reuse the backing storage while rebuilding draw state. Cleared before each draw,
+/// including after an early return. Only a cache miss copies the key into Pipelines.
+#[derive(Default)]
+struct DrawScratch {
+    colors: Vec<(vk::ImageView, vk::Format, Kind)>,
+    streams: Vec<Option<usize>>,
+    extent: Vec<u64>,
+    buffers: Vec<vk::Buffer>,
+    offsets: Vec<u64>,
+    strides: Vec<u64>,
+    blends: Vec<vk::PipelineColorBlendAttachmentState>,
+    key: Key,
+}
+
 pub struct Renderer {
+    scratch: DrawScratch,
     gpu: Arc<Gpu>,
     pool: vk::CommandPool,
     slots: Vec<Slot>,
@@ -638,6 +653,7 @@ impl Renderer {
         let mut zero = Buffer::new(&gpu, 64, vk::BufferUsageFlags::VERTEX_BUFFER).unwrap_or_else(|e| fatal(e));
         zero.bytes().fill(0);
         Renderer {
+            scratch: DrawScratch::default(),
             pipelines: Pipelines::new(&gpu),
             gpu,
             pool,
@@ -2657,7 +2673,9 @@ impl Renderer {
             return;
         }
         let t = std::time::Instant::now();
-        self.draw_inner(d);
+        let mut scratch = std::mem::take(&mut self.scratch);
+        self.draw_inner(d, &mut scratch);
+        self.scratch = scratch;
         self.since_submit += 1;
         if self.since_submit >= SPLIT {
             self.split();
@@ -2666,7 +2684,18 @@ impl Renderer {
         perf::since(&perf::DRAW_NS, t);
     }
 
-    fn draw_inner(&mut self, d: &Draw) {
+    fn draw_inner(&mut self, d: &Draw, scratch: &mut DrawScratch) {
+        let DrawScratch { colors, streams, extent, buffers, offsets, strides, blends, key } = scratch;
+        colors.clear();
+        streams.clear();
+        extent.clear();
+        buffers.clear();
+        offsets.clear();
+        strides.clear();
+        blends.clear();
+        key.attributes.clear();
+        key.bindings.clear();
+        key.colors.clear();
         let r = d.regs;
         // What compute programs wrote and this draw reads is waited for where it is read
         // (`settle`).
@@ -2703,9 +2732,8 @@ impl Renderer {
         }
         // Attachments.
         let mut area = (u32::MAX, u32::MAX);
-        let mut colors = vec![];
         self.drawing.clear();
-        for c in &d.colors {
+        for c in d.colors {
             colors.push(match *c {
                 Some(s) => {
                     let (_, _, kind) = color_format(s.format).unwrap();
@@ -2827,9 +2855,6 @@ impl Renderer {
         // Vertex attributes the program reads and the bindings they read from: a vertex stream,
         // or zeros (constant attributes and disabled streams).
         let reads = self.shaders[vi].shader.inputs;
-        let mut streams: Vec<Option<usize>> = vec![];
-        let mut extent: Vec<u64> = vec![];
-        let mut attributes = vec![];
         for loc in (0..32).filter(|l| reads >> l & 1 != 0) {
             let a = r[0x458 + loc];
             let s = (a & 0x1f) as usize;
@@ -2845,24 +2870,20 @@ impl Renderer {
                 let offset = a >> 7 & 0x3fff;
                 (Some((s, offset + bytes)), f, offset)
             };
-            let key = stream.map(|s| s.0);
-            let b = streams.iter().position(|&x| x == key).unwrap_or_else(|| {
-                streams.push(key);
+            let source = stream.map(|s| s.0);
+            let b = streams.iter().position(|&x| x == source).unwrap_or_else(|| {
+                streams.push(source);
                 extent.push(0);
                 streams.len() - 1
             });
             if let Some((_, end)) = stream {
                 extent[b] = extent[b].max(end as u64);
             }
-            attributes.push((loc as u32, b as u32, format, offset));
+            key.attributes.push((loc as u32, b as u32, format, offset));
         }
-        let mut bindings = vec![];
-        let mut buffers = vec![];
-        let mut offsets = vec![];
-        let mut strides = vec![];
         for (b, &stream) in streams.iter().enumerate() {
             let Some(s) = stream else {
-                bindings.push(false);
+                key.bindings.push(false);
                 buffers.push(self.zero.buffer);
                 offsets.push(0);
                 strides.push(0);
@@ -2881,7 +2902,7 @@ impl Renderer {
             let start = addr + first * stride;
             let end = (start + (n - 1) * stride + extent[b]).min(limit + 1);
             let end = start + crate::gpu::mapped(start, end.saturating_sub(start));
-            bindings.push(instanced);
+            key.bindings.push(instanced);
             if end <= start {
                 buffers.push(self.zero.buffer);
                 offsets.push(0);
@@ -2902,43 +2923,40 @@ impl Renderer {
         let sets = &sets[..1 + usize::from(fi.is_some())];
 
         // The pipeline.
-        let mut key = Key {
-            vertex: self.shaders[vi].module,
-            fragment: fi.map(|f| self.shaders[f].module),
-            bindings,
-            attributes,
-            class: pipeline::topology_class(topology),
-            polygon: Key::polygon_mode(r),
-            colors: colors.iter().map(|c| c.1).collect(),
-            blends: vec![],
-            depth: if has(vk::ImageAspectFlags::DEPTH) { depth.unwrap().1 } else { vk::Format::UNDEFINED },
-            stencil: if has(vk::ImageAspectFlags::STENCIL) { depth.unwrap().1 } else { vk::Format::UNDEFINED },
-            depth_clamp: Key::depth_clamp(r) && self.gpu.features.depth_clamp != 0,
-        };
+        key.vertex = self.shaders[vi].module;
+        key.fragment = fi.map(|f| self.shaders[f].module);
+        key.class = pipeline::topology_class(topology);
+        key.polygon = Key::polygon_mode(r);
+        key.colors.extend(colors.iter().map(|c| c.1));
+        key.depth = if has(vk::ImageAspectFlags::DEPTH) { depth.unwrap().1 } else { vk::Format::UNDEFINED };
+        key.stencil = if has(vk::ImageAspectFlags::STENCIL) { depth.unwrap().1 } else { vk::Format::UNDEFINED };
+        key.depth_clamp = Key::depth_clamp(r) && self.gpu.features.depth_clamp != 0;
         static NO_BLEND: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         let no_blend = NO_BLEND
             .get_or_init(|| std::env::var("THESEUS_NO_BLEND").ok())
             .as_ref()
             .is_some_and(|v| *v == format!("{:x}", d.vertex & 0xf_ffff_ffff));
-        let blends: Vec<_> = colors
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let mut b = pipeline::blend_attachment(r, i);
-                if no_blend {
-                    b = b.blend_enable(false);
-                }
-                // Integer formats do not blend.
-                if c.2 == Kind::Float || c.1 == vk::Format::UNDEFINED { b } else { b.blend_enable(false) }
-            })
-            .collect();
-        key.set_blends(&blends);
-        let pipe = self.pipelines.get(&self.gpu, &key);
+        blends.extend(colors.iter().enumerate().map(|(i, c)| {
+            let mut b = pipeline::blend_attachment(r, i);
+            if no_blend {
+                b = b.blend_enable(false);
+            }
+            // Integer formats do not blend.
+            if c.2 == Kind::Float || c.1 == vk::Format::UNDEFINED { b } else { b.blend_enable(false) }
+        }));
+        key.set_blends(blends);
+        let pipe = self.pipelines.get(&self.gpu, key);
 
         // The dynamic rendering, unless the last draw's is still open.
-        let pass = Pass { colors: colors.iter().map(|c| c.0).collect(), depth: depth.map(|d| (d.0, d.2)), area };
+        let depth_view = depth.map(|d| (d.0, d.2));
+        let views = colors.iter().map(|c| c.0);
         let dev = self.gpu.device.clone();
-        if self.pass.as_ref() != Some(&pass) {
+        if !self
+            .pass
+            .as_ref()
+            .is_some_and(|p| p.area == area && p.depth == depth_view && views.clone().eq(p.colors.iter().copied()))
+        {
+            let pass = Pass { colors: views.collect(), depth: depth_view, area };
             self.barrier();
             let c = self.cmd();
             let att = |view| {
@@ -3031,7 +3049,7 @@ impl Renderer {
             dev.cmd_bind_pipeline(c, vk::PipelineBindPoint::GRAPHICS, pipe);
             dev.cmd_bind_descriptor_sets(c, vk::PipelineBindPoint::GRAPHICS, self.pipelines.layout, 0, sets, &[]);
             if !buffers.is_empty() {
-                dev.cmd_bind_vertex_buffers2(c, 0, &buffers, &offsets, None, Some(&strides));
+                dev.cmd_bind_vertex_buffers2(c, 0, buffers, offsets, None, Some(strides));
             }
             dev.cmd_set_viewport(c, 0, &[viewport]);
             dev.cmd_set_scissor(c, 0, &[scissor]);

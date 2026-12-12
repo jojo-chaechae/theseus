@@ -555,14 +555,19 @@ impl State {
         }
         let base = va_of(r[0x582], r[0x583]);
         let count = (r[0x487] & 0xf) as usize;
-        for i in 0..count {
+        let mut colors = [None; 8];
+        if count > colors.len() {
+            fatal(format!("a draw with {count} color targets"));
+        }
+        for (i, color) in colors[..count].iter_mut().enumerate() {
             if r[0x487] >> (4 + 3 * i) & 7 != i as u32 {
                 fatal(format!("render target map {:#x} is not implemented", r[0x487]));
             }
+            *color = self.color_target(sub, i, 0);
         }
         let draw = Draw {
             regs: r,
-            colors: (0..count).map(|i| self.color_target(sub, i, 0)).collect(),
+            colors: &colors[..count],
             depth: self.depth_target(sub, 0),
             vertex: base + r[0x811] as u64,
             fragment: (r[0x850] & 1 != 0).then(|| base + r[0x851] as u64),

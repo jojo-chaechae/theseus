@@ -73,6 +73,7 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   evicting the oldest returns first. After compute writes, batches of 300 draws share a fence
   so the GPU can start work while later draws still use the same buffers. A bitmap tracks pages
   with pending target and compute writes to avoid scanning unrelated writes.
+  The renderer rebuilds vertex and pipeline state in reusable arrays.
   Each slot reuses its descriptor sets. A Vulkan update template per shader selects the
   bindings to rewrite from fixed-size arrays. Global memory reads (LDG) go through storage
   buffers; the 2D engine's blits run on the GPU. The reference game's title logo and its text

@@ -324,7 +324,7 @@ pub fn blend_attachment(r: &[u32], i: usize) -> vk::PipelineColorBlendAttachment
 pub type Attribute = (u32, u32, vk::Format, u32);
 
 /// What a pipeline fixes.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct Key {
     pub vertex: vk::ShaderModule,
     pub fragment: Option<vk::ShaderModule>,
@@ -370,7 +370,8 @@ fn unpack(p: &[u32; 8]) -> vk::PipelineColorBlendAttachmentState {
 
 impl Key {
     pub fn set_blends(&mut self, b: &[vk::PipelineColorBlendAttachmentState]) {
-        self.blends = b.iter().map(pack).collect();
+        self.blends.clear();
+        self.blends.extend(b.iter().map(pack));
     }
 
     /// The polygon mode (PolygonModeFront, 0x36b; the back face must match).
