@@ -55,10 +55,12 @@ pub fn frame() {
     *l = now;
     let g = |c: &AtomicU64| c.swap(0, Relaxed);
     let ms = |ns: u64| ns as f64 / 1e6;
+    let frames = g(&FRAMES);
+    let draw_ms = ms(g(&DRAW_NS));
     eprintln!(
-        "[perf] t={:.0}s fps {:.1} | draws {} passes {} barriers {} dispatches {} submits {} | finish {}x {:.0}ms (readback {} writeback {} sync {} flush {}) | slot wait {:.0}ms | draw {:.0}ms shader {:.0}ms | hash {}x {}MB {:.0}ms | upload {}x {:.0}ms",
+        "[perf] t={:.0}s fps {:.1} | draws {} passes {} barriers {} dispatches {} submits {} | finish {}x {:.0}ms (readback {} writeback {} sync {} flush {}) | slot wait {:.0}ms | draw {:.0}ms shader {:.0}ms | hash {}x {}MB {:.0}ms | upload {}x {:.0}ms | {frames} frames {:.2}ms/frame draw {:.2}ms/frame",
         now.duration_since(start).as_secs_f64(),
-        g(&FRAMES) as f64 / dt,
+        frames as f64 / dt,
         g(&DRAWS),
         g(&PASSES),
         g(&BARRIERS),
@@ -71,12 +73,14 @@ pub fn frame() {
         g(&WHY[2]),
         g(&WHY[3]),
         ms(g(&SLOT_WAITS_NS)),
-        ms(g(&DRAW_NS)),
+        draw_ms,
         ms(g(&SHADER_NS)),
         g(&HASHES),
         g(&HASH_BYTES) >> 20,
         ms(g(&HASH_NS)),
         g(&UPLOADS),
         ms(g(&UPLOAD_NS)),
+        dt * 1000.0 / frames as f64,
+        draw_ms / frames as f64,
     );
 }

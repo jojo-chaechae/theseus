@@ -4,6 +4,8 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` reports presentation intervals and draw recording time per frame in the performance trace.
+
 - `switch1` invalidates sampled views when remapping replaces a cropped target copy.
 
 - `switch1` borrows the GPU handle when allocating stream space.

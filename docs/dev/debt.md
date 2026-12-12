@@ -299,6 +299,7 @@ AnyPS5's `TechnicalDebt.md`.
 - Alternating GPU mappings still need a binary search at each translation. [perf]
 - Uploads crossing guest regions or finding the memory map locked still call `mincore`
   to check the host pages. [perf]
+- Draw timing includes nested waits and shader lookups. The trace counters overlap. [perf]
 - Draws still compute viewport and scissor values before checking for changes. [perf]
 - Draws reuse scratch space but still decode the vertex layout and hash the full pipeline key
   even when none of those registers changed. [perf]
