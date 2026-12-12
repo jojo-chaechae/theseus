@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: a render target a clear replaces entirely is not first read from guest memory.
+  The reference game's walk goes from about 57 to about 58 fps.
+
 - `switch1`: reads of guest memory check outstanding GPU writes with a binary search over
   sorted ranges instead of a scan of every one. The reference game's walk goes from about 54
   to about 57 fps.

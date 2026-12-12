@@ -1351,6 +1351,12 @@ impl Renderer {
     /// The target for `s`, made (from guest memory) if there is none. Targets it overlaps in any
     /// other way are written back and dropped first.
     fn target(&mut self, s: Surface) -> &mut Target {
+        self.target_over(s, false)
+    }
+
+    /// [`target`](Self::target) for a writer that replaces all of it (`whole`): a new target
+    /// does not read guest memory first.
+    fn target_over(&mut self, s: Surface, whole: bool) -> &mut Target {
         let size = s.size();
         let host = crate::gpu::translate(s.va, size as u64) as usize;
         if self.targets.get(&host).is_some_and(|t| t.surface == s) {
@@ -1509,7 +1515,7 @@ impl Renderer {
                     )
                 };
                 newer = true;
-            } else {
+            } else if !whole {
                 let rows = s.width as usize * s.bpp() as usize * s.height as usize;
                 let mut staging = pooled(&mut self.stage_pool, &g, rows as u64, false);
                 s.read(Self::mem(host, size), &mut staging.bytes()[..rows]);
@@ -1699,7 +1705,10 @@ impl Renderer {
     pub fn clear_color(&mut self, c: ColorClear) {
         let (_, _, kind) = color_format(c.target.format)
             .unwrap_or_else(|| fatal(format!("color format {:#x} is not implemented", c.target.format)));
-        let t = self.target(c.target);
+        let whole = Self::clamp(c.rect, c.target.width, c.target.height).is_some_and(|r| {
+            r.offset.x == 0 && r.offset.y == 0 && (r.extent.width, r.extent.height) == (c.target.width, c.target.height)
+        });
+        let t = self.target_over(c.target, whole);
         t.newer = true;
         t.version = write_count();
         let (view, aspect, w, h) = (t.image.view, t.image.aspect, t.image.width, t.image.height);
