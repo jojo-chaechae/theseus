@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` reuses views of unchanged guest textures between draws when no render target
+  or pending write overlaps any level, skipping repeated layout and overlap checks.
+
 - `switch1` sends work to the GPU every 300 draws even after a compute launch. Later draws
   can still read the launch's results because the command buffers share a fence.
 

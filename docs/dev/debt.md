@@ -288,6 +288,8 @@ AnyPS5's `TechnicalDebt.md`.
   the draw (copied in from the target); a draw that reads back what it writes itself (texel
   feedback) does not see its own output, and a drawn level of a layered, 3D, ASTC or Z24S8
   texture is not copied in, so the draw reads it as last uploaded or copied. [correctness]
+- Creating any target or queuing any compute write invalidates the shortcut for all guest
+  texture views, even those over unrelated memory. They are checked again on use. [perf]
 - The spare target pool keeps up to 96 images and each transfer buffer pool keeps up to 256 MiB
   of buffers. The image limit counts images, so the memory it retains depends on the sizes used
   recently ([render.rs](../../packs/source/switch1/rt/src/render.rs) `trim_pool`). [perf]

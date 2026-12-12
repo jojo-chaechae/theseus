@@ -293,6 +293,8 @@ struct Texture {
     size: usize,
     hash: u64,
     checked: u64,
+    /// Last ordinary view known to have no target or outstanding GPU write over any level.
+    direct: Option<(u64, vk::ImageViewType, vk::ImageView)>,
     /// How many checks in a row found it unchanged: the longer, the less often it is checked.
     stable: u64,
     /// Levels (and layers, as indexes into the level list) holding a copy of a target: its host
@@ -439,6 +441,8 @@ pub struct Renderer {
     samplers: HashMap<[u32; 8], vk::Sampler>,
     /// Submissions so far.
     epoch: u64,
+    /// Changes whenever a new target or GPU write could overlap a cached guest texture.
+    hazards: u64,
     /// Draws so far, and the draws whose color targets are written out after them
     /// (`THESEUS_DUMP_DRAWS`).
     draws: u64,
@@ -544,6 +548,7 @@ impl Renderer {
             spare: vec![],
             samplers: HashMap::new(),
             epoch: 1,
+            hazards: 0,
             draws: 0,
             since_submit: 0,
             dump: dump_draws(),
@@ -973,6 +978,7 @@ impl Renderer {
                 self.slots[self.current].stage.push(staging);
             }
         }
+        self.hazards += 1;
         self.targets.insert(host, Target { surface: s, host, size, image, newer, version: write_count() });
         self.targets.get_mut(&host).unwrap()
     }
@@ -1377,6 +1383,7 @@ impl Renderer {
         for t in self.textures.values_mut() {
             if t.host < host + len && host < t.host + t.size {
                 t.checked = 0;
+                t.direct = None;
             }
         }
     }
@@ -1572,6 +1579,7 @@ impl Renderer {
                                 self.compose(host, len, (buffer, offset));
                             }
                             let slot = self.current;
+                            self.hazards += 1;
                             self.writebacks.push(Writeback {
                                 slot,
                                 host,
@@ -1779,6 +1787,19 @@ impl Renderer {
                 t.map(|t| (t.surface.width, t.surface.height, t.surface.depth))
             );
         }
+        // A different sampler can reach different levels. Reuse only views whose entire
+        // storage was clear of GPU writes, and only until the next hash check or new writer.
+        if !compare
+            && let Some(t) = self.textures.get(tw)
+            && let Some((generation, kind, view)) = t.direct
+            && generation == self.hazards
+            && ty == kind
+            && t.host == host
+            && self.epoch.wrapping_sub(t.checked) <= t.stable.min(23)
+            && crate::gpu::translate(tic.address, t.size as u64) as usize == host
+        {
+            return view;
+        }
         // A texture of another shape than the color target at its address reads the target's
         // memory as the GPU would (below), with what the GPU rendered written back first.
         // (A depth buffer of the texture's size is its first layer and level: the rest is not
@@ -1849,7 +1870,8 @@ impl Renderer {
         let mut overlay = vec![];
         let over: Vec<usize> =
             self.targets.values().filter(|t| t.host < host + size && host < t.host + t.size).map(|t| t.host).collect();
-        if !over.is_empty() {
+        let plain_guest = over.is_empty();
+        if !plain_guest {
             if self.targets.values().any(|t| t.surface.depth && t.host < host + size && host < t.host + t.size) {
                 fatal(format!("a texture ({tic:x?}) over part of a depth buffer is not implemented"));
             }
@@ -1969,7 +1991,17 @@ impl Renderer {
             self.texture_pages.extend((host >> 16)..=((host + size.max(1) - 1) >> 16));
             self.textures.insert(
                 *tw,
-                Texture { image, host, size, version: 0, hash: 0, checked: 0, stable: 0, copied: HashMap::new() },
+                Texture {
+                    image,
+                    host,
+                    size,
+                    version: 0,
+                    hash: 0,
+                    checked: 0,
+                    direct: None,
+                    stable: 0,
+                    copied: HashMap::new(),
+                },
             );
         }
         let t = &self.textures[tw];
@@ -2071,7 +2103,18 @@ impl Renderer {
             let version = t.version;
             return self.compare_view(tw, src, version, &v);
         }
-        t.image.view_of(&v).unwrap_or_else(|e| fatal(e))
+        let view = t.image.view_of(&v).unwrap_or_else(|e| fatal(e));
+        // Pending target copies are queued only during target creation, which advances
+        // hazards. Applying an existing write invalidates overlapping views in written().
+        if plain_guest
+            && t.host == host
+            && !compare
+            && !self.pending.iter().any(|p| p.host < host + size && host < p.host + p.size)
+            && !self.writebacks.iter().any(|w| w.host < host + size && host < w.host + w.before.len())
+        {
+            t.direct = Some((self.hazards, ty, view));
+        }
+        view
     }
 
     /// A view like `v` of a depth copy of color image `src` (image, format, width, height,
