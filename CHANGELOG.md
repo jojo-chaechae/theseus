@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: the range of an index buffer read in place is found with AVX2 when the CPU has
+  it. The reference game's walk goes from about 60 to about 62 fps.
+
 - `switch1`: finding the compute write a read forwards from uses the same sorted ranges.
   The reference game's walk goes from about 58 to about 60 fps.
 

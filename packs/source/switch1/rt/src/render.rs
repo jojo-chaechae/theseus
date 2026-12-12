@@ -4355,6 +4355,23 @@ fn copy_indices<const N: usize>(
 
 /// The smallest and largest index in `src`, without the restart index.
 fn index_range<const N: usize>(src: &[u8], restart: Option<u32>, decode: impl Fn([u8; N]) -> u32) -> (u32, u32) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2.
+        return unsafe { index_range_avx2(src, restart, decode) };
+    }
+    index_range_any(src, restart, decode)
+}
+
+/// [`index_range`] compiled for AVX2, which has unsigned minimum and maximum.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn index_range_avx2<const N: usize>(src: &[u8], restart: Option<u32>, decode: impl Fn([u8; N]) -> u32) -> (u32, u32) {
+    index_range_any(src, restart, decode)
+}
+
+#[inline(always)]
+fn index_range_any<const N: usize>(src: &[u8], restart: Option<u32>, decode: impl Fn([u8; N]) -> u32) -> (u32, u32) {
     let (mut min, mut max) = (u32::MAX, 0);
     for &bytes in src.as_chunks::<N>().0 {
         let v = decode(bytes);
