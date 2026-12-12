@@ -12,6 +12,11 @@ License rule (from [AGENTS.md](../../AGENTS.md)): GPL-3.0-compatible sources may
 | [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) | MIT | Tears of the Kingdom on a Switch recompiler: Maxwell behaviours TotK depends on (`docs/maxwell.md`: conditional rendering, clears, block height, TXD, BFE/BFI/SHF, border colors, attachment barriers), frame-ahead and write-watch design (`docs/architecture.md`), kernel scheduling model (`runtime/kernel.c`), per-version game patch lists (`recomp/patches-*.txt`) |
 | [Eden](https://git.eden-emu.dev/eden-emu/eden/) (clone: https://git.eden-emu.dev/eden-emu/eden.git) | GPL-2.0-or-later | Maxwell opcode table and instruction semantics, compute engine (QMD layout, S2R special registers, global memory and atomics), texture and surface layouts, audio renderer, host1x/NVDEC/VIC, software keyboard applet. Reference only; no code is copied |
 | AnyPS5 | GPL-2.0-only | Technical debt log format, PS5 approach; read only |
+| [Eglantine-Community/Eglantine](https://github.com/Eglantine-Community/Eglantine) (branch `nx2-experimental`) | GPL-3.0 | Switch 2 emulator. Direct NVN path: `src/core/hle/nvn/` (NVN entry points intercepted through a function table), `src/video_core/nvn/` (recorder, per-queue timeline scheduler, uniform snapshot), replay design in `src/video_core/renderer_vulkan/nvn/DESIGN.md` (threading, segment submission, per-draw lookup caches, imported-pool costs) |
+| [zortos293/Lichii](https://github.com/zortos293/Lichii) (branches `capy/egla-619-nvn-*`) | GPL-3.0 | Eglantine fork. `src/video_core/nvn_direct/`: game NVN calls replayed to Vulkan, bypassing the NVN driver and the Maxwell path; VRAM-backed pools with dirty-page sync and demotion to host import, async present, coalesced transfer barriers, descriptor dedup |
+| Peanuts Native | MIT | Native port with an NVN-to-Vulkan layer: render-thread performance techniques |
+| [revivedx/SavageWindRecomp](https://github.com/revivedx/savagewindrecomp) | MIT | Static recompilation: render-thread performance techniques |
+| [welcome-to-the-sunny-side/misa77](https://github.com/welcome-to-the-sunny-side/misa77) | MIT | Compression tuned for decode speed (faster than LZ4 and zstd). Not used yet; for much later (asset or shader caches) |
 
 ## totk-pc-recomp notes
 
