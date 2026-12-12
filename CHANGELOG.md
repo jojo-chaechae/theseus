@@ -4,6 +4,12 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: the render thread keeps the GPU mappings it found last (by 64 KiB block, until the
+  page table changes) and finds constant buffers, vertex buffers and texture handles through
+  them, not through nvdrv; the page table generation is a shared counter, not a call. The
+  reference game's walk goes from about 90.9 to about 95.3 fps (render thread 7.9 to 7.4 ms a
+  frame, five interleaved runs each).
+
 - `switch1`: nvdrv counts changes to the GPU page table, and a texture whose cached view was made
   under the same page table is not translated again to check for a remap; the texture header and
   sampler pools are translated once per page table, not per texture. The reference game's walk

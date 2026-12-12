@@ -263,7 +263,7 @@ void vi_follow_host_refresh(void);
 // unmapped one stops the program. gpu_mapped is how much of a range, up to size, one mapping
 // holds from va (0: va is unmapped). Both are called with the page table held still:
 // gpu_maps_read(1) takes it for reading, gpu_maps_read(0) lets it go. gpu_maps_generation
-// changes whenever the page table does.
+// changes (atomically) whenever the page table does.
 void gpu_queue(const uint64_t *entries, uint32_t n, uint32_t syncpt, uint32_t inc);
 uint64_t gpu_queued(void);
 void gpu_wait_run(uint64_t n);
@@ -273,7 +273,9 @@ void *gpu_translate(uint64_t va, uint64_t size);
 // (horizon.c) Copies a live normal region under the mapping lock, returning 0 if not copied.
 int gpu_copy_normal(void *dst, uint64_t addr, uint64_t size);
 uint64_t gpu_mapped(uint64_t va, uint64_t size);
-uint64_t gpu_maps_generation(void);
+extern uint64_t gpu_maps_generation;
+// The mapping that holds va (out: GPU start, GPU end, host start); 0 if va is unmapped.
+int gpu_mapping(uint64_t va, uint64_t out[3]);
 // Whether any GPU mapping covers part of the host range [cpu, cpu + size).
 int gpu_maps_host(uint64_t cpu, uint64_t size);
 

@@ -860,6 +860,7 @@ pub struct Renderer {
     samples: Box<[Option<Sample>]>,
     /// The texture header and sampler pools.
     pinned: [Pinned; 2],
+    mappings: crate::gpu::Mappings,
     parts: HashMap<[u32; 8], Part>,
     /// Depth copies of color textures sampled with depth comparison, by texture header.
     compare_copies: HashMap<[u32; 8], CompareCopy>,
@@ -1046,6 +1047,7 @@ impl Renderer {
             zero,
             samples: vec![None; 16384].into_boxed_slice(),
             pinned: [Pinned::default(); 2],
+            mappings: crate::gpu::Mappings::default(),
             textures: HashMap::default(),
             parts: HashMap::default(),
             compare_copies: HashMap::default(),
@@ -2264,11 +2266,11 @@ impl Renderer {
             // Buffers are bound with their largest size (64 KiB) past the end of their memory;
             // only what the program can read is copied.
             let size = size.min(self.shaders[i].shader.cbuf_reach[n]);
-            let size = crate::gpu::mapped(va, size as u64) as u32;
+            let (host, size) = self.mappings.span(va, size as u64);
+            let size = size as u32;
             if size == 0 {
                 fatal(format!("constant buffer {n} at {va:#x} is not mapped"));
             }
-            let host = crate::gpu::translate(va, size as u64) as usize;
             let (buffer, offset) = self.guest(host, size as usize);
             if env_flag!("THESEUS_TRACE_CBUF") {
                 let words = Self::mem(host, (size as usize).min(0x1c0))
@@ -2409,12 +2411,17 @@ impl Renderer {
     ) -> (vk::ImageView, vk::Sampler) {
         let slot = if t.cbuf == shader::TEXTURE_CBUF { r[0x982] as usize } else { t.cbuf as usize };
         let maps = crate::gpu::maps_generation();
-        let word = |slot: usize, offset: u32| {
+        let mappings = &mut self.mappings;
+        let mut word = |slot: usize, offset: u32| {
             let (cva, csize) = cbufs[slot.min(shader::CBUFS as usize - 1)];
             if slot >= shader::CBUFS as usize || cva == 0 || offset + 4 > csize {
                 fatal(format!("a texture handle at {offset:#x} of constant buffer {slot}, which is not bound"));
             }
-            read_words::<1>(cva + offset as u64)[0]
+            match mappings.span(cva + offset as u64, 4) {
+                // SAFETY: four bytes of mapped guest memory, maybe unaligned.
+                (host, 4) => unsafe { std::ptr::read_unaligned(host as *const u32) },
+                _ => read_words::<1>(cva + offset as u64)[0],
+            }
         };
         let mut raw = word(slot, t.handle_offset);
         if let Some((slot, offset)) = t.or {
@@ -3320,8 +3327,8 @@ impl Renderer {
         let mask = self.shaders[i].shader.cbufs;
         for (n, &(va, size)) in d.cbufs.iter().enumerate() {
             if mask >> n & 1 != 0 && va != 0 && size != 0 {
-                let len = crate::gpu::mapped(va, size as u64) as usize;
-                let host = crate::gpu::translate(va, len as u64) as usize;
+                let (host, len) = self.mappings.span(va, size as u64);
+                let len = len as usize;
                 if len != 0 && !self.on_gpu(host, len) {
                     self.settle(host, len);
                 }
@@ -3631,16 +3638,15 @@ impl Renderer {
                 if instanced { (r[0x50e] as u64, d.instances as u64) } else { (lo as u64, (hi - lo) as u64) };
             let start = addr + first * stride;
             let end = (start + (n - 1) * stride + extent[b]).min(limit + 1);
-            let end = start + crate::gpu::mapped(start, end.saturating_sub(start));
+            let (host, len) = self.mappings.span(start, end.saturating_sub(start));
             key.bindings.push(instanced);
-            if end <= start {
+            if len == 0 {
                 buffers.push(self.zero.buffer);
                 offsets.push(0);
                 strides.push(0);
                 continue;
             }
-            let host = crate::gpu::translate(start, end - start) as usize;
-            let len = (end - start) as usize;
+            let len = len as usize;
             let (buf, off) = match self.direct(host, len) {
                 Some(b) => b,
                 None => self.guest(host, len),

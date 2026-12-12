@@ -25,8 +25,9 @@ use switch1_gpu::mme::{self, Mme};
 unsafe extern "C" {
     fn gpu_translate(va: u64, size: u64) -> *mut c_void;
     fn gpu_mapped(va: u64, size: u64) -> u64;
+    fn gpu_mapping(va: u64, out: *mut [u64; 3]) -> i32;
     fn gpu_maps_read(lock: i32);
-    fn gpu_maps_generation() -> u64;
+    static gpu_maps_generation: std::sync::atomic::AtomicU64;
     fn rt_fatal(fmt: *const c_char, ...) -> !;
 }
 
@@ -232,8 +233,46 @@ pub(crate) fn translate(va: u64, size: u64) -> *mut u8 {
 
 /// Changes whenever the GPU page table does; while it holds, translations do too.
 pub(crate) fn maps_generation() -> u64 {
-    // SAFETY: reads a counter.
-    unsafe { gpu_maps_generation() }
+    // SAFETY: nvdrv's counter, only changed atomically.
+    unsafe { gpu_maps_generation.load(Ordering::Relaxed) }
+}
+
+/// The mapping that holds `va`: GPU start, GPU end, host start.
+pub(crate) fn mapping(va: u64) -> Option<[u64; 3]> {
+    let mut out = [0; 3];
+    // SAFETY: nvdrv's page table lookup into a local.
+    (unsafe { gpu_mapping(va, &mut out) } != 0).then_some(out)
+}
+
+/// The GPU mappings found last, by 64 KiB block, kept while the page table is unchanged, so the
+/// render thread's lookups of the same few buffers stay out of nvdrv.
+pub(crate) struct Mappings {
+    maps: u64,
+    recent: Box<[[u64; 3]; 256]>,
+}
+
+impl Default for Mappings {
+    fn default() -> Mappings {
+        Mappings { maps: u64::MAX, recent: Box::new([[0; 3]; 256]) }
+    }
+}
+
+impl Mappings {
+    /// Where `va` is in host memory, and how much of `size` bytes from there is mapped in one
+    /// piece (0: `va` is unmapped, and the address is meaningless).
+    pub(crate) fn span(&mut self, va: u64, size: u64) -> (usize, u64) {
+        let maps = maps_generation();
+        if maps != self.maps {
+            self.maps = maps;
+            self.recent.fill([0; 3]);
+        }
+        let slot = &mut self.recent[(va >> 16) as usize & 255];
+        if !(slot[0] <= va && va < slot[1]) {
+            let Some(m) = mapping(va) else { return (0, 0) };
+            *slot = m;
+        }
+        ((slot[2] + (va - slot[0])) as usize, size.min(slot[1] - va))
+    }
 }
 
 /// How much of `size` bytes at `va` is mapped, in one piece from `va`.

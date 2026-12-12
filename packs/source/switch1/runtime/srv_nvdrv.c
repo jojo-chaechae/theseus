@@ -506,13 +506,11 @@ static void va_free(uint64_t va) {
 }
 
 // Counts changes to the GPU page table, so the render thread can keep translations while it holds.
-static uint64_t maps_generation;
-
-uint64_t gpu_maps_generation(void) { return __atomic_load_n(&maps_generation, __ATOMIC_RELAXED); }
+uint64_t gpu_maps_generation;
 
 // gmmu: replaces whatever [va, va + size) maps with cpu (0: unmapped).
 static void gmmu_map(uint64_t va, uint64_t cpu, uint64_t size) {
-    __atomic_fetch_add(&maps_generation, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gpu_maps_generation, 1, __ATOMIC_RELAXED);
     uint64_t end = va + size;
     for (int i = 0; i < as.ngmmu; i++) {
         GpuMap *m = &as.gmmu[i];
@@ -576,6 +574,13 @@ static int gmmu_find(uint64_t va) {
     }
     *slot = lo;
     return lo;
+}
+
+int gpu_mapping(uint64_t va, uint64_t out[3]) {
+    int i = gmmu_find(va);
+    if (i == as.ngmmu || as.gmmu[i].va > va) return 0;
+    out[0] = as.gmmu[i].va, out[1] = as.gmmu[i].va + as.gmmu[i].size, out[2] = as.gmmu[i].cpu;
+    return 1;
 }
 
 uint64_t gpu_mapped(uint64_t va, uint64_t size) {
