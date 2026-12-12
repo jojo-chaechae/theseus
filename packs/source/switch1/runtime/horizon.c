@@ -200,7 +200,7 @@ void plat_start(ThCtx *c, uint64_t stack_top) {
     (void)stack_top; // the main thread's stack goes in the stack region instead
     if (theseus_platform_config_size != sizeof cfg) rt_fatal("switch1: no title settings in this build");
     memcpy(&cfg, theseus_platform_config, sizeof cfg);
-    if (memcmp(cfg.magic, "TSW1", 4) != 0 || cfg.version != 1) rt_fatal("switch1: title settings of another version");
+    if (memcmp(cfg.magic, "TSW1", 4) != 0 || cfg.version != 2) rt_fatal("switch1: title settings of another version");
 
     uint64_t va, sz;
     uint32_t fl;
@@ -212,6 +212,7 @@ void plat_start(ThCtx *c, uint64_t stack_top) {
     map_fixed(STACK_BASE, ssize);
     region_add(STACK_BASE, ssize, MS_STACK, PERM_R | PERM_W);
 
+    nvn_trace_start();
     uint32_t h;
     kernel_start(&h);
     // As the loader starts an application: x0 = 0 (no loader argument), x1 = the main thread.

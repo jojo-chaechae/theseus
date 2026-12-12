@@ -48,8 +48,9 @@ typedef struct {
     uint8_t main_priority, main_core, address_space, is_64bit;
     uint32_t system_resource_size;
     uint32_t pad;
+    uint64_t nvn_bootstrap; // nvnBootstrapLoader, or 0 when no module exports it
 } Config;
-_Static_assert(sizeof(Config) == 32, "Config layout");
+_Static_assert(sizeof(Config) == 40, "Config layout");
 
 extern Config cfg;
 extern const char *const svc_names[0x80];
@@ -57,6 +58,8 @@ extern const char *const svc_names[0x80];
 // Stops the program naming the SVC and its arguments (`what` adds detail, may be NULL).
 _Noreturn void unimplemented(ThCtx *c, uint32_t imm, const char *what);
 uint64_t new_tls(void);
+// THESEUS_TRACE_NVN: count and time the title's NVN calls (nvn_trace.c).
+void nvn_trace_start(void);
 uint64_t tick(void);
 
 // ---- kernel objects ------------------------------------------------------------------------

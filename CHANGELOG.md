@@ -4,6 +4,13 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: `THESEUS_TRACE_NVN=1` counts and times every NVN function the title calls through
+  the addresses `nvnBootstrapLoader` and `nvnDeviceGetProcAddress` hand out, and prints the
+  counts every 10 seconds. The title settings (version 2) carry `nvnBootstrapLoader`'s address.
+  In the reference game, the guest's own NVN code takes about 1.2 million calls and 30 ms a
+  second outside the queue: recording is cheap. `nvnQueueFlush` blocks for about 21 ms a frame
+  while the GPU thread translates.
+
 - Runtime: `rt_replace` puts a native function in place of a guest function for indirect calls
   and tail calls (calls across modules included), at any time: replacing empties every thread's
   lookup cache. `rt_lookup_guest` still reaches the guest function.

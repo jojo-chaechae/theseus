@@ -130,13 +130,22 @@ impl Title {
             ));
         }
         let mut v = b"TSW1".to_vec();
-        v.extend(1u32.to_le_bytes());
+        v.extend(2u32.to_le_bytes());
         v.extend(self.program_id.to_le_bytes());
         v.extend(m.main_thread_stack_size.to_le_bytes());
         v.extend([m.main_thread_priority, m.main_thread_core, m.address_space, m.is_64bit as u8]);
         v.extend(m.system_resource_size.to_le_bytes());
         v.extend(0u32.to_le_bytes());
+        v.extend(self.export("nvnBootstrapLoader").unwrap_or(0).to_le_bytes());
         Ok(v)
+    }
+
+    /// The address of a function a module exports, the first module in load order winning.
+    pub fn export(&self, name: &str) -> Option<u64> {
+        self.modules.iter().find_map(|(base, m)| {
+            let mem = flat(m);
+            Dynamic::parse(&mem).symbols(*base, &mem).into_iter().find(|s| s.name == name).map(|s| s.addr)
+        })
     }
 
     /// The loaded image: every module's segments with their dynamic relocations applied (as rtld
