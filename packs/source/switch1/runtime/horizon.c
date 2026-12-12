@@ -146,6 +146,29 @@ static Region query(uint64_t addr) {
     return (Region){gap_start, ASPACE_END - gap_start, MS_FREE, 0, 0};
 }
 
+// Most vertex and constant buffers lie entirely in one live heap or physical
+// region. Keep its mapping stable through the copy. Gaps may still have pages
+// pinned by the GPU, so let the caller probe the host mapping in that case.
+int gpu_copy_normal(void *dst, uint64_t addr, uint64_t size) {
+    if (pthread_mutex_trylock(&mem_lock)) return 0;
+    int lo = 0, hi = nregions;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (regions[mid].addr <= addr) lo = mid + 1;
+        else hi = mid;
+    }
+    int copied = 0;
+    if (lo) {
+        Region r = regions[lo - 1];
+        if (r.state == MS_NORMAL && !(r.attr & ATTR_LOCKED) && size <= r.size && addr - r.addr <= r.size - size) {
+            memcpy(dst, (const void *)(uintptr_t)addr, size);
+            copied = 1;
+        }
+    }
+    pthread_mutex_unlock(&mem_lock);
+    return copied;
+}
+
 static void *map_fixed(uint64_t addr, uint64_t size) {
     void *p = mmap((void *)addr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
                    -1, 0);

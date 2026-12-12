@@ -3634,6 +3634,7 @@ impl Drop for Renderer {
 }
 
 unsafe extern "C" {
+    fn gpu_copy_normal(dst: *mut u8, addr: u64, size: u64) -> i32;
     fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
 }
 
@@ -3667,6 +3668,10 @@ fn copy_indices<const N: usize>(
 /// the GPU still maps can reach past what the program kept) read as zeros.
 fn copy_guest(dst: &mut [u8], host: usize) {
     let len = dst.len();
+    // SAFETY: dst holds len bytes. The runtime checks the source under its mapping lock.
+    if unsafe { gpu_copy_normal(dst.as_mut_ptr(), host as u64, len as u64) } != 0 {
+        return;
+    }
     let first = host & !0xfff;
     let span = (host + len).next_multiple_of(0x1000) - first;
     let mut v = vec![0u8; span / 0x1000];

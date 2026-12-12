@@ -243,6 +243,8 @@ uint64_t vi_frames(void);
 // gpu_mapped is how much of a range, up to size, one mapping holds from va (0: va is unmapped).
 void gpu_submit(const uint64_t *entries, uint32_t n);
 void *gpu_translate(uint64_t va, uint64_t size);
+// (horizon.c) Copies a live normal region under the mapping lock, returning 0 if not copied.
+int gpu_copy_normal(void *dst, uint64_t addr, uint64_t size);
 uint64_t gpu_mapped(uint64_t va, uint64_t size);
 // Whether any GPU mapping covers part of the host range [cpu, cpu + size).
 int gpu_maps_host(uint64_t cpu, uint64_t size);

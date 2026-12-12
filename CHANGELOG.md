@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` copies uploads from live heap and physical regions under the memory map lock,
+  avoiding a host page query for each buffer.
+
 - `switch1` reuses storage for vertex bindings, blend state and pipeline keys across draws.
 
 - `switch1` reuses resolved texture views and samplers for direct reads after checking both
