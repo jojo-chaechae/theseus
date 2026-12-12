@@ -290,6 +290,8 @@ AnyPS5's `TechnicalDebt.md`.
   texture is not copied in, so the draw reads it as last uploaded or copied. [correctness]
 - Creating any target or queuing any compute write invalidates the shortcut for all guest
   texture views, even those over unrelated memory. They are checked again on use. [perf]
+- Index uploads still scan every index for the vertex range on each draw. Quads and 8-bit
+  indices use the general conversion loop. [perf]
 - Each slot retains descriptor sets in groups of 256 up to its peak usage. Every draw still
   updates the descriptors its shaders use. [perf]
 - The spare target pool keeps up to 96 images and each transfer buffer pool keeps up to 256 MiB

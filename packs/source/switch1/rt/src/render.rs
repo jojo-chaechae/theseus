@@ -2643,27 +2643,34 @@ impl Renderer {
             let wide = if d.indexed { size.max(2) as usize } else { 4 };
             let (buf, off, dst) = self.stream(out_count as u64 * wide as u64);
             let (mut min, mut max) = (u32::MAX, 0);
-            let at = |i: usize| -> u32 {
-                if !d.indexed {
-                    return (first as u32).wrapping_add(i as u32);
+            let marker = restart.then_some(r[0x592]);
+            if !quads && size == 2 {
+                (min, max) = copy_indices(src, dst, marker, |b| u16::from_le_bytes(b) as u32);
+            } else if !quads && size == 4 {
+                (min, max) = copy_indices(src, dst, marker, u32::from_le_bytes);
+            } else {
+                let at = |i: usize| -> u32 {
+                    if !d.indexed {
+                        return (first as u32).wrapping_add(i as u32);
+                    }
+                    match size {
+                        1 => src[i] as u32,
+                        2 => u16::from_le_bytes([src[2 * i], src[2 * i + 1]]) as u32,
+                        _ => u32::from_le_bytes(src[4 * i..4 * i + 4].try_into().unwrap()),
+                    }
+                };
+                for (k, out) in dst.chunks_exact_mut(wide).take(out_count as usize).enumerate() {
+                    // A quad's vertices 0 1 2 3 make the triangles 0 1 2 and 0 2 3.
+                    let i = if quads { k / 6 * 4 + [0, 1, 2, 0, 2, 3][k % 6] } else { k };
+                    let mut v = at(i);
+                    if restart && v == r[0x592] {
+                        v = u32::MAX;
+                    } else {
+                        min = min.min(v);
+                        max = max.max(v);
+                    }
+                    out.copy_from_slice(&v.to_le_bytes()[..wide]);
                 }
-                match size {
-                    1 => src[i] as u32,
-                    2 => u16::from_le_bytes([src[2 * i], src[2 * i + 1]]) as u32,
-                    _ => u32::from_le_bytes(src[4 * i..4 * i + 4].try_into().unwrap()),
-                }
-            };
-            for (k, out) in dst.chunks_exact_mut(wide).take(out_count as usize).enumerate() {
-                // A quad's vertices 0 1 2 3 make the triangles 0 1 2 and 0 2 3.
-                let i = if quads { k / 6 * 4 + [0, 1, 2, 0, 2, 3][k % 6] } else { k };
-                let mut v = at(i);
-                if restart && v == r[0x592] {
-                    v = u32::MAX;
-                } else {
-                    min = min.min(v);
-                    max = max.max(v);
-                }
-                out.copy_from_slice(&v.to_le_bytes()[..wide]);
             }
             if min > max {
                 return;
@@ -3476,6 +3483,25 @@ fn page_mapped(page: usize) -> bool {
     let mut v = 0u8;
     // SAFETY: mincore only inspects the mapping of the page; `v` takes its one status byte.
     unsafe { mincore(page as *mut _, 0x1000, &mut v) == 0 }
+}
+
+/// Fixed-width copies let the compiler vectorize the range reduction alongside the
+/// upload. Read each guest index just once so the range matches the copy.
+fn copy_indices<const N: usize>(
+    src: &[u8],
+    dst: &mut [u8],
+    restart: Option<u32>,
+    decode: impl Fn([u8; N]) -> u32,
+) -> (u32, u32) {
+    let (mut min, mut max) = (u32::MAX, 0);
+    for (&bytes, out) in src.as_chunks::<N>().0.iter().zip(dst.as_chunks_mut::<N>().0) {
+        let v = decode(bytes);
+        let skip = restart == Some(v);
+        *out = if skip { [0xff; N] } else { bytes };
+        min = min.min(if skip { u32::MAX } else { v });
+        max = max.max(if skip { 0 } else { v });
+    }
+    (min, max)
 }
 
 /// Copies guest memory at host address `host` into `dst`. Pages the guest unmapped (a buffer

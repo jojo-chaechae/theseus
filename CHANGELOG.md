@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` copies 16-bit and 32-bit draw indices in fixed-width loops that also find the
+  vertex range and replace primitive restart markers.
+
 - `switch1` allocates descriptor sets in batches and reuses them after the slot's fence signals.
 
 - `switch1` reuses views of unchanged guest textures between draws when no render target
