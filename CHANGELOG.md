@@ -4,6 +4,12 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: the resolved-texture cache also keeps depth samples, copies of layered targets
+  (a shadow map's cascades) and guest textures over targets (cube maps the GPU renders), each
+  checked against the versions of the targets it was made from. About 15% of texture lookups
+  missed it and redid the whole resolution; the reference game's walk goes from about 67 to
+  about 71 fps.
+
 - `switch1`: a draw takes the renderer's scratch instead of swapping in a new one, which
   allocated and zeroed the descriptor scratch each draw (about 4% of the render thread). The
   reference game's walk goes from about 64 to about 67 fps.

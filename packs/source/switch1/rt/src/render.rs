@@ -737,23 +737,26 @@ struct WriteSpans {
 
 /// A view of a whole target, of a copy of part of one, or of a guest texture. Recheck the address
 /// mapping and the original texture's hash deadline even if the pool entries match.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct DirectView {
     host: usize,
     size: usize,
     until: u64,
-    /// For a copy, the version of the target at `host` it holds.
-    copied: Option<u64>,
+    /// The targets (host address and version) the view was made from or over, which must not
+    /// have been written since: a copy of part of one or of each layer, or the targets over a
+    /// guest texture.
+    sources: Box<[(usize, u64)]>,
 }
 
 /// A resolved ordinary texture and sampler. The guest may rewrite either pool entry
 /// without changing the handle, so compare both entries before reusing the pair.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Sample {
     registrations: [u64; 2],
     header: [u32; 8],
     sampler: [u32; 8],
     kind: shader::TextureKind,
+    depth: bool,
     address: u64,
     direct: DirectView,
     generation: u64,
@@ -2359,20 +2362,18 @@ impl Renderer {
         // two candidates per bucket, promoting the last hit to the front.
         let hash = ti.wrapping_mul(0x9e37_79b9) ^ si.wrapping_mul(0x85eb_ca6b);
         let slot = (hash >> 19) as usize * 2;
-        let ordinary = !t.depth && !trace && !env_flag!("THESEUS_LIST_TEX") && !env_flag!("THESEUS_TRACE_CBUF");
+        let ordinary = !trace && !env_flag!("THESEUS_LIST_TEX") && !env_flag!("THESEUS_TRACE_CBUF");
         if ordinary {
             for index in slot..slot + 2 {
                 let Some(hit) = &self.samples[index] else { continue };
                 if hit.kind == t.kind
+                    && hit.depth == t.depth
                     && hit.registrations == registrations
                     && hit.header == tw
                     && hit.sampler == sw
                     && self.epoch <= hit.direct.until
                     && self.unchanged(hit.generation, hit.direct.host, hit.direct.size)
-                    && hit
-                        .direct
-                        .copied
-                        .is_none_or(|v| self.targets.get(&hit.direct.host).is_some_and(|t| t.version == v))
+                    && hit.direct.sources.iter().all(|(h, v)| self.targets.get(h).is_some_and(|t| t.version == *v))
                     // A remap to a smaller target may no longer hold the old guest texture.
                     && crate::gpu::translate(hit.address, 1) as usize == hit.direct.host
                     && (hit.direct.size == 1 || crate::gpu::translate(hit.address, hit.direct.size as u64) as usize == hit.direct.host)
@@ -2429,6 +2430,7 @@ impl Renderer {
                 header: tw,
                 sampler: sampler_entry,
                 kind: t.kind,
+                depth: t.depth,
                 address: tic.address,
                 direct,
                 generation: self.hazards,
@@ -2510,7 +2512,8 @@ impl Renderer {
             && self.unchanged(generation, host, t.size)
             && crate::gpu::translate(tic.address, t.size as u64) as usize == host
         {
-            let direct = DirectView { host, size: t.size, until: t.checked + t.stable.min(23), copied: None };
+            let direct =
+                DirectView { host, size: t.size, until: t.checked + t.stable.min(23), sources: Box::default() };
             self.textures.get_mut(tw).unwrap().direct = Some((self.hazards, ty, view));
             return (view, Some(direct));
         }
@@ -2534,8 +2537,11 @@ impl Renderer {
             }
             // A color target can only supply a single layer here, even for a cropped view.
             let version = target.version;
-            let image =
-                if whole { &mut self.targets.get_mut(&host).unwrap().image } else { self.part(tw, host, tic, layers) };
+            let (image, span, sources) = if whole {
+                (&mut self.targets.get_mut(&host).unwrap().image, 1, Box::default())
+            } else {
+                self.part(tw, host, tic, layers)
+            };
             let (format, aspect, swizzle) = if s.depth {
                 let z32 = (tic.format == 0x2f && image.format == vk::Format::D32_SFLOAT)
                     || (tic.format == 0x3a && image.format == vk::Format::D16_UNORM);
@@ -2559,15 +2565,10 @@ impl Renderer {
                 let src = (image.image, image.format, image.width, image.height, image.levels, image.layers);
                 return (self.compare_view(tw, src, version, &v), None);
             }
-            // A whole target is sampled in place. A cropped or layered copy must
-            // check the versions of its sources on each use.
+            // A whole target is sampled in place. A cropped or layered copy is current while
+            // the targets it was copied from are, and no target was made or dropped over it.
             let view = image.view_of(&v).unwrap_or_else(|e| fatal(e));
-            // A copy of part of one target is current while the target is.
-            let copied = (!whole && layers == 1).then_some(version);
-            return (
-                view,
-                (whole || copied.is_some()).then_some(DirectView { host, size: 1, until: u64::MAX, copied }),
-            );
+            return (view, Some(DirectView { host, size: span, until: u64::MAX, sources }));
         }
 
         // Guest memory.
@@ -2592,6 +2593,7 @@ impl Renderer {
         let mut overlay = vec![];
         let over: Vec<usize> = overlaps(&self.target_ranges, host, size).iter().map(|&(h, _)| h).collect();
         let plain_guest = over.is_empty();
+        let sources: Box<[(usize, u64)]> = over.iter().map(|h| (*h, self.targets[h].version)).collect();
         if !plain_guest {
             if over.iter().any(|h| self.targets[h].surface.depth) {
                 fatal(format!("a texture ({tic:x?}) over part of a depth buffer is not implemented"));
@@ -2747,6 +2749,7 @@ impl Renderer {
         // picks the level it reads with the sampler's LOD range (bloom: 1..1 to 4..4, the upsample
         // passes read the level below the one they draw), which a view cut short of the drawn level
         // would clamp to the wrong one. That copy is not kept as current: the draw changes it.
+        let overlay_drawn = overlay.iter().any(|o| o.2);
         for (i, h, drawn) in overlay {
             let t = &self.targets[&h];
             if !t.newer {
@@ -2818,14 +2821,14 @@ impl Renderer {
         let view = t.image.view_of(&v).unwrap_or_else(|e| fatal(e));
         // Pending target copies are queued only during target creation, which advances
         // hazards. Applying an existing write invalidates overlapping views in written().
-        if plain_guest
+        if !overlay_drawn
             && t.host == host
             && !compare
             && !self.pending.iter().any(|p| p.host < host + size && host < p.host + p.size)
             && !self.writebacks.iter().any(|w| w.host < host + size && host < w.host + w.before.len())
         {
             t.direct = Some((self.hazards, ty, view));
-            return (view, Some(DirectView { host, size, until: t.checked + t.stable.min(23), copied: None }));
+            return (view, Some(DirectView { host, size, until: t.checked + t.stable.min(23), sources }));
         }
         (view, None)
     }
@@ -2972,13 +2975,18 @@ impl Renderer {
     /// describes, copied again if the GPU wrote the target since. Each further layer of an array
     /// is the target where that layer lies in memory, when there is one of the same shape (the
     /// cascades of a shadow map are each rendered as a depth buffer of their own).
-    fn part(&mut self, tw: &[u32; 8], host: usize, tic: &Tic, layers: u32) -> &mut Image {
+    /// Also the bytes of memory the texture covers (1 for a single layer) and the targets copied
+    /// (host address and version).
+    fn part(&mut self, tw: &[u32; 8], host: usize, tic: &Tic, layers: u32) -> (&mut Image, usize, Box<[(usize, u64)]>) {
         let t = &self.targets[&host];
         let (src, format, aspect) = (t.image.image, t.image.format, t.image.aspect);
         let first = t.surface;
         let mut srcs = vec![(0, src, t.version)];
+        let mut hosts = vec![host];
+        let mut span = 1;
         if layers > 1 {
-            let list = tex::levels(tic, first.bpp(), (1, 1), layers).map(|(l, _)| l).unwrap_or_default();
+            let (list, size) = tex::levels(tic, first.bpp(), (1, 1), layers).unwrap_or_default();
+            span = size.max(1);
             for n in 1..layers {
                 let Some(l) = list.get((n * tic.levels) as usize) else { break };
                 let same = |o: &Target| {
@@ -2987,14 +2995,16 @@ impl Renderer {
                 };
                 if let Some(o) = self.targets.get(&(host + l.offset)).filter(|o| same(o)) {
                     srcs.push((n, o.image.image, o.version));
+                    hosts.push(host + l.offset);
                 }
             }
         }
         // Versions only grow: the newest write and the layer count change when any layer does.
         let version = srcs.iter().map(|s| s.2).max().unwrap_or(0) + srcs.len() as u64;
+        let sources = hosts.iter().zip(&srcs).map(|(&h, s)| (h, s.2)).collect();
         let current = self.parts.get(tw).is_some_and(|p| p.host == host && p.image.format == format);
         if current && self.parts[tw].version == version {
-            return &mut self.parts.get_mut(tw).unwrap().image;
+            return (&mut self.parts.get_mut(tw).unwrap().image, span, sources);
         }
         if !current {
             let color = aspect == vk::ImageAspectFlags::COLOR;
@@ -3053,7 +3063,7 @@ impl Renderer {
                 )
             };
         }
-        &mut p.image
+        (&mut p.image, span, sources)
     }
 
     /// Records putting a new image into GENERAL into `c`.
