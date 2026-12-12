@@ -4,6 +4,8 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` allocates descriptor sets in batches and reuses them after the slot's fence signals.
+
 - `switch1` reuses views of unchanged guest textures between draws when no render target
   or pending write overlaps any level, skipping repeated layout and overlap checks.
 

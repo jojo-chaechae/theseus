@@ -312,8 +312,7 @@ struct CompareCopy {
 }
 
 /// Command buffers, their shared fence, and what must live until it signals: buffers and
-/// images, stream buffers (filled up to `cursor`, chunk and offset) and descriptor pools (the
-/// one sets come from next).
+/// images, stream buffers (filled up to `cursor`, chunk and offset) and descriptor pools.
 struct Slot {
     cmd: vk::CommandBuffer,
     /// Earlier command buffers in the same slot, all covered by its final fence.
@@ -328,7 +327,9 @@ struct Slot {
     streams: Vec<Buffer>,
     cursor: (usize, u64),
     pools: Vec<vk::DescriptorPool>,
-    pool: usize,
+    /// Sets all use the same layout. Rewrite the active bindings after the fence signals.
+    sets: Vec<vk::DescriptorSet>,
+    next_set: usize,
 }
 
 /// A stream buffer's size; what is larger gets a buffer of its own.
@@ -515,7 +516,8 @@ impl Renderer {
                     streams: vec![],
                     cursor: (0, 0),
                     pools: vec![],
-                    pool: 0,
+                    sets: vec![],
+                    next_set: 0,
                 })
                 .collect();
             (pool, slots)
@@ -599,10 +601,7 @@ impl Renderer {
                 trim_pool(&mut self.spare, IMAGE_POOL);
                 s.images.clear();
                 s.cursor = (0, 0);
-                for &p in &s.pools {
-                    check(d.reset_descriptor_pool(p, vk::DescriptorPoolResetFlags::empty()), "vkResetDescriptorPool");
-                }
-                s.pool = 0;
+                s.next_set = 0;
                 check(d.reset_fences(&[s.fence]), "vkResetFences");
                 check(
                     d.begin_command_buffer(
@@ -1468,29 +1467,27 @@ impl Renderer {
         self.begin();
         let d = &self.gpu.device;
         let s = &mut self.slots[self.current];
-        loop {
-            if s.pool == s.pools.len() {
-                let sizes = [
-                    vk::DescriptorPoolSize::default()
-                        .ty(vk::DescriptorType::STORAGE_BUFFER)
-                        .descriptor_count(SETS * (shader::CBUFS + pipeline::STORAGE)),
-                    vk::DescriptorPoolSize::default()
-                        .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .descriptor_count(SETS * pipeline::TEXTURES),
-                ];
-                let info = vk::DescriptorPoolCreateInfo::default().max_sets(SETS).pool_sizes(&sizes);
-                // SAFETY: valid device and create info.
-                s.pools.push(check(unsafe { d.create_descriptor_pool(&info, None) }, "vkCreateDescriptorPool"));
-            }
-            let layouts = [self.pipelines.set_layout];
-            let info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(s.pools[s.pool]).set_layouts(&layouts);
-            // SAFETY: valid pool and layout.
-            match unsafe { d.allocate_descriptor_sets(&info) } {
-                Ok(sets) => return sets[0],
-                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => s.pool += 1,
-                Err(e) => fatal(format!("vkAllocateDescriptorSets: {e}")),
-            }
+        if s.next_set == s.sets.len() {
+            let sizes = [
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(SETS * (shader::CBUFS + pipeline::STORAGE)),
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(SETS * pipeline::TEXTURES),
+            ];
+            let info = vk::DescriptorPoolCreateInfo::default().max_sets(SETS).pool_sizes(&sizes);
+            // SAFETY: valid device and create info.
+            let pool = check(unsafe { d.create_descriptor_pool(&info, None) }, "vkCreateDescriptorPool");
+            s.pools.push(pool);
+            let layouts = [self.pipelines.set_layout; SETS as usize];
+            let info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts);
+            // SAFETY: the fresh pool holds exactly SETS copies of this layout.
+            s.sets.extend(check(unsafe { d.allocate_descriptor_sets(&info) }, "vkAllocateDescriptorSets"));
         }
+        let set = s.sets[s.next_set];
+        s.next_set += 1;
+        set
     }
 
     /// The memory (host address and length) of the storage buffer whose descriptor is at byte
