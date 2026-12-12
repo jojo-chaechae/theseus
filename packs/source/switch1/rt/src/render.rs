@@ -30,11 +30,11 @@ use std::collections::HashMap as StdMap;
 
 /// The renderer's maps, keyed by addresses and texture headers: hashed with a multiply and
 /// rotate (as rustc's FxHasher) instead of SipHash, which took a few percent of the render thread.
-type HashMap<K, V> = StdMap<K, V, std::hash::BuildHasherDefault<Fx>>;
+pub(crate) type HashMap<K, V> = StdMap<K, V, std::hash::BuildHasherDefault<Fx>>;
 type HashSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<Fx>>;
 
 #[derive(Default)]
-struct Fx(u64);
+pub(crate) struct Fx(u64);
 
 impl Fx {
     #[inline]

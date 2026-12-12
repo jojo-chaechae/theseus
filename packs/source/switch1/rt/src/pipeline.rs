@@ -6,7 +6,7 @@
 //! Register numbers are the 3D engine's method numbers (byte offset / 4).
 
 use crate::gpu::fatal;
-use std::collections::HashMap;
+use crate::render::HashMap;
 use vulkan::Gpu;
 use vulkan::ash::vk;
 
@@ -471,7 +471,7 @@ impl Pipelines {
             let layout = d
                 .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets), None)
                 .unwrap_or_else(|e| fatal(format!("vkCreatePipelineLayout: {e}")));
-            Pipelines { set_layout, layout, cache: HashMap::new(), compute: HashMap::new() }
+            Pipelines { set_layout, layout, cache: HashMap::default(), compute: HashMap::default() }
         }
     }
 

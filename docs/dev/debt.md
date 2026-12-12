@@ -298,7 +298,7 @@ AnyPS5's `TechnicalDebt.md`.
 - Alternating GPU mappings still need a binary search at each translation. [perf]
 - Uploads crossing guest regions or finding the memory map locked still call `mincore`
   to check the host pages. [perf]
-- Draws reuse scratch space but still decode the vertex layout and hash the pipeline key with the standard hasher
+- Draws reuse scratch space but still decode the vertex layout and hash the full pipeline key
   even when none of those registers changed. [perf]
 - Index uploads still scan every index for the vertex range on each draw. Quads and 8-bit
   indices use the general conversion loop. [perf]
