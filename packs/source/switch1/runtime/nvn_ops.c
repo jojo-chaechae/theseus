@@ -1,7 +1,6 @@
 // Observe the guest driver's calls. No lock spans a guest call (it may wait or call back).
-// Publication order is the order in which completed calls take the lock. The GPU still reads
-// the original command memory, so only a bounded history is needed until there is a consumer.
-#include "nvn.h"
+// Reserve serials at entry and deliver the completed prefix of each queue in order.
+#include "nvn_commands.h"
 
 #include <inttypes.h>
 #include <pthread.h>
@@ -11,23 +10,18 @@
 #include <time.h>
 
 enum Kind { DEVICE, QUEUE, SYNC, WINDOW };
-enum Action { SUBMIT, FENCE, WAIT, FLUSH, FINISH, PRESENT, ACTIONS };
+typedef struct Pending {
+    struct Pending *next;
+    NvnOp op;
+    int ready;
+} Pending;
 
+enum { BUCKETS = 256 };
 typedef struct {
-    uint64_t serial;
-    enum Action action;
-    uint64_t target, generation; // sync or window
-    uint32_t condition, flags;
-    int32_t slot;
-    uint8_t result; // QueueWaitSync
-    int32_t count;
-    uint64_t *handles;
-} Op;
-
-enum { HISTORY = 256, BUCKETS = 256 };
-typedef struct {
-    uint64_t serial;
-    Op history[HISTORY];
+    uint64_t serial, delivered, commands, draws, dispatches, gaps;
+    int warned;
+    Pending *head, *tail;
+    int draining;
     uint64_t since, counts[ACTIONS], handles, last_waits, last_acquires;
 } Stream;
 
@@ -74,10 +68,13 @@ typedef struct Object {
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static Object *objects[BUCKETS];
 static uint64_t generation;
-static int trace;
+static int trace, record;
+static NvnConsume consume_op;
 static uint64_t host_waits, acquires;
 
-void nvn_ops_start(int trace_ops) {
+void nvn_ops_start(int trace_ops, int record_commands, NvnConsume consumer) {
+    record = record_commands;
+    consume_op = consumer;
     trace = trace_ops;
 }
 
@@ -92,7 +89,8 @@ static void retire(Object **p) {
     if (!o) return;
     *p = o->next;
     if (o->stream) {
-        for (int i = 0; i < HISTORY; i++) free(o->stream->history[i].handles);
+        if (o->stream->head || o->stream->draining)
+            rt_fatal("switch1: NVN queue %#" PRIx64 " retired during publication", o->address);
         free(o->stream);
     }
     free(o);
@@ -132,7 +130,7 @@ LIFETIME(queue, QUEUE)
 LIFETIME(sync, SYNC)
 LIFETIME(window, WINDOW)
 
-static void report(uint64_t address, Stream *s, const Op *op) {
+static void report(uint64_t address, Stream *s, const NvnOp *op) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     uint64_t now = ts.tv_sec * 1000000000ull + ts.tv_nsec;
@@ -149,10 +147,13 @@ static void report(uint64_t address, Stream *s, const Op *op) {
     fprintf(stderr, "nvn ops: queue=%#" PRIx64 " serial=%" PRIu64 " %.3fs submit=%" PRIu64
             " handles=%" PRIu64 " fence=%" PRIu64 " wait=%" PRIu64 " flush=%" PRIu64
             " finish=%" PRIu64 " present=%" PRIu64 " global_host_waits=%" PRIu64
-            " global_acquires=%" PRIu64 " registered=%" PRIu64 " unmatched=%" PRIu64 "\n", address, s->serial, (now - s->since) / 1e9,
+            " global_acquires=%" PRIu64 " registered=%" PRIu64 " unmatched=%" PRIu64
+            " commands=%" PRIu64 " draws=%" PRIu64 " dispatches=%" PRIu64 " gaps=%" PRIu64 "\n",
+            address, op->serial, (now - s->since) / 1e9,
             s->counts[SUBMIT], s->handles, s->counts[FENCE], s->counts[WAIT], s->counts[FLUSH],
             s->counts[FINISH], s->counts[PRESENT], host_waits - s->last_waits, acquires - s->last_acquires,
-            known, unknown);
+            known, unknown, s->commands, s->draws, s->dispatches, s->gaps);
+    s->commands = s->draws = s->dispatches = s->gaps = 0;
     s->last_waits = host_waits;
     s->last_acquires = acquires;
     memset(s->counts, 0, sizeof s->counts);
@@ -160,75 +161,126 @@ static void report(uint64_t address, Stream *s, const Op *op) {
     s->since = now;
 }
 
-static void publish(uint64_t address, Op op) {
+static void count_command(void *state, const NvnCommand *cmd, const void *payload) {
+    Stream *s = state;
+    if (cmd->code == NVN_Gap) {
+        const NvnGap *gap = payload;
+        s->gaps++;
+        if (!s->warned) {
+            fprintf(stderr, "switch1: NVN recording incomplete before %s at %#" PRIx64
+                    " (command %#" PRIx64 " -> %#" PRIx64 ", control %#" PRIx64 " -> %#" PRIx64
+                    "). Maxwell still renders.\n", nvn_command_name(gap->next), cmd->pc,
+                    gap->before.command, gap->after.command, gap->before.control, gap->after.control);
+            s->warned = 1;
+        }
+        return;
+    }
+    s->commands++;
+    switch (cmd->code) {
+    case NVN_DrawArrays: case NVN_DrawArraysInstanced: case NVN_DrawElements:
+    case NVN_DrawElementsBaseVertex: case NVN_DrawElementsInstanced:
+    case NVN_DrawArraysIndirect: case NVN_DrawElementsIndirect: s->draws++; break;
+    case NVN_DispatchCompute: case NVN_DispatchComputeIndirect: s->dispatches++; break;
+    default: break;
+    }
+}
+
+// Under lock on entry and return. Keep the consumer outside it. A concurrent or reentrant
+// publisher can append while we deliver, but only this drainer advances the queue.
+static void drain(Stream *s) {
+    if (s->draining) return;
+    s->draining = 1;
+    while (s->head && s->head->ready) {
+        Pending *node = s->head;
+        NvnOp *op = &node->op;
+        s->head = node->next;
+        if (!s->head) s->tail = NULL;
+        pthread_mutex_unlock(&lock);
+        if (consume_op) consume_op(op);
+        if (op->logs) {
+            for (int32_t i = 0; i < op->count; i++) {
+                if (trace || !s->warned) nvn_walk(op->logs[i], count_command, s);
+                nvn_release_log(op->logs[i]);
+            }
+        }
+        free(op->logs);
+        free(op->handles);
+        pthread_mutex_lock(&lock);
+        s->delivered = op->serial;
+        if (trace) report(op->queue, s, op);
+        free(node);
+    }
+    s->draining = 0;
+}
+
+static void enqueue(ThCtx *c, ThGuestFn original, NvnOp op) {
+    op.queue = c->x[0];
+    Pending *node = calloc(1, sizeof *node);
+    if (!node) rt_fatal("switch1: NVN queue allocation at %#" PRIx64, c->pc);
     pthread_mutex_lock(&lock);
-    Object *queue = *lookup(address, QUEUE);
-    if (!queue) rt_fatal("switch1: NVN operation %d on unobserved queue %#" PRIx64, op.action, address);
+    Object *queue = *lookup(op.queue, QUEUE);
+    if (!queue) rt_fatal("switch1: NVN operation %d on unobserved queue %#" PRIx64, op.action, op.queue);
     Stream *s = queue->stream;
+    op.queue_generation = queue->generation;
     op.serial = ++s->serial;
     if (op.target) {
         Object *target = *lookup(op.target, op.action == PRESENT ? WINDOW : SYNC);
         if (target) {
             op.generation = target->generation;
             if (op.action == FENCE) {
-                target->sync.queue = address;
+                target->sync.queue = op.queue;
                 target->sync.serial = op.serial;
             }
         }
     }
-    Op *slot = &s->history[(op.serial - 1) % HISTORY];
-    free(slot->handles);
-    *slot = op;
-    if (trace) report(address, s, slot);
+    node->op = op;
+    if (s->tail) s->tail->next = node;
+    else s->head = node;
+    s->tail = node;
+    pthread_mutex_unlock(&lock);
+    original(c);
+    pthread_mutex_lock(&lock);
+    if (op.action == WAIT) node->op.result = c->x[0];
+    node->ready = 1;
+    drain(s);
     pthread_mutex_unlock(&lock);
 }
 
 static void submit(ThCtx *c, ThGuestFn original) {
-    uint64_t queue = c->x[0];
-    Op op = {.action = SUBMIT, .count = (int32_t)c->x[1]};
+    NvnOp op = {.action = SUBMIT, .count = (int32_t)c->x[1]};
     if (op.count < 0) rt_fatal("switch1: NVN negative submit count at %#" PRIx64, c->pc);
     if (op.count) {
         size_t bytes = sizeof *op.handles * op.count;
         op.handles = malloc(bytes);
         if (!op.handles) rt_fatal("switch1: NVN submit allocation at %#" PRIx64, c->pc);
         memcpy(op.handles, (const void *)c->x[2], bytes);
+        if (record) {
+            op.logs = calloc(op.count, sizeof *op.logs);
+            if (!op.logs) rt_fatal("switch1: NVN log allocation at %#" PRIx64, c->pc);
+            nvn_retain_logs(op.logs, op.handles, op.count, "nvnQueueSubmitCommands", c->pc);
+        }
     }
-    original(c);
-    publish(queue, op);
+    enqueue(c, original, op);
 }
 
 static void fence(ThCtx *c, ThGuestFn original) {
-    uint64_t queue = c->x[0];
-    Op op = {.action = FENCE, .target = c->x[1], .condition = c->x[2], .flags = c->x[3]};
-    original(c);
-    publish(queue, op);
+    enqueue(c, original, (NvnOp){.action = FENCE, .target = c->x[1], .condition = c->x[2], .flags = c->x[3]});
 }
 
 static void queue_wait(ThCtx *c, ThGuestFn original) {
-    uint64_t queue = c->x[0];
-    Op op = {.action = WAIT, .target = c->x[1]};
-    original(c);
-    op.result = c->x[0];
-    publish(queue, op);
+    enqueue(c, original, (NvnOp){.action = WAIT, .target = c->x[1]});
 }
 
 static void present(ThCtx *c, ThGuestFn original) {
-    uint64_t queue = c->x[0];
-    Op op = {.action = PRESENT, .target = c->x[1], .slot = (int32_t)c->x[2]};
-    original(c);
-    publish(queue, op);
+    enqueue(c, original, (NvnOp){.action = PRESENT, .target = c->x[1], .slot = (int32_t)c->x[2]});
 }
 
 static void flush(ThCtx *c, ThGuestFn original) {
-    uint64_t queue = c->x[0];
-    original(c);
-    publish(queue, (Op){.action = FLUSH});
+    enqueue(c, original, (NvnOp){.action = FLUSH});
 }
 
 static void finish(ThCtx *c, ThGuestFn original) {
-    uint64_t queue = c->x[0];
-    original(c);
-    publish(queue, (Op){.action = FINISH});
+    enqueue(c, original, (NvnOp){.action = FINISH});
 }
 
 static void sync_wait(ThCtx *c, ThGuestFn original) {

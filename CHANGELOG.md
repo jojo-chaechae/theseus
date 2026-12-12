@@ -4,6 +4,11 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: `THESEUS_NVN_RECORD=1` records immutable command lists and reports writes
+  outside observed calls. Queue operations reach an ordered consumer without a history limit.
+  `THESEUS_TRACE_NVN_OPS=1` counts submitted commands, draws, dispatches and recording gaps.
+  Maxwell still renders all titles.
+
 - `switch1`: `THESEUS_NVN_RECORD=1` tracks NVN resource lifetimes, handle mappings and
   descriptor registrations. The Maxwell renderer checks registration changes on view reuse.
 

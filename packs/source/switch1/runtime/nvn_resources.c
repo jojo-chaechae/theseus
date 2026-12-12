@@ -282,3 +282,18 @@ NvnAdapter nvn_resource_adapter(const char *name) {
         !strncmp(name, "nvnMemoryPoolBuilderSet", 23)) return value;
     return NULL;
 }
+
+// Render target and copy views are values at the command, independent of pool registration.
+void nvn_image(NvnImage *out, uint64_t address, uint64_t view) {
+    *out = (NvnImage){.address = address};
+    if (!address) return;
+    pthread_mutex_lock(&lock);
+    Resource *r = *lookup(address, TEXTURE);
+    if (r) {
+        out->generation = r->desc.generation;
+        out->storage_generation = r->desc.storage_generation;
+        memcpy(out->builder, &r->desc.builder.texture, sizeof out->builder);
+    }
+    pthread_mutex_unlock(&lock);
+    if (view) memcpy(out->view, (const void *)view, sizeof out->view);
+}

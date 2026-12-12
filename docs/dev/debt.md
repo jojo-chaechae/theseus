@@ -121,10 +121,16 @@ AnyPS5's `TechnicalDebt.md`.
   are not tracked. The renderer still reads descriptors and hashes texels because registration
   does not imply immutable contents. Two extra locked lookups per sample in recording mode.
   [correctness] [perf]
-- NVN observations are a rolling history ordered after guest calls return. A replay consumer
-  will need lossless publication in submission order, resource lifetimes through GPU completion,
-  and synchronization across queue and surface operations. The history owns only the handle
-  values, not the commands they name. [correctness]
+- [NVN recording](../../packs/source/switch1/runtime/nvn_commands.c) detects changes to command
+  and control cursors between wrapped commands. The reference game writes Maxwell packets
+  there. Gap markers identify the boundaries only. Refills reset the observations and edits
+  that leave cursors unchanged are invisible. The logs cannot yet replace Maxwell. [correctness]
+- Command logs own immediate data and nested recordings, but only shader descriptor arrays,
+  raw addresses for deferred bindings, events and pools, and possibly incomplete image
+  descriptions for copied objects. Handle entries live until finalization or reuse. Nesting
+  beyond 128 is fatal. The queue consumer borrows logs synchronously. Replay, host completion
+  tracking for these resources, and cross-queue and surface dependencies are missing.
+  [correctness] [perf]
 - Only NSP with NCA3 and common tickets: XCI, NSZ/NCZ, NCA0/NCA2 and personalized tickets are
   refused; only CTR, AES-CTR-extended (update patches) and unencrypted sections
   ([nca.rs](../../packs/source/switch1/src/nca.rs), [romfs.rs](../../packs/source/switch1/src/romfs.rs)).
@@ -226,9 +232,11 @@ AnyPS5's `TechnicalDebt.md`.
   changed words are written back to guest memory when the GPU finishes. A launch or draw in the
   same submission reads them from the GPU copy; a read after the submission ends waits for it
   (`Renderer::sync`). A storage buffer slot that is not 4-byte
-  aligned is treated as unbound. Compute shaders with multisampled TLDS, surface stores or
-  64-bit atomics are skipped ([translate.rs](../../packs/source/switch1/gpu/src/shader/translate.rs)).
-  [correctness]
+  aligned is treated as unbound. [correctness]
+- The Maxwell renderer logs and skips compute programs that fail translation, including
+  HSETP2_reg and multisampled TLDS in the comparison runs. `THESEUS_SKIP_BAD_SHADERS` extends
+  this to graphics. This conflicts with the first-use policy in architecture section 4.6
+  ([render.rs](../../packs/source/switch1/rt/src/render.rs)). [correctness]
 - Shader translation: IADD.CC with .X, SHR.X, ISET.X, I2F and F2I other than 32-bit float
   operands are errors naming the instruction
   ([translate.rs](../../packs/source/switch1/gpu/src/shader/translate.rs)). [correctness]

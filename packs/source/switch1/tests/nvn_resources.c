@@ -1,4 +1,4 @@
-// Synthetic NVN values. See README.md for the compile commands.
+// Synthetic NVN values. Run with packs/source/switch1/tests/nvn.sh.
 #include "../runtime/nvn_resources.c"
 #include <assert.h>
 

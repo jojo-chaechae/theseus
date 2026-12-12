@@ -57,9 +57,12 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
 - `switch1` intercepts NVN bootstrap and device procedure lookup. A registered host wrapper
   gets the guest registers and the original function. `THESEUS_TRACE_NVN=1` times calls through
   the returned addresses, including unregistered functions.
-- `switch1` records NVN device, queue, window and sync lifetimes, builder snapshots and the
-  last 256 operations per queue with copied command handles. `THESEUS_TRACE_NVN_OPS=1` reports
-  counts. The guest driver still writes all commands and the Maxwell path renders them.
+- `switch1` records NVN device, queue, window and sync lifetimes and builder snapshots.
+  Queue operations get serials before calling the driver and are delivered in order after
+  return. `THESEUS_NVN_RECORD=1` seals immutable command logs, snapshots state and immediate
+  data, retains child logs across handle reuse and flags cursor changes outside wrapped
+  calls. `THESEUS_TRACE_NVN_OPS=1` reports counts. The guest driver and Maxwell path still
+  run all work, including synchronization.
 - `switch1` with `THESEUS_NVN_RECORD=1` records memory pools, buffers, textures, samplers,
   views and descriptor slots. The renderer checks the registered slot revision and the
   driver-written descriptor bytes. A new texture registration forces a fresh content check.

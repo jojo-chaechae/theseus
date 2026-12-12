@@ -173,8 +173,9 @@ addresses NVN handed out, with calls, time per call and whether more than one th
 `THESEUS_TRACE_NVN_OPS=1` prints a summary on the first queue operation after each second
 of activity. Divide presents by the interval in seconds to compare with `THESEUS_TRACE_PERF`
 frames per second. Host waits and window acquires are process totals over that queue's
-interval. Other counters belong to the queue. A guest submit can produce several host GPU
-submissions.
+interval. Descriptor matches are global since the previous report. Other counters belong to
+the queue. With `THESEUS_NVN_RECORD=1`, commands, draws, dispatches and gaps count the
+submitted logs including nested calls. A guest submit can produce several host GPU submissions.
 
 A vertex shader's position output starts as (0, 0, 0, 1), as on the hardware: the full-screen
 passes only store x and y.
@@ -264,8 +265,8 @@ in x3 for textures. DeviceGetTextureHandle takes texture and sampler indices in 
 Separate handles take one index. Preserve all 64 result bits. The shader-visible low word
 uses bits 0..19 for texture and 20..31 for sampler. The upper word can be nonzero.
 
-Run the synthetic resource test from the repository root with
-`clang -I runtime/include packs/source/switch1/tests/nvn_resources.c -pthread -o /tmp/test-resources && /tmp/test-resources`.
+Run `packs/source/switch1/tests/nvn.sh` from the repository root for synthetic dispatch,
+lifetime, recording and queue tests. Set `SANITIZE=1` to enable AddressSanitizer and UBSan.
 
 ### NVN object and queue observations
 
@@ -296,7 +297,7 @@ The ABI sizes follow the opaque types in the NVN header in the Peanuts Native st
 For the three tested titles, comparing bytes within each span before and after Initialize
 or BuilderSetDefaults gave the extents above (last differing offset plus one). These are
 lower bounds. Unchanged padding and stores of the previous value are invisible. Consecutive
-syncs also occur at stride 0x40. Only the 0x40-byte builders are copied by the recorder.
+syncs also occur at stride 0x40. These three builders are copied at initialization.
 
 | Entry point after the nvn prefix | Arguments after x0, in register order | Observation |
 |---|---|---|
@@ -309,11 +310,54 @@ syncs also occur at stride 0x40. Only the 0x40-byte builders are copied by the r
 | WindowSetCrop | x, y, width, height | Four signed 32-bit values |
 | SyncWait | 64-bit timeout | Keep the raw 32-bit result separately from queue waits |
 
-Only the latest 256 operations per queue are retained. The serial starts at one and orders
-publication after the original calls return. It does not indicate GPU completion. In the
-reference walk replay each frame normally has one submit with one handle, one fence, one
-flush and one present, with one window acquire and two CPU sync waits. One other title
-omits explicit flushes. See `tests/nvn.c` for a synthetic lookup and lifetime test.
+Each queue reserves a serial starting at one before the guest call. Returning marks the
+operation ready. One caller drains the ready prefix outside the registry lock. Even a later
+call returning first cannot overtake an earlier one. A consumer borrows each operation and
+its retained logs until it returns. Delivery does not indicate GPU completion. In the
+reference walk each frame normally has one submit with one handle, one fence, one flush
+and one present, with one window acquire and two CPU sync waits. Another title omits flushes.
+
+### NVN command recordings
+
+`THESEUS_NVN_RECORD=1` enables `runtime/nvn_commands.c`. A successful Initialize opens a
+recording because some callers emit commands without BeginRecording. Explicit BeginRecording
+starts fresh. EndRecording returns a 64-bit handle in x0. Reuse is common. CallCommands and
+CopyCommands take a count in w1 and an array of handles in x2. Both retain sealed versions,
+so the caller can outlive the original lookup entry. A visitor sees each child at its call
+site with the same state as the parent, including changes the child leaves behind.
+DeviceFinalizeCommandHandle retires the x1 handle. Refills and callback accounting stay in
+the guest. Unrecognized command methods stop recording with the name and arguments.
+
+The 0xa0-byte command buffer holds 64-bit command and control cursors at 0x00 and 0x20
+in the tested reference driver. AddControlMemory places the latter in the supplied range.
+The former advanced on every observed direct draw. Both also change **between** wrapped
+calls. In a local probe of the reference walk, 800,000 forward command spans shorter than
+64 KiB parsed as complete Maxwell packets using the header rules in `rt/src/gpu.rs`.
+They included over 210,000 macro headers. The recorded NVN draw calls alone do not
+describe the rendered frame. The recorder emits a gap with both cursor pairs and the next
+method and warns on the first submitted gap per queue. It never follows those cursors.
+An unchanged cursor cannot prove the absence of in-place edits. One reference walk interval
+had 37 submits, 36,866 recorded draws and 54,105 gaps. Of the other two tested titles, one
+showed no gaps during its intro and the other advanced the control cursor between calls.
+A replay implementation needs to account for both streams before suppressing driver work.
+
+| Method or value | Recording ABI |
+|---|---|
+| Bind state | x1 points at a value. Blend and depth/stencil are 8 bytes, channel mask, color and polygon 4, multisample 24 |
+| BindVertexAttribState, BindVertexStreamState | w1 count, x2 array with 4-byte attribute or 8-byte stream stride |
+| SetShaders, SetShadersExt | w1 stage count, x2 array of 16-byte GPU address/control pointer pairs, 24 bytes with the extension word. Program object size 0xc0 |
+| BindProgram | x1 program, w2 stage mask. Keep a revision of the stage descriptors |
+| BindVertexBuffers | w1 first, w2 count, x3 array of 16-byte GPU address/size pairs. Uniform and storage arrays insert stage in w1 |
+| BindTexturesDeferred | Keep the live address. Ordinary texture arrays copy 8 bytes per handle |
+| DrawElementsInstanced | w1 primitive, w2 index type, w3 count, x4 index address, w5 base vertex, w6 base instance, w7 instance count |
+| SetRenderTargets | w1 color count, x2 texture array, x3 optional view array, x4/x5 depth texture/view. Copy descriptions and views including the depth slot |
+| Clear and copy regions | Six 32-bit offsets and extents. Clear colors occupy 16 bytes. Floating scalar arguments use s0 onward independently of the integer arguments |
+| UpdateUniformBuffer | x1 address, x2 size, x3 offset, x4 byte count, x5 immediate source. Copy those bytes during the call |
+
+The adapter tests exercise inherited state, child finalization, simultaneous readers,
+handle reuse during submit, immediate data ownership and a queue call that returns after
+300 later operations. Vulkan execution, guest-visible reports and fence completion still
+use the Maxwell path.
 
 ## Shaders
 

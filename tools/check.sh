@@ -19,6 +19,9 @@ cargo clippy --release --all-targets --quiet -- -D warnings
 step "unit tests"
 cargo test --release --quiet
 
+step "NVN adapter tests"
+packs/source/switch1/tests/nvn.sh
+
 if [[ "${1:-}" != "--quick" ]]; then
     step "differential tests (qemu-aarch64)"
     python3 tools/difftest.py

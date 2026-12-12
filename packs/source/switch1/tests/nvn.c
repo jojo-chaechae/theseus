@@ -1,5 +1,4 @@
-// From the repository root, compile with
-// clang -I runtime/include packs/source/switch1/{tests/nvn,runtime/nvn_trace,runtime/nvn_resources}.c -pthread -o /tmp/test-nvn
+// Run with packs/source/switch1/tests/nvn.sh.
 #include "../runtime/horizon.h"
 #include "../runtime/nvn_ops.c"
 #include <assert.h>
@@ -70,6 +69,7 @@ void rt_interp_enter(ThCtx *c) {
 }
 
 static void dispatch(void) {
+    unsetenv("THESEUS_NVN_RECORD");
     unsetenv("THESEUS_TRACE_NVN");
     unsetenv("THESEUS_TRACE_NVN_OPS");
     nvn_start();
@@ -96,8 +96,26 @@ static void dispatch(void) {
     invoke("nvnSyncFinalize", 9, 0, 0, guest);
 }
 
+static uint64_t delivered[3];
+static NvnOp last;
+static uint64_t first;
+
+static void observe(const NvnOp *op) {
+    assert(op->serial == ++delivered[op->queue]);
+    last = *op;
+    if (op->count) first = op->handles[0];
+}
+
+// The outer flush cannot be overtaken even when hundreds of later calls return first.
+static void reenter(ThCtx *c) {
+    for (int i = 0; i < 300; i++) invoke("nvnQueueFlush", 1, 0, 0, guest);
+    assert(delivered[1] == 4);
+    guest(c);
+}
+
 int main(void) {
     dispatch();
+    nvn_ops_start(0, 0, observe);
     unsigned char desc[64] = {42};
     uint64_t builder_addr = (uintptr_t)desc;
     assert(!nvn_ops_adapter("nvnUnknown"));
@@ -122,19 +140,20 @@ int main(void) {
     assert(q->builder[0] == 42);
     Stream *s = q->stream;
     invoke("nvnQueueSubmitCommands", 1, 2, (uintptr_t)handles, consume);
-    assert(s->history[0].count == 2 && s->history[0].handles[0] == 0x100000001);
+    assert(last.count == 2 && first == 0x100000001);
     invoke("nvnQueueFenceSync", 1, 3, 5, guest);
-    assert(s->history[1].condition == 5 && s->history[1].flags == 7);
+    assert(last.condition == 5 && last.flags == 7);
     assert((*lookup(3, SYNC))->sync.serial == 2);
     invoke("nvnQueueWaitSync", 2, 3, 0, fail);
     assert((*lookup(2, QUEUE))->stream->serial == 1);
-    assert(!(*lookup(2, QUEUE))->stream->history[0].result);
+    assert(last.action == WAIT && !last.result);
     invoke("nvnQueuePresentTexture", 1, 4, 2, guest);
-    assert(s->history[2].slot == 2 && s->history[2].generation == (*lookup(4, WINDOW))->generation);
+    assert(last.slot == 2 && last.generation == (*lookup(4, WINDOW))->generation);
     invoke("nvnQueueFinish", 1, 0, 0, guest);
-    assert(s->serial == 4 && s->history[3].action == FINISH);
-    for (int i = 0; i < HISTORY; i++) invoke("nvnQueueFlush", 1, 0, 0, guest);
-    assert(s->history[0].serial == HISTORY + 1 && !s->history[0].handles);
+    assert(s->serial == 4 && last.action == FINISH);
+    ThCtx nested = {.x = {1}};
+    flush(&nested, reenter);
+    assert(delivered[1] == 305 && s->delivered == 305 && !s->head && !s->tail);
     uint64_t old = q->generation;
     invoke("nvnQueueFinalize", 1, 0, 0, guest);
     assert(!*lookup(1, QUEUE));

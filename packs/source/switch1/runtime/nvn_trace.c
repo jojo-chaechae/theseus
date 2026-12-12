@@ -26,6 +26,8 @@ static NvnAdapter adapter_for(const char *name) {
     if (record) {
         NvnAdapter adapter = nvn_resource_adapter(name);
         if (adapter) return adapter;
+        adapter = nvn_command_adapter(name);
+        if (adapter) return adapter;
     }
     return nvn_ops_adapter(name);
 }
@@ -62,6 +64,11 @@ static ThGuestFn guest(ThCtx *c, Proc *p) {
 static void call(ThCtx *c, uint32_t i) {
     Proc *p = &procs[i];
     ThGuestFn original = guest(c, p);
+    if (!p->adapter && record && !strncmp(p->name, "nvnCommandBuffer", 16))
+        rt_fatal("switch1: unrecorded %s at %#llx args %#llx %#llx %#llx %#llx %#llx %#llx %#llx %#llx",
+                 p->name, (unsigned long long)c->pc, (unsigned long long)c->x[0], (unsigned long long)c->x[1],
+                 (unsigned long long)c->x[2], (unsigned long long)c->x[3], (unsigned long long)c->x[4],
+                 (unsigned long long)c->x[5], (unsigned long long)c->x[6], (unsigned long long)c->x[7]);
     if (!trace) {
         p->adapter(c, original);
         return;
@@ -93,7 +100,7 @@ static const ThGuestFn wrappers[PROCS] = {
 static void handed_out(const char *name, uint64_t addr) {
     if (!addr) return;
     NvnAdapter adapter = adapter_for(name);
-    if (!adapter && !trace) return;
+    if (!adapter && !trace && !(record && !strncmp(name, "nvnCommandBuffer", 16))) return;
     pthread_mutex_lock(&procs_lock);
     uint32_t n = atomic_load(&nprocs);
     for (uint32_t i = 0; i < n; i++) {
@@ -179,7 +186,7 @@ void nvn_start(void) {
     record = getenv("THESEUS_NVN_RECORD") != NULL;
     int ops = getenv("THESEUS_TRACE_NVN_OPS") != NULL;
     if (!trace && !ops && !record && !cfg.nvn_bootstrap) return;
-    nvn_ops_start(ops);
+    nvn_ops_start(ops, record, NULL);
     if (!cfg.nvn_bootstrap) rt_fatal("switch1: NVN trace: the title has no nvnBootstrapLoader");
     rt_replace(cfg.nvn_bootstrap, bootstrap);
     if (!trace) return;
