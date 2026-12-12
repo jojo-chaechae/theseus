@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` resolves host NVN wrappers by name at lookup. Optional call timing includes the
+  wrapper and now covers device procedure lookup too.
+
 - `switch1`: draws read vertices and indices where the guest wrote them, through guest memory
   imported with VK_EXT_external_memory_host, instead of copying them, unless a GPU write is on its
   way there. The runtime reports unmapped and replaced pages so stale imports are dropped; a

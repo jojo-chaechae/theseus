@@ -112,6 +112,9 @@ AnyPS5's `TechnicalDebt.md`.
 
 ## Source pack: switch1
 
+- NVN wrappers see calls through addresses handed out by the loader. Direct lifted calls inside
+  the driver bypass them. Different adapters at one address cannot be distinguished. [correctness]
+
 - Only NSP with NCA3 and common tickets: XCI, NSZ/NCZ, NCA0/NCA2 and personalized tickets are
   refused; only CTR, AES-CTR-extended (update patches) and unencrypted sections
   ([nca.rs](../../packs/source/switch1/src/nca.rs), [romfs.rs](../../packs/source/switch1/src/romfs.rs)).

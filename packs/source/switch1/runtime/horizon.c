@@ -256,7 +256,7 @@ void plat_start(ThCtx *c, uint64_t stack_top) {
     map_fixed(STACK_BASE, ssize);
     region_add(STACK_BASE, ssize, MS_STACK, PERM_R | PERM_W);
 
-    nvn_trace_start();
+    nvn_start();
     uint32_t h;
     kernel_start(&h);
     // As the loader starts an application: x0 = 0 (no loader argument), x1 = the main thread.

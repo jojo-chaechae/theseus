@@ -1,9 +1,5 @@
-// NVN call trace (THESEUS_TRACE_NVN=1): which NVN functions the title calls, how often, for how
-// long and from how many threads. A title gets NVN's functions by name from nvnBootstrapLoader and
-// nvnDeviceGetProcAddress and calls them through the addresses those return; each address handed
-// out is replaced (rt_replace) by a wrapper that counts and times the call. Every 10 seconds the
-// counts of that interval go to stderr, the most time first. Times include whatever the function
-// calls, a callback into the title too. NVN's calls to its own functions are not counted.
+// NVN dispatch through the addresses returned by the guest loader. Resolve names once, at
+// lookup. Only registered functions take a detour unless THESEUS_TRACE_NVN times all calls.
 #define _GNU_SOURCE
 #include "horizon.h"
 
@@ -18,7 +14,20 @@
 #define PROCS 1000
 #define REPORT_SECS 10
 
+static int trace;
+static void get_proc(ThCtx *c, ThGuestFn original);
+
+// An adapter saves its typed arguments from ThCtx before calling original(c). The result
+// registers belong to the guest and may also be set by an adapter replacing the call.
+typedef void (*Adapter)(ThCtx *, ThGuestFn);
+
+static Adapter adapter_for(const char *name) {
+    if (!strcmp(name, "nvnDeviceGetProcAddress")) return get_proc;
+    return NULL;
+}
+
 typedef struct {
+    Adapter adapter;
     uint64_t addr;
     char name[64];
     _Atomic(ThGuestFn) fn; // the guest function, once it is known to be lifted
@@ -30,7 +39,7 @@ typedef struct {
 static Proc procs[PROCS];
 static _Atomic uint32_t nprocs;
 static pthread_mutex_t procs_lock = PTHREAD_MUTEX_INITIALIZER;
-static _Atomic uint64_t get_proc_addr; // nvnDeviceGetProcAddress
+
 
 static uint64_t now_ns(void) {
     struct timespec ts;
@@ -48,11 +57,17 @@ static ThGuestFn guest(ThCtx *c, Proc *p) {
 
 static void call(ThCtx *c, uint32_t i) {
     Proc *p = &procs[i];
+    ThGuestFn original = guest(c, p);
+    if (!trace) {
+        p->adapter(c, original);
+        return;
+    }
     uint64_t me = (uint64_t)pthread_self(), first = atomic_load_explicit(&p->thread, memory_order_relaxed);
     if (!first) atomic_compare_exchange_strong(&p->thread, &first, me);
     else if (first != me && first != ~0ull) atomic_store_explicit(&p->thread, ~0ull, memory_order_relaxed);
     uint64_t t = now_ns();
-    guest(c, p)(c);
+    if (p->adapter) p->adapter(c, original);
+    else original(c);
     atomic_fetch_add_explicit(&p->ns, now_ns() - t, memory_order_relaxed);
     atomic_fetch_add_explicit(&p->calls, 1, memory_order_relaxed);
 }
@@ -71,26 +86,23 @@ static const ThGuestFn wrappers[PROCS] = {
 #undef W10
 #undef W100
 
-static void get_proc(ThCtx *c);
-
-// A name NVN answered with an address: trace calls to it.
 static void handed_out(const char *name, uint64_t addr) {
     if (!addr) return;
-    if (!strcmp(name, "nvnDeviceGetProcAddress")) {
-        uint64_t none = 0;
-        if (atomic_compare_exchange_strong(&get_proc_addr, &none, addr)) rt_replace(addr, get_proc);
-        else if (none != addr) rt_fatal("switch1: NVN trace: a second nvnDeviceGetProcAddress at %#llx", (unsigned long long)addr);
-        return;
-    }
+    Adapter adapter = adapter_for(name);
+    if (!adapter && !trace) return;
     pthread_mutex_lock(&procs_lock);
     uint32_t n = atomic_load(&nprocs);
     for (uint32_t i = 0; i < n; i++) {
         if (procs[i].addr == addr) {
+            if (adapter != procs[i].adapter)
+                rt_fatal("switch1: NVN aliases %s and %s at %#llx need different adapters",
+                         procs[i].name, name, (unsigned long long)addr);
             pthread_mutex_unlock(&procs_lock);
             return;
         }
     }
-    if (n == PROCS) rt_fatal("switch1: NVN trace: more than %d functions", PROCS);
+    if (n == PROCS) rt_fatal("switch1: NVN: more than %d functions", PROCS);
+    procs[n].adapter = adapter;
     procs[n].addr = addr;
     snprintf(procs[n].name, sizeof procs[n].name, "%s", name);
     rt_replace(addr, wrappers[n]);
@@ -111,10 +123,10 @@ static void bootstrap(ThCtx *c) {
 }
 
 // nvnDeviceGetProcAddress(device, name)
-static void get_proc(ThCtx *c) {
+static void get_proc(ThCtx *c, ThGuestFn original) {
     char name[64];
     name_of(name, sizeof name, c->x[1]);
-    rt_lookup_guest(c, atomic_load(&get_proc_addr))(c);
+    original(c);
     handed_out(name, c->x[0]);
 }
 
@@ -158,10 +170,12 @@ static void *report(void *arg) {
     return NULL;
 }
 
-void nvn_trace_start(void) {
-    if (!getenv("THESEUS_TRACE_NVN")) return;
+void nvn_start(void) {
+    trace = getenv("THESEUS_TRACE_NVN") != NULL;
+    if (!trace && !cfg.nvn_bootstrap) return;
     if (!cfg.nvn_bootstrap) rt_fatal("switch1: THESEUS_TRACE_NVN: the title has no nvnBootstrapLoader");
     rt_replace(cfg.nvn_bootstrap, bootstrap);
+    if (!trace) return;
     pthread_t t;
     if (pthread_create(&t, NULL, report, NULL)) rt_fatal("switch1: NVN trace: no reporter thread");
     pthread_detach(t);

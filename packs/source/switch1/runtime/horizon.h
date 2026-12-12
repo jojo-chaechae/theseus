@@ -58,8 +58,8 @@ extern const char *const svc_names[0x80];
 // Stops the program naming the SVC and its arguments (`what` adds detail, may be NULL).
 _Noreturn void unimplemented(ThCtx *c, uint32_t imm, const char *what);
 uint64_t new_tls(void);
-// THESEUS_TRACE_NVN: count and time the title's NVN calls (nvn_trace.c).
-void nvn_trace_start(void);
+// Install NVN wrappers and optional call timing (nvn_trace.c).
+void nvn_start(void);
 uint64_t tick(void);
 
 // ---- kernel objects ------------------------------------------------------------------------
