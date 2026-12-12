@@ -354,6 +354,14 @@ AnyPS5's `TechnicalDebt.md`.
   through into it, or a branch from inside another function's body) skips the hook
   ([lib.rs](../../crates/llvm/src/lib.rs)). [correctness]
 
+## Game packs
+
+- The reference game's pack scales game time by the previous frame's duration, unsmoothed and
+  clamped to [0.1, 1] of a 30 fps frame: below 30 fps the game slows down as on the console.
+  Whether every system follows the game's frame-time ratio (physics, animation, cutscenes, audio
+  sync) at ratios other than 1 is not verified beyond walking in the opening area (its `fps.c`).
+  [correctness] [test-gap]
+
 ## Tests and CI
 
 - Difftests compare stdout and the exit code only, not the register state or memory at exit

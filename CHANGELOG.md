@@ -4,6 +4,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- Game pack for the reference game (1.6.0): dynamic frame rate. It presents every vblank at the
+  host display's refresh rate and scales game time by the measured frame time (`THESEUS_SET_FPS=original`
+  keeps 30 fps); about 36-40 fps in the opening area where it held 30.
+
 - `switch1` vi ticks at the host display's refresh rate instead of 60 Hz when a game pack asks
   (`vi_follow_host_refresh`).
 

@@ -95,6 +95,9 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   names the title, the builds it supports by module build ID, native entry hooks
   (`<module>+<offset>` to a C function in the pack's `src/`) and settings
   (`THESEUS_SET_<NAME>`, `th_game_setting`). A title with a pack builds only from a listed build.
+  The first, for the reference game, gives it a dynamic frame rate (the host display's refresh
+  rate when it keeps up, game time scaled by measured frame time; about 36-40 fps where it held
+  30).
 - Function discovery: entry, symbols, call targets to a fixed point; branches to other function
   starts are tail calls, fall-through into another function is a tail call.
 - Jump tables: a forward dataflow over each function's discovered code evaluates `br` targets for

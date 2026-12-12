@@ -1,0 +1,11 @@
+# Game pack v0 (see crates/cli/src/gamepack.rs). Addresses and structures: README.md.
+title 01007ef00011e000
+
+build 1.6.0 main=cd57b23fa4bbad65803d9788c01821ee
+
+# fps dynamic: present every display refresh, game time scaled by the measured frame time.
+# fps original: the game's own 30 fps pacing.
+setting fps dynamic dynamic original
+
+hook 1.6.0 main+0x11269b8 botw_set_present_interval
+hook 1.6.0 main+0x151d3d0 botw_vfr_update_interval
