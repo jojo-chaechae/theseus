@@ -30,6 +30,10 @@ extern const uint64_t theseus_entry;
 extern const char theseus_image_path[];
 extern const uint32_t theseus_abi_version;
 extern const char theseus_miss_log[];
+// A build that carries the guest image in the program defines these (ps4 payloads, which run
+// without the build's files).
+extern const uint8_t theseus_image_data[] __attribute__((weak));
+extern const uint64_t theseus_image_size __attribute__((weak));
 
 _Noreturn void rt_fatal(const char *fmt, ...) {
     char msg[1024] = "theseus: ";
@@ -295,16 +299,21 @@ int rt_image_segment(int i, uint64_t *vaddr, uint64_t *memsz, uint32_t *flags) {
     return 1;
 }
 
-static void load_image(const char *path) {
+// The guest ELF file's bytes, mapped (or the copy the program carries) for the life of the program.
+static const uint8_t *read_image(const char *path, size_t *len) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) rt_fatal("image %s: %s", path, strerror(errno));
     struct stat st;
     fstat(fd, &st);
-    size_t len = (size_t)st.st_size;
-    uint8_t *b = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    *len = (size_t)st.st_size;
+    uint8_t *b = mmap(NULL, *len, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (b == MAP_FAILED) rt_fatal("image %s: %s", path, strerror(errno));
-    if (len < 64 || memcmp(b, "\x7f" "ELF", 4) != 0) rt_fatal("image %s: not an ELF file", path);
+    return b;
+}
+
+static void load_image(const uint8_t *b, size_t len) {
+    if (len < 64 || memcmp(b, "\x7f" "ELF", 4) != 0) rt_fatal("image: not an ELF file");
 
     uint64_t phoff;
     uint16_t phentsize, phnum;
@@ -363,7 +372,6 @@ static void load_image(const char *path) {
         if (off + filesz > len) rt_fatal("image: segment past the end of the file");
         memcpy((void *)vaddr, b + off, filesz);
     }
-    munmap(b, len);
 }
 
 // A memory fault stops the program naming the address and, when the thread was interpreting,
@@ -423,11 +431,17 @@ int main(int argc, char **argv) {
         rt_fatal("lifted code is for runtime ABI %u, this runtime is ABI %u", theseus_abi_version,
                  THESEUS_ABI_VERSION);
     const char *path = getenv("THESEUS_IMAGE");
-    if (!path) path = theseus_image_path;
-    load_image(path);
+    const uint8_t *image;
+    size_t image_size;
+    if (!path && theseus_image_data) {
+        image = theseus_image_data, image_size = theseus_image_size;
+    } else {
+        image = read_image(path ? path : theseus_image_path, &image_size);
+    }
+    load_image(image, image_size);
     const char *miss_log = getenv("THESEUS_MISS_LOG");
     if (!miss_log) miss_log = theseus_miss_log;
-    rt_interp_init(path, miss_log, theseus_fn_table, theseus_fn_count);
+    rt_interp_init(image, image_size, miss_log, theseus_fn_table, theseus_fn_count);
     install_fault_report();
 
     static ThCtx ctx;

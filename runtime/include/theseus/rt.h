@@ -45,7 +45,9 @@ void rt_cas16(void *p, uint64_t *expected, const uint64_t *desired);
 
 // The interpreter fallback (crates/rt). rt_lookup returns rt_interp_enter, with the target in
 // c->pc, for addresses that have no lifted code.
-void rt_interp_init(const char *image_path, const char *miss_log, const void *fn_table, uint64_t count);
+// The image is the guest ELF file's bytes, kept for the life of the program.
+void rt_interp_init(const uint8_t *image, uint64_t image_size, const char *miss_log, const void *fn_table,
+                    uint64_t count);
 void rt_interp_enter(ThCtx *c);
 // The guest function the calling thread is interpreting (innermost), or 0.
 uint64_t rt_interp_current(void);

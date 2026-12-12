@@ -112,7 +112,7 @@ fn fatal(msg: &str) -> ! {
 }
 
 struct Config {
-    image_path: String,
+    image: &'static [u8],
     miss_log: String,
     lifted: Vec<u64>,
 }
@@ -131,17 +131,20 @@ static STATE: OnceLock<State> = OnceLock::new();
 /// miss.
 ///
 /// # Safety
-/// The strings are NUL-terminated; `table` points to `count` entries.
+/// `image` points to `image_size` bytes that live as long as the program; the string is
+/// NUL-terminated; `table` points to `count` entries.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_interp_init(
-    image_path: *const c_char,
+    image: *const u8,
+    image_size: u64,
     miss_log: *const c_char,
     table: *const FnEntry,
     count: u64,
 ) {
     let s = |p: *const c_char| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
     let lifted = (0..count as usize).map(|i| unsafe { (*table.add(i)).addr }).collect();
-    let cfg = Config { image_path: s(image_path), miss_log: s(miss_log), lifted };
+    let image = unsafe { std::slice::from_raw_parts(image, image_size as usize) };
+    let cfg = Config { image, miss_log: s(miss_log), lifted };
     if CONFIG.set(cfg).is_err() {
         fatal("rt_interp_init called twice");
     }
@@ -150,8 +153,7 @@ pub unsafe extern "C" fn rt_interp_init(
 fn state() -> &'static State {
     STATE.get_or_init(|| {
         let cfg = CONFIG.get().unwrap_or_else(|| fatal("interpreter used before rt_interp_init"));
-        let img = image::Image::load(std::path::Path::new(&cfg.image_path))
-            .unwrap_or_else(|e| fatal(&format!("interpreter: image {}: {e}", cfg.image_path)));
+        let img = image::Image::parse_elf(cfg.image).unwrap_or_else(|e| fatal(&format!("interpreter: image: {e}")));
         // The same kind of starts the builder uses, so branches to known functions stay tail calls.
         let mut starts: BTreeSet<u64> = img.function_symbols().map(|s| s.addr).collect();
         starts.insert(img.entry);
