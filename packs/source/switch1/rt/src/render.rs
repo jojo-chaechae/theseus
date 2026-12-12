@@ -1503,15 +1503,14 @@ impl Renderer {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::VERTEX_BUFFER
             | vk::BufferUsageFlags::INDEX_BUFFER;
-        let g = self.gpu.clone();
         let s = &mut self.slots[self.current];
         let buf = if len > CHUNK {
-            s.keep.push(Buffer::new(&g, len, usage).unwrap_or_else(|e| fatal(e)));
+            s.keep.push(Buffer::new(&self.gpu, len, usage).unwrap_or_else(|e| fatal(e)));
             (s.keep.len() - 1, 0)
         } else {
             loop {
                 if s.cursor.0 == s.streams.len() {
-                    s.streams.push(Buffer::new(&g, CHUNK, usage).unwrap_or_else(|e| fatal(e)));
+                    s.streams.push(Buffer::new(&self.gpu, CHUNK, usage).unwrap_or_else(|e| fatal(e)));
                 }
                 let off = s.cursor.1.next_multiple_of(ALIGN);
                 if off + len <= CHUNK {
