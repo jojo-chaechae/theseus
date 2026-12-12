@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `theseus dump <image> -o <dir>` writes each loaded segment and the symbol list, for reading a
+  title's code with other tools.
+
 - `switch1` reports presentation intervals and draw recording time per frame in the performance trace.
 
 - `switch1` invalidates sampled views when remapping replaces a cropped target copy.

@@ -14,6 +14,8 @@ usage:
   theseus build  <image> -o <exe> [--work <dir>] [--cc <clang>] [--opt <level>]
                  [--roots <file>] [--interp-only] [--full-sync]
   theseus title  <nsp> [--update <nsp>]       a Switch title's program ID and modules
+  theseus dump   <image> -o <dir>              each segment's bytes (<vaddr>.bin) and the symbols,
+                                               for reading with other tools; nothing is lifted
   theseus stats  <image> [--roots <file>] [--all]   functions, instructions, unsupported words
   theseus --version
 
@@ -41,6 +43,7 @@ fn main() -> ExitCode {
         Some("build") => build(&args[1..]),
         Some("stats") => stats(&args[1..]),
         Some("title") => title(&args[1..]),
+        Some("dump") => dump(&args[1..]),
         Some("--version" | "version") => {
             println!("theseus {} (runtime ABI {})", env!("CARGO_PKG_VERSION"), llvm::ABI_VERSION);
             return ExitCode::SUCCESS;
@@ -354,6 +357,24 @@ fn disasm(args: &[String]) -> Result<(), String> {
         println!();
     }
     Ok(())
+}
+
+fn dump(args: &[String]) -> Result<(), String> {
+    let a = Args::parse(args, &["-o", LOAD_OPTS[0], LOAD_OPTS[1]]);
+    let dir = PathBuf::from(a.value("-o").ok_or("no output folder given (-o)")?);
+    let (_, img) = load(&a)?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for s in &img.segments {
+        let mut bytes = s.data.clone();
+        bytes.resize(s.memsz as usize, 0);
+        let path = dir.join(format!("{:x}.bin", s.vaddr));
+        std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let mut syms: Vec<_> = img.symbols.iter().collect();
+    syms.sort_by_key(|s| s.addr);
+    let text: String = syms.iter().map(|s| format!("{:#x} {:#x} {}\n", s.addr, s.size, s.name)).collect();
+    let path = dir.join("symbols.txt");
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn sync_policy(a: &Args) -> gir::SyncPolicy {
