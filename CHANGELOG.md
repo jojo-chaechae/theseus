@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` keeps up to 256 MiB of returned transfer buffers instead of 48 buffers. Breath of the
+  Wild returns about 120 compute readbacks a frame, so most were freed and made again each frame
+  (about 26 ms a frame); its gameplay runs at 11 fps instead of 6.
 - `switch1` does not wait for the GPU when a new color target lies inside the memory of a depth
   buffer: what the depth buffer holds is not read as color.
 - `switch1` copies a color array or cube texture whose layers are render targets of its size and

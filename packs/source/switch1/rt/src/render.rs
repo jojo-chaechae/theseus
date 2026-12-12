@@ -193,7 +193,9 @@ macro_rules! env_flag {
     }};
 }
 
-const BUFFER_POOL: usize = 48;
+/// Bytes of transfer buffers each pool keeps. Breath of the Wild returns about 120 small compute
+/// readbacks a frame (each at least 64 KiB), so a limit by count freed and remade most of them.
+const BUFFER_POOL: u64 = 256 << 20;
 const IMAGE_POOL: usize = 96;
 
 /// Keep the most recently returned resources. Otherwise unused sizes from loading can
@@ -204,10 +206,21 @@ fn trim_pool<T>(pool: &mut Vec<T>, limit: usize) {
     }
 }
 
+/// Keep the most recently returned buffers, up to `limit` bytes in all.
+fn trim_buffers(pool: &mut Vec<Buffer>, limit: u64) {
+    let mut total = 0;
+    let keep = pool.iter().rev().take_while(|b| {
+        total += b.size;
+        total <= limit
+    });
+    let drop = pool.len() - keep.count();
+    pool.drain(..drop);
+}
+
 /// A staging (or readback) buffer of at least `need` bytes: a pooled one, or a new one rounded up
 /// to a power of two so that it fits similar later requests.
 fn pooled(pool: &mut Vec<Buffer>, gpu: &Arc<Gpu>, need: u64, readback: bool) -> Buffer {
-    if let Some(i) = pool.iter().position(|b| b.size >= need && b.size <= need.max(1 << 16) * 2) {
+    if let Some(i) = pool.iter().rposition(|b| b.size >= need && b.size <= need.max(1 << 16) * 2) {
         return pool.remove(i);
     }
     let size = need.next_power_of_two().max(1 << 16);
@@ -565,7 +578,7 @@ impl Renderer {
             unsafe {
                 s.keep.clear();
                 self.stage_pool.append(&mut s.stage);
-                trim_pool(&mut self.stage_pool, BUFFER_POOL);
+                trim_buffers(&mut self.stage_pool, BUFFER_POOL);
                 self.spare.append(&mut s.dead);
                 trim_pool(&mut self.spare, IMAGE_POOL);
                 s.images.clear();
@@ -604,7 +617,7 @@ impl Renderer {
             // A texture read before over memory a draw could not need yet is read again.
             self.written(p.host, p.size);
             self.read_pool.push(p.buf);
-            trim_pool(&mut self.read_pool, BUFFER_POOL);
+            trim_buffers(&mut self.read_pool, BUFFER_POOL);
         }
     }
 
@@ -648,7 +661,7 @@ impl Renderer {
                 self.written(w.host, len);
             }
             self.read_pool.push(back);
-            trim_pool(&mut self.read_pool, BUFFER_POOL);
+            trim_buffers(&mut self.read_pool, BUFFER_POOL);
         }
     }
 
@@ -965,7 +978,7 @@ impl Renderer {
             t.surface.write(&buf.bytes()[..rows], Self::mem(t.host, t.size));
             t.newer = false;
             self.read_pool.push(buf);
-            trim_pool(&mut self.read_pool, BUFFER_POOL);
+            trim_buffers(&mut self.read_pool, BUFFER_POOL);
         }
     }
 

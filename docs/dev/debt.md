@@ -288,8 +288,8 @@ AnyPS5's `TechnicalDebt.md`.
   the draw (copied in from the target); a draw that reads back what it writes itself (texel
   feedback) does not see its own output, and a drawn level of a layered, 3D, ASTC or Z24S8
   texture is not copied in, so the draw reads it as last uploaded or copied. [correctness]
-- The spare target pool keeps up to 96 images and each transfer buffer pool keeps up to 48
-  buffers. These limits count resources, so the memory retained depends on the sizes used
+- The spare target pool keeps up to 96 images and each transfer buffer pool keeps up to 256 MiB
+  of buffers. The image limit counts images, so the memory it retains depends on the sizes used
   recently ([render.rs](../../packs/source/switch1/rt/src/render.rs) `trim_pool`). [perf]
 - Rendering is serialized with the GPU: guest reads of memory the GPU wrote (compute outputs read
   as constant buffers or storage by later launches, targets read as textures or written back
