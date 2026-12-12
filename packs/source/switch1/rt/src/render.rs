@@ -772,7 +772,38 @@ struct Sample {
     address: u64,
     direct: DirectView,
     generation: u64,
+    /// The GPU page table's generation when made: while it holds, `address` still maps to
+    /// `direct.host`.
+    maps: u64,
     pair: (vk::ImageView, vk::Sampler),
+}
+
+/// Where a texture header or sampler pool is in guest memory, kept while
+/// the GPU page table is unchanged: GPU address, page table generation, host address, and bytes
+/// mapped in one piece from there.
+#[derive(Clone, Copy, Default)]
+struct Pinned {
+    va: u64,
+    maps: u64,
+    host: usize,
+    len: u64,
+}
+
+impl Pinned {
+    /// The `N` words at `offset` from `va`, translating `want` bytes again if the last
+    /// translation does not hold them.
+    fn words<const N: usize>(&mut self, va: u64, maps: u64, offset: u64, want: u64) -> [u32; N] {
+        let end = offset + 4 * N as u64;
+        if self.va != va || self.maps != maps || end > self.len {
+            let len = crate::gpu::mapped(va, want.max(end));
+            if len < end {
+                return read_words::<N>(va + offset);
+            }
+            *self = Pinned { va, maps, host: crate::gpu::translate(va, len) as usize, len };
+        }
+        // SAFETY: mapped guest memory, held still while the page table is; words may be unaligned.
+        unsafe { std::ptr::read_unaligned((self.host + offset as usize) as *const [u32; N]) }
+    }
 }
 
 /// Reuse the backing storage while rebuilding draw state. Cleared before each draw,
@@ -827,6 +858,8 @@ pub struct Renderer {
     /// Textures by header, samplers by entry.
     textures: HashMap<[u32; 8], Texture>,
     samples: Box<[Option<Sample>]>,
+    /// The texture header and sampler pools.
+    pinned: [Pinned; 2],
     parts: HashMap<[u32; 8], Part>,
     /// Depth copies of color textures sampled with depth comparison, by texture header.
     compare_copies: HashMap<[u32; 8], CompareCopy>,
@@ -1012,6 +1045,7 @@ impl Renderer {
             pass: None,
             zero,
             samples: vec![None; 16384].into_boxed_slice(),
+            pinned: [Pinned::default(); 2],
             textures: HashMap::default(),
             parts: HashMap::default(),
             compare_copies: HashMap::default(),
@@ -2374,6 +2408,7 @@ impl Renderer {
         t: &shader::Texture,
     ) -> (vk::ImageView, vk::Sampler) {
         let slot = if t.cbuf == shader::TEXTURE_CBUF { r[0x982] as usize } else { t.cbuf as usize };
+        let maps = crate::gpu::maps_generation();
         let word = |slot: usize, offset: u32| {
             let (cva, csize) = cbufs[slot.min(shader::CBUFS as usize - 1)];
             if slot >= shader::CBUFS as usize || cva == 0 || offset + 4 > csize {
@@ -2394,8 +2429,8 @@ impl Renderer {
         }
         let header = va_of(r[0x55d], r[0x55e]);
         let sampler = va_of(r[0x557], r[0x558]);
-        let tw = read_words::<8>(header + ti as u64 * 32);
-        let sw = read_words::<8>(sampler + si as u64 * 32);
+        let tw = self.pinned[0].words::<8>(header, maps, ti as u64 * 32, (r[0x55f] as u64 + 1) * 32);
+        let sw = self.pinned[1].words::<8>(sampler, maps, si as u64 * 32, (r[0x559] as u64 + 1) * 32);
         let registrations = if env_flag!("THESEUS_NVN_RECORD") {
             [textures::registration(header, ti, false, &tw), textures::registration(sampler, si, true, &sw)]
         } else {
@@ -2418,14 +2453,18 @@ impl Renderer {
                     && self.unchanged(hit.generation, hit.direct.host, hit.direct.size)
                     && hit.direct.sources.iter().all(|(h, v)| self.targets.get(h).is_some_and(|t| t.version == *v))
                     // A remap to a smaller target may no longer hold the old guest texture.
-                    && crate::gpu::translate(hit.address, 1) as usize == hit.direct.host
-                    && (hit.direct.size == 1 || crate::gpu::translate(hit.address, hit.direct.size as u64) as usize == hit.direct.host)
+                    && (hit.maps == maps
+                        || crate::gpu::translate(hit.address, 1) as usize == hit.direct.host
+                            && (hit.direct.size == 1
+                                || crate::gpu::translate(hit.address, hit.direct.size as u64) as usize == hit.direct.host))
                 {
                     let pair = hit.pair;
                     if index != slot {
                         self.samples.swap(slot, index);
                     }
-                    self.samples[slot].as_mut().unwrap().generation = self.hazards;
+                    let s = self.samples[slot].as_mut().unwrap();
+                    s.generation = self.hazards;
+                    s.maps = maps;
                     return pair;
                 }
             }
@@ -2477,6 +2516,7 @@ impl Renderer {
                 address: tic.address,
                 direct,
                 generation: self.hazards,
+                maps,
                 pair: (view, sampler),
             });
         }

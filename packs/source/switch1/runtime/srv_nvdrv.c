@@ -505,8 +505,14 @@ static void va_free(uint64_t va) {
     rt_fatal("switch1: nvdrv: freeing GPU address %#llx, which is not allocated", (unsigned long long)va);
 }
 
+// Counts changes to the GPU page table, so the render thread can keep translations while it holds.
+static uint64_t maps_generation;
+
+uint64_t gpu_maps_generation(void) { return __atomic_load_n(&maps_generation, __ATOMIC_RELAXED); }
+
 // gmmu: replaces whatever [va, va + size) maps with cpu (0: unmapped).
 static void gmmu_map(uint64_t va, uint64_t cpu, uint64_t size) {
+    __atomic_fetch_add(&maps_generation, 1, __ATOMIC_RELAXED);
     uint64_t end = va + size;
     for (int i = 0; i < as.ngmmu; i++) {
         GpuMap *m = &as.gmmu[i];

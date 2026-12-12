@@ -26,6 +26,7 @@ unsafe extern "C" {
     fn gpu_translate(va: u64, size: u64) -> *mut c_void;
     fn gpu_mapped(va: u64, size: u64) -> u64;
     fn gpu_maps_read(lock: i32);
+    fn gpu_maps_generation() -> u64;
     fn rt_fatal(fmt: *const c_char, ...) -> !;
 }
 
@@ -227,6 +228,12 @@ pub(crate) fn va_of(hi: u32, lo: u32) -> u64 {
 pub(crate) fn translate(va: u64, size: u64) -> *mut u8 {
     // SAFETY: nvdrv's page table lookup; an unmapped range stops the program.
     unsafe { gpu_translate(va, size) as *mut u8 }
+}
+
+/// Changes whenever the GPU page table does; while it holds, translations do too.
+pub(crate) fn maps_generation() -> u64 {
+    // SAFETY: reads a counter.
+    unsafe { gpu_maps_generation() }
 }
 
 /// How much of `size` bytes at `va` is mapped, in one piece from `va`.

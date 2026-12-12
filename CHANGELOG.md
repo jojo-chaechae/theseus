@@ -4,6 +4,12 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: nvdrv counts changes to the GPU page table, and a texture whose cached view was made
+  under the same page table is not translated again to check for a remap; the texture header and
+  sampler pools are translated once per page table, not per texture. The reference game's walk
+  goes from about 91.7 to about 95.5 fps (render thread 7.8 to 7.4 ms a frame, three interleaved
+  runs each).
+
 - `switch1`: a render target's copy is not written to guest memory when newer targets cover all
   of its memory (the game reuses its transient targets every frame); before, it was swizzled in
   and the newer targets' bytes put back over it. The reference game's walk goes from about 90.4
