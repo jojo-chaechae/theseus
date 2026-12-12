@@ -73,7 +73,7 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   both pool entries and the mapping on reuse. Depth comparisons on R16 and R32F reuse a depth
   copy and its transfer buffer. Target writes, texture uploads and layer or mip copies invalidate
   the cached contents. The renderer reuses completed target images and transfer buffers,
-  evicting the oldest returns first. After compute writes, batches of 300 draws share a fence
+  evicting the oldest returns first. Batches of 300 draws share a fence
   so the GPU can start work while later draws still use the same buffers. A bitmap tracks pages
   with pending target and compute writes to avoid scanning unrelated writes.
   Uploads within one live normal region use the guest memory map. Other ranges still use

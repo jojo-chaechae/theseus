@@ -307,7 +307,7 @@ AnyPS5's `TechnicalDebt.md`.
   of buffers. The image limit counts images, so the memory it retains depends on the sizes used
   recently ([render.rs](../../packs/source/switch1/rt/src/render.rs) `trim_pool`). [perf]
 - When compute results must be visible to the guest or a texture needs a pending target
-  readback, `finish` waits for all slots. Batches after compute writes share a fence, so their
+  readback, `finish` waits for all slots. Batches within a slot share a fence, so their
   command buffers and stream allocations stay live until the last batch completes. Each slot
   keeps enough command buffers for the largest such group it has recorded. [perf]
 - Breath of the Wild: the lit-scene passes of the Shrine of Resurrection draw full-screen triangles

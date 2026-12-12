@@ -4,6 +4,8 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` reuses uploads across 300-draw batches sharing a fence.
+
 - `switch1` uses a multiply and rotate hash for renderer lookups.
 
 - `switch1` copies constant buffers only through the last word a shader can read.

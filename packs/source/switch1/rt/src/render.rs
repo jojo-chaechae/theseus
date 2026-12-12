@@ -940,11 +940,10 @@ impl Renderer {
         self.gpu.submit(&[vk::SubmitInfo::default().command_buffers(&[cmd])], fence).unwrap_or_else(|e| fatal(e));
     }
 
-    /// Start GPU work without recycling the stream buffers later draws read compute results from.
+    /// Start GPU work without recycling stream uploads or compute results used by later draws.
     /// The final fence covers all earlier submissions on the same queue.
     fn split(&mut self) {
-        if !self.recording || !self.writebacks.iter().any(|w| w.slot == self.current) {
-            self.submit();
+        if !self.recording {
             return;
         }
         self.send(vk::Fence::null());
