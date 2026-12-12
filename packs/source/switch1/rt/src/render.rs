@@ -648,9 +648,9 @@ fn upload_invalidation_checks_the_last_page() {
     assert_eq!(uploads.get(65535, 2), Some(binding));
 }
 
-/// Coarse rejection for the outstanding GPU writes. Each bit covers a 64 KiB page,
+/// Coarse rejection for the outstanding GPU writes: how many cover each 64 KiB page,
 /// aliased every 4 GiB. A hit always goes through the exact range checks.
-struct WritePages(Box<[u64; 1024]>);
+struct WritePages(Box<[u32; 65536]>, u64);
 
 impl WritePages {
     fn pages(host: usize, len: usize) -> std::ops::RangeInclusive<usize> {
@@ -658,14 +658,59 @@ impl WritePages {
     }
 
     fn insert(&mut self, host: usize, len: usize) {
+        self.1 += 1;
         for p in Self::pages(host, len) {
-            self.0[(p >> 6) % self.0.len()] |= 1 << (p & 63);
+            self.0[p % self.0.len()] += 1;
+        }
+    }
+
+    fn remove(&mut self, host: usize, len: usize) {
+        self.1 += 1;
+        for p in Self::pages(host, len) {
+            self.0[p % self.0.len()] -= 1;
         }
     }
 
     fn overlaps(&self, host: usize, len: usize) -> bool {
-        Self::pages(host, len).any(|p| self.0[(p >> 6) % self.0.len()] & (1 << (p & 63)) != 0)
+        Self::pages(host, len).any(|p| self.0[p % self.0.len()] != 0)
     }
+}
+
+/// Ranges sorted by start, with the greatest end so far: an overlap check is a binary search.
+#[derive(Default)]
+struct Spans {
+    starts: Vec<usize>,
+    ends: Vec<usize>,
+}
+
+impl Spans {
+    fn build(&mut self, mut v: Vec<(usize, usize)>) {
+        v.sort_unstable();
+        self.starts.clear();
+        self.ends.clear();
+        let mut end = 0;
+        for (s, e) in v {
+            end = end.max(e);
+            self.starts.push(s);
+            self.ends.push(end);
+        }
+    }
+
+    fn overlaps(&self, host: usize, len: usize) -> bool {
+        let k = self.starts.partition_point(|&s| s < host + len);
+        k > 0 && self.ends[k - 1] > host
+    }
+}
+
+/// The outstanding GPU writes as [`Spans`], for the [`WritePages`] generation and recording
+/// slot they were built at.
+#[derive(Default)]
+struct WriteSpans {
+    key: Option<(u64, usize)>,
+    pending: Spans,
+    writebacks: Spans,
+    /// Writebacks of earlier submissions.
+    earlier: Spans,
 }
 
 /// A view of a whole target, of a copy of part of one, or of a guest texture. Recheck the address
@@ -751,6 +796,7 @@ pub struct Renderer {
     /// Writebacks of dropped targets, oldest first.
     pending: Vec<Pending>,
     write_pages: WritePages,
+    spans: std::cell::RefCell<WriteSpans>,
     /// Storage buffers compute programs wrote, to be written to guest memory when done.
     writebacks: Vec<Writeback>,
     spare: Vec<Image>,
@@ -922,7 +968,8 @@ impl Renderer {
             compare_copies: HashMap::default(),
             stage_pool: vec![],
             read_pool: vec![],
-            write_pages: WritePages(Box::new([0; 1024])),
+            write_pages: WritePages(Box::new([0; 65536]), 0),
+            spans: Default::default(),
             pending: vec![],
             writebacks: vec![],
             spare: vec![],
@@ -1006,8 +1053,8 @@ impl Renderer {
         }
         let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending).into_iter().partition(|p| f(p));
         self.pending = later;
-        if self.pending.is_empty() && self.writebacks.is_empty() {
-            self.write_pages.0.fill(0);
+        for p in &now {
+            self.write_pages.remove(p.host, p.size);
         }
         for mut p in now {
             perf::add(&perf::WRITEBACKS, 1);
@@ -1043,8 +1090,8 @@ impl Renderer {
         }
         let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.writebacks).into_iter().partition(|w| f(w));
         self.writebacks = later;
-        if self.pending.is_empty() && self.writebacks.is_empty() {
-            self.write_pages.0.fill(0);
+        for w in &now {
+            self.write_pages.remove(w.host, w.before.len());
         }
         for w in now {
             let len = w.before.len();
@@ -1103,10 +1150,14 @@ impl Renderer {
                 }
             }
         }
-        if self.pending.iter().any(|p| p.host < host + size && host < p.host + p.size) {
+        let (pending, written) = {
+            let s = self.spans();
+            (s.pending.overlaps(host, size), s.writebacks.overlaps(host, size))
+        };
+        if pending {
             perf::add(&perf::WHY[0], 1);
             self.finish();
-        } else if self.writebacks.iter().any(|w| w.host < host + size && host < w.host + w.before.len()) {
+        } else if written {
             perf::add(&perf::WHY[1], 1);
             self.finish();
         }
@@ -1510,6 +1561,7 @@ impl Renderer {
                 // The copy into the buffer may still be running; a reuse is recorded after a
                 // full barrier (`flush_targets`) and read after its own submission's fence.
                 let p = self.pending.remove(k);
+                self.write_pages.remove(p.host, p.size);
                 self.read_pool.push(p.buf);
             } else {
                 k += 1;
@@ -1836,10 +1888,10 @@ impl Renderer {
     /// recorded, if they can be: no GPU write is on its way there and the memory is imported.
     fn direct(&mut self, host: usize, len: usize) -> Option<(vk::Buffer, u64)> {
         // The bitmap is coarse and aliased: check the GPU writes themselves when it hits.
-        if self.write_pages.overlaps(host, len)
-            && (self.pending.iter().any(|p| p.host < host + len && host < p.host + p.size)
-                || self.writebacks.iter().any(|w| w.host < host + len && host < w.host + w.before.len()))
-        {
+        if self.write_pages.overlaps(host, len) && {
+            let s = self.spans();
+            s.pending.overlaps(host, len) || s.writebacks.overlaps(host, len)
+        } {
             return None;
         }
         self.begin();
@@ -1867,7 +1919,7 @@ impl Renderer {
     }
 
     fn forward_index(&self, host: usize, len: usize) -> Option<usize> {
-        if !self.recording {
+        if !self.recording || !self.spans().writebacks.overlaps(host, len) {
             return None;
         }
         let k = self.writebacks.iter().rposition(|w| w.host < host + len && host < w.host + w.before.len())?;
@@ -1880,13 +1932,24 @@ impl Renderer {
     /// submission: no target's copy is on its way to guest memory there, and every compute
     /// program that wrote there was recorded in this submission ([`compose`](Self::compose)).
     fn on_gpu(&self, host: usize, len: usize) -> bool {
-        self.recording
-            && !self.pending.iter().any(|p| p.host < host + len && host < p.host + p.size)
-            && self
-                .writebacks
-                .iter()
-                .filter(|w| w.host < host + len && host < w.host + w.before.len())
-                .all(|w| w.slot == self.current)
+        self.recording && {
+            let s = self.spans();
+            !s.pending.overlaps(host, len) && !s.earlier.overlaps(host, len)
+        }
+    }
+
+    /// The outstanding GPU writes as spans, rebuilt when they or the recording slot changed.
+    fn spans(&self) -> std::cell::Ref<'_, WriteSpans> {
+        let key = Some((self.write_pages.1, self.current));
+        if self.spans.borrow().key != key {
+            let mut s = self.spans.borrow_mut();
+            s.key = key;
+            s.pending.build(self.pending.iter().map(|p| (p.host, p.host + p.size)).collect());
+            s.writebacks.build(self.writebacks.iter().map(|w| (w.host, w.host + w.before.len())).collect());
+            let earlier = self.writebacks.iter().filter(|w| w.slot != self.current);
+            s.earlier.build(earlier.map(|w| (w.host, w.host + w.before.len())).collect());
+        }
+        self.spans.borrow()
     }
 
     /// Copies what the compute programs of this submission wrote over `len` bytes at host address

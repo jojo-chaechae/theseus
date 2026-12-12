@@ -4,6 +4,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: reads of guest memory check outstanding GPU writes with a binary search over
+  sorted ranges instead of a scan of every one. The reference game's walk goes from about 54
+  to about 57 fps.
+
 - `switch1`: vi releases a shown buffer once the display has copied it, instead of at the
   next frame, so a double-buffered title can render the next frame while this one is shown.
   The reference game's walk goes from about 44 to about 54 fps.
