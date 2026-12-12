@@ -772,6 +772,8 @@ struct DrawScratch {
     strides: Vec<u64>,
     blends: Vec<vk::PipelineColorBlendAttachmentState>,
     key: Key,
+    /// The stages' descriptors. Not cleared: a draw writes each one its programs read.
+    bindings: Box<[Bindings; 2]>,
 }
 
 pub struct Renderer {
@@ -3300,7 +3302,7 @@ impl Renderer {
     }
 
     fn draw_inner(&mut self, d: &Draw, scratch: &mut DrawScratch) {
-        let DrawScratch { colors, streams, extent, buffers, offsets, strides, blends, key } = scratch;
+        let DrawScratch { colors, streams, extent, buffers, offsets, strides, blends, key, bindings } = scratch;
         colors.clear();
         streams.clear();
         extent.clear();
@@ -3381,7 +3383,7 @@ impl Renderer {
 
         // Textures, after the attachments (a draw may sample its depth buffer) and before what is
         // copied into the stream (finding one may submit what was recorded).
-        let mut data = [Bindings::default(), Bindings::default()];
+        let data = &mut **bindings;
         for (stage, i) in [Some(vi), fi].into_iter().flatten().enumerate() {
             for n in 0..self.shaders[i].shader.textures.len() {
                 let t = self.shaders[i].shader.textures[n];

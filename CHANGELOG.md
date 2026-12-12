@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: draws reuse their descriptor scratch instead of clearing two new ones each.
+  With the two changes before, the reference game's walk goes from about 62 to about 64 fps.
+
 - `switch1`: a program found unchanged in guest memory is not compared again until the next
   guest submission or a GPU write over it (about 4% of the render thread).
 
