@@ -4,6 +4,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` samples an R16 or R32F texture with depth comparison through a D16 or D32F copy of it.
+  The hardware compares against those color formats as against depth; Vulkan compares only with
+  depth formats and this GPU has no comparison for R16_UNORM, so the lookup was undefined. Breath
+  of the Wild's volumetric light marches a half-size R16 copy of its shadow cascades that way.
 - `switch1` clamps depth instead of clipping it when ViewportClipControl's geometry clip asks for
   it (WZero, FrustumXY and the other modes that leave z unclipped). Breath of the Wild renders its
   sun shadow cascades that way, so the casters between the sun and a cascade's near plane (the

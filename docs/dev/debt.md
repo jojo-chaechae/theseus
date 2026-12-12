@@ -280,6 +280,9 @@ AnyPS5's `TechnicalDebt.md`.
   from the target rendered where that layer lies in memory; a layer no target of the same size
   and format holds is left undefined, and only the first level of each layer is copied
   ([render.rs](../../packs/source/switch1/rt/src/render.rs) `part`). [correctness]
+- A color texture sampled with depth comparison (R16 or R32F; other formats are fatal) is copied
+  into a depth image through a buffer at each use, a fresh buffer each time
+  ([render.rs](../../packs/source/switch1/rt/src/render.rs) `compare_view`). [perf]
 - A texture sampled while a draw renders to one of its levels holds that level as it was before
   the draw (copied in from the target); a draw that reads back what it writes itself (texel
   feedback) does not see its own output, and a drawn level of a layered, 3D, ASTC or Z24S8

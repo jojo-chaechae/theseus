@@ -386,6 +386,8 @@ pub struct Renderer {
     /// Textures by header, samplers by entry.
     textures: HashMap<[u32; 8], Texture>,
     parts: HashMap<[u32; 8], Part>,
+    /// Depth copies of color textures sampled with depth comparison, by texture header.
+    compare_copies: HashMap<[u32; 8], Image>,
     /// Buffers and target images to reuse: allocating is slow.
     stage_pool: Vec<Buffer>,
     read_pool: Vec<Buffer>,
@@ -490,6 +492,7 @@ impl Renderer {
             zero,
             textures: HashMap::new(),
             parts: HashMap::new(),
+            compare_copies: HashMap::new(),
             stage_pool: vec![],
             read_pool: vec![],
             pending: vec![],
@@ -1594,6 +1597,10 @@ impl Renderer {
             if env_flag!("THESEUS_TRACE_CBUF") {
                 eprintln!("[gpu]   target view {format:?} of {:?} swizzle {swizzle:?}", image.format);
             }
+            if compare && !s.depth {
+                let src = (image.image, image.format, image.width, image.height, image.levels, image.layers);
+                return self.compare_view(tw, src, &v);
+            }
             return image.view_of(&v).unwrap_or_else(|e| fatal(e));
         }
 
@@ -1713,7 +1720,9 @@ impl Renderer {
                     depth: if tic.kind == Kind::D3 { tic.depth } else { 1 },
                     levels: tic.levels,
                     layers,
-                    usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                    usage: vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::TRANSFER_DST
+                        | vk::ImageUsageFlags::TRANSFER_SRC,
                     flags: if cube { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() },
                 },
             )
@@ -1813,7 +1822,118 @@ impl Renderer {
             levels: levels(tic.levels),
             layers: view_layers,
         };
+        if compare && !f.z24s8 {
+            let i = &t.image;
+            let src = (i.image, i.format, i.width, i.height, i.levels, i.layers);
+            return self.compare_view(tw, src, &v);
+        }
         t.image.view_of(&v).unwrap_or_else(|e| fatal(e))
+    }
+
+    /// A view like `v` of a depth copy of color image `src` (image, format, width, height,
+    /// levels, layers), for sampling with depth comparison: the hardware compares against an R16
+    /// or R32F texture as it would against D16 or D32F (Breath of the Wild's volumetric light
+    /// marches a half-size R16 copy of its shadow cascades that way), and Vulkan compares only
+    /// with depth formats. The copy is made again at each use, through a buffer.
+    fn compare_view(
+        &mut self,
+        tw: &[u32; 8],
+        src: (vk::Image, vk::Format, u32, u32, u32, u32),
+        v: &View,
+    ) -> vk::ImageView {
+        let (image, format, width, height, levels, layers) = src;
+        let (depth, bpp) = match format {
+            vk::Format::R16_UNORM => (vk::Format::D16_UNORM, 2u64),
+            vk::Format::R32_SFLOAT => (vk::Format::D32_SFLOAT, 4),
+            f => fatal(format!("depth comparison with a {f:?} texture is not implemented")),
+        };
+        let current = self.compare_copies.get(tw).is_some_and(|d| {
+            (d.format, d.width, d.height, d.levels, d.layers) == (depth, width, height, levels, layers)
+        });
+        if !current {
+            let d = Image::with(
+                &self.gpu,
+                &ImageInfo {
+                    format: depth,
+                    aspect: vk::ImageAspectFlags::DEPTH,
+                    width,
+                    height,
+                    depth: 1,
+                    levels,
+                    layers,
+                    usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                    flags: vk::ImageCreateFlags::empty(),
+                },
+            )
+            .unwrap_or_else(|e| fatal(e));
+            let c = self.cmd();
+            self.to_general(c, &d);
+            if let Some(old) = self.compare_copies.insert(*tw, d) {
+                self.slots[self.current].images.push(old);
+            }
+        }
+        let mut regions = vec![];
+        let mut at = 0;
+        for layer in 0..layers {
+            for level in 0..levels {
+                let (w, h) = ((width >> level).max(1), (height >> level).max(1));
+                regions.push((at, level, layer, w, h));
+                at += (w as u64 * h as u64 * bpp).next_multiple_of(16);
+            }
+        }
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let buf = Buffer::new(&self.gpu, at, usage).unwrap_or_else(|e| fatal(e));
+        let copies = |aspect| {
+            regions
+                .iter()
+                .map(|&(at, level, layer, w, h)| {
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(at)
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(aspect)
+                                .mip_level(level)
+                                .base_array_layer(layer)
+                                .layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                })
+                .collect::<Vec<_>>()
+        };
+        self.barrier();
+        let c = self.cmd();
+        let dst = self.compare_copies[tw].image;
+        // SAFETY: recording, outside rendering; both images are in GENERAL and the buffer is
+        // kept until the submission is done.
+        unsafe {
+            self.gpu.device.cmd_copy_image_to_buffer(
+                c,
+                image,
+                vk::ImageLayout::GENERAL,
+                buf.buffer,
+                &copies(vk::ImageAspectFlags::COLOR),
+            )
+        };
+        self.barrier();
+        let c = self.cmd();
+        // SAFETY: as above.
+        unsafe {
+            self.gpu.device.cmd_copy_buffer_to_image(
+                c,
+                buf.buffer,
+                dst,
+                vk::ImageLayout::GENERAL,
+                &copies(vk::ImageAspectFlags::DEPTH),
+            )
+        };
+        self.slots[self.current].keep.push(buf);
+        let view = View {
+            format: depth,
+            aspect: vk::ImageAspectFlags::DEPTH,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            ..*v
+        };
+        self.compare_copies.get_mut(tw).unwrap().view_of(&view).unwrap_or_else(|e| fatal(e))
     }
 
     /// The image of the top left of the target at `host` that texture header `tw` (`tic`)
@@ -1856,7 +1976,9 @@ impl Renderer {
                     depth: 1,
                     levels: tic.levels,
                     layers,
-                    usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                    usage: vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::TRANSFER_DST
+                        | vk::ImageUsageFlags::TRANSFER_SRC,
                     flags: if color { vk::ImageCreateFlags::MUTABLE_FORMAT } else { vk::ImageCreateFlags::empty() },
                 },
             )
