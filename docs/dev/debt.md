@@ -277,6 +277,7 @@ AnyPS5's `TechnicalDebt.md`.
   target (the color lookup tables Tears of the Kingdom bakes while it loads) still writes back to
   guest memory and uploads the texture again at each use, about a frame per second there.
   `THESEUS_SKIP_SMALL_TARGETS=1` drops the draws into targets of at most 256 pixels. [perf]
+- Multi-layer target copies still require checking each layer on reuse. [perf]
 - An array texture over a depth buffer, or over a color target of another shape, takes each layer
   from the target rendered where that layer lies in memory; a layer no target of the same size
   and format holds is left undefined, and only the first level of each layer is copied

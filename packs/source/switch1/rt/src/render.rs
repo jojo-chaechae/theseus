@@ -539,13 +539,15 @@ impl WritePages {
     }
 }
 
-/// A direct view of a whole target or guest texture. Recheck the address mapping
-/// and the original texture's hash deadline even if the pool entries match.
+/// A view of a whole target, of a copy of part of one, or of a guest texture. Recheck the address
+/// mapping and the original texture's hash deadline even if the pool entries match.
 #[derive(Clone, Copy)]
 struct DirectView {
     host: usize,
     size: usize,
     until: u64,
+    /// For a copy, the version of the target at `host` it holds.
+    copied: Option<u64>,
 }
 
 /// A resolved ordinary texture and sampler. The guest may rewrite either pool entry
@@ -1893,6 +1895,7 @@ impl Renderer {
         if ordinary
             && let Some(hit) = &self.samples[slot]
             && self.unchanged(hit.generation, hit.direct.host, hit.direct.size)
+            && hit.direct.copied.is_none_or(|v| self.targets.get(&hit.direct.host).is_some_and(|t| t.version == v))
             && self.epoch <= hit.direct.until
             && hit.kind == t.kind
             && hit.header == tw
@@ -2025,7 +2028,7 @@ impl Renderer {
             && self.unchanged(generation, host, t.size)
             && crate::gpu::translate(tic.address, t.size as u64) as usize == host
         {
-            let direct = DirectView { host, size: t.size, until: t.checked + t.stable.min(23) };
+            let direct = DirectView { host, size: t.size, until: t.checked + t.stable.min(23), copied: None };
             self.textures.get_mut(tw).unwrap().direct = Some((self.hazards, ty, view));
             return (view, Some(direct));
         }
@@ -2077,7 +2080,12 @@ impl Renderer {
             // A whole target is sampled in place. A cropped or layered copy must
             // check the versions of its sources on each use.
             let view = image.view_of(&v).unwrap_or_else(|e| fatal(e));
-            return (view, whole.then_some(DirectView { host, size: 1, until: u64::MAX }));
+            // A copy of part of one target is current while the target is.
+            let copied = (!whole && layers == 1).then_some(version);
+            return (
+                view,
+                (whole || copied.is_some()).then_some(DirectView { host, size: 1, until: u64::MAX, copied }),
+            );
         }
 
         // Guest memory.
@@ -2345,7 +2353,7 @@ impl Renderer {
             && !self.writebacks.iter().any(|w| w.host < host + size && host < w.host + w.before.len())
         {
             t.direct = Some((self.hazards, ty, view));
-            return (view, Some(DirectView { host, size, until: t.checked + t.stable.min(23) }));
+            return (view, Some(DirectView { host, size, until: t.checked + t.stable.min(23), copied: None }));
         }
         (view, None)
     }
