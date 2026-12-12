@@ -71,7 +71,7 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   can be reused until the next hash check, an overlapping guest write or GPU writer. A cache indexed
   by texture and sampler indices pairs these views and whole or versioned single-layer target views with samplers, checking
   both pool entries and the mapping on reuse. Depth comparisons on R16 and R32F reuse a depth
-  copy and its transfer buffer. Target writes, texture uploads and layer or mip copies invalidate
+  copy and its transfer buffer. An address index finds overlapping targets. Target writes, texture uploads and layer or mip copies invalidate
   the cached contents. The renderer reuses completed target images and transfer buffers,
   evicting the oldest returns first. Batches of 300 draws share a fence
   so the GPU can start work while later draws still use the same buffers. A bitmap tracks pages

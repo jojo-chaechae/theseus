@@ -290,6 +290,7 @@ AnyPS5's `TechnicalDebt.md`.
   feedback) does not see its own output, and a drawn level of a layered, 3D, ASTC or Z24S8
   texture is not copied in, so the draw reads it as last uploaded or copied. [correctness]
 - Three active texture and sampler pairs in one bucket can evict each other. [perf]
+- A texture spanning targets still rebuilds the list of matching levels on each use. [perf]
 - Texture views older than the retained range log (up to 256 changes) need a full check. [perf]
 - The GPU write bitmap aliases pages 4 GiB apart and keeps bits until both write queues
   drain. False positives cost a range scan. [perf]

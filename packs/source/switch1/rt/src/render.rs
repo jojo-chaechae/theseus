@@ -585,6 +585,8 @@ pub struct Renderer {
     current: usize,
     recording: bool,
     targets: HashMap<usize, Target>,
+    /// Disjoint host ranges in address order, for textures spanning several targets.
+    target_ranges: Vec<(usize, usize)>,
     pipelines: Pipelines,
     shaders: Vec<Compiled>,
     /// Programs by address.
@@ -659,6 +661,21 @@ pub struct DepthClear {
     pub rect: [u32; 4],
 }
 
+fn overlaps(ranges: &[(usize, usize)], host: usize, size: usize) -> &[(usize, usize)] {
+    let start = ranges.partition_point(|&(_, end)| end <= host);
+    let rest = &ranges[start..];
+    &rest[..rest.partition_point(|&(lo, _)| lo < host + size)]
+}
+
+#[test]
+fn target_range_boundaries() {
+    let ranges = [(1, 4), (4, 8), (10, 20)];
+    assert_eq!(overlaps(&ranges, 4, 4), &ranges[1..2]);
+    assert_eq!(overlaps(&ranges, 3, 8), &ranges);
+    assert!(overlaps(&ranges, 8, 2).is_empty());
+    assert!(overlaps(&ranges, 20, 1).is_empty());
+}
+
 impl Renderer {
     pub fn new(gpu: Arc<Gpu>) -> Renderer {
         let d = &gpu.device;
@@ -713,6 +730,7 @@ impl Renderer {
             current: 0,
             recording: false,
             targets: HashMap::default(),
+            target_ranges: vec![],
             shaders: vec![],
             programs: HashMap::default(),
             bad_programs: Default::default(),
@@ -1007,8 +1025,8 @@ impl Renderer {
         if self.targets.get(&host).is_some_and(|t| t.surface == s) {
             return self.targets.get_mut(&host).unwrap();
         }
-        let stale: Vec<usize> =
-            self.targets.values().filter(|t| t.host < host + size && host < t.host + t.size).map(|t| t.host).collect();
+        let stale: Vec<usize> = overlaps(&self.target_ranges, host, size).iter().map(|&(h, _)| h).collect();
+        let replaced = stale.len();
         let (mut covered, mut inherit) = (false, None);
         // Views of the targets it replaces are stale too.
         let lo = stale.iter().fold(host, |lo, h| lo.min(*h));
@@ -1172,6 +1190,8 @@ impl Renderer {
                 self.slots[self.current].stage.push(staging);
             }
         }
+        let start = self.target_ranges.partition_point(|&(_, end)| end <= host);
+        self.target_ranges.splice(start..start + replaced, [(host, host + size)]);
         self.hazard(lo, hi);
         self.targets.insert(host, Target { surface: s, host, size, image, newer, version: write_count() });
         self.targets.get_mut(&host).unwrap()
@@ -1180,10 +1200,10 @@ impl Renderer {
     /// Writes what the GPU rendered to color surfaces overlapping `size` bytes of host memory at
     /// `host` back to guest memory. Depth buffers stay on the host (docs/dev/debt.md).
     pub fn flush(&mut self, host: usize, size: usize) {
-        let hit: Vec<usize> = self
-            .targets
-            .values()
-            .filter(|t| t.newer && !t.surface.depth && t.host < host + size && host < t.host + t.size)
+        let hit: Vec<usize> = overlaps(&self.target_ranges, host, size)
+            .iter()
+            .map(|(h, _)| &self.targets[h])
+            .filter(|t| t.newer && !t.surface.depth)
             .map(|t| t.host)
             .collect();
         self.settle(host, size);
@@ -2119,11 +2139,10 @@ impl Renderer {
         // rendered not in guest memory yet, is copied into the texture's image below; the rest are
         // written back first.
         let mut overlay = vec![];
-        let over: Vec<usize> =
-            self.targets.values().filter(|t| t.host < host + size && host < t.host + t.size).map(|t| t.host).collect();
+        let over: Vec<usize> = overlaps(&self.target_ranges, host, size).iter().map(|&(h, _)| h).collect();
         let plain_guest = over.is_empty();
         if !plain_guest {
-            if self.targets.values().any(|t| t.surface.depth && t.host < host + size && host < t.host + t.size) {
+            if over.iter().any(|h| self.targets[h].surface.depth) {
                 fatal(format!("a texture ({tic:x?}) over part of a depth buffer is not implemented"));
             }
             let plain = f.astc.is_none() && !f.z24s8 && tic.kind != Kind::D3;

@@ -4,6 +4,8 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` searches sorted target ranges for texture overlaps and readback.
+
 - `switch1` uses the renderer hash for graphics and compute pipeline lookups.
 
 - `switch1` caches two sampled views per bucket keyed by texture and sampler indices.
