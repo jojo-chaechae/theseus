@@ -345,6 +345,8 @@ struct Texture {
     size: usize,
     hash: u64,
     checked: u64,
+    /// The write scan ([`Renderer::last_write`]) the hash follows.
+    seen: u64,
     /// Last ordinary view known to have no target or outstanding GPU write over any level.
     direct: Option<(u64, vk::ImageViewType, vk::ImageView)>,
     /// How many checks in a row found it unchanged: the longer, the less often it is checked.
@@ -731,6 +733,9 @@ pub struct Renderer {
     /// The 64 KiB pages of host memory some texture covers: a write elsewhere needs no scan of
     /// the textures.
     texture_pages: HashSet<usize>,
+    /// The last write scan that found a write in each 64 KiB block, and the scan count.
+    block_writes: HashMap<usize, u64>,
+    write_scans: u64,
     pass: Option<Pass>,
     /// Zeros, for attributes that read no vertex buffer.
     zero: Buffer,
@@ -907,6 +912,8 @@ impl Renderer {
             uploads: Uploads::default(),
             imports,
             texture_pages: Default::default(),
+            block_writes: Default::default(),
+            write_scans: 0,
             pass: None,
             zero,
             samples: vec![None; 16384].into_boxed_slice(),
@@ -2594,6 +2601,7 @@ impl Renderer {
                     version: 0,
                     hash: 0,
                     checked: 0,
+                    seen: 0,
                     direct: None,
                     stable: 0,
                     copied: HashMap::default(),
@@ -2605,26 +2613,15 @@ impl Renderer {
         // each (up to 24): a change then shows up a fraction of a frame late, and re-hashing the
         // whole of memory every submission took a fifth of the render thread.
         if registration != t.registration || epoch.wrapping_sub(t.checked) > t.stable.min(23) {
-            let t0 = std::time::Instant::now();
-            let h = tex::hash(mem);
-            perf::add(&perf::HASHES, 1);
-            perf::add(&perf::HASH_BYTES, mem.len() as u64);
-            perf::since(&perf::HASH_NS, t0);
-            if fresh || h != t.hash {
-                let t0 = std::time::Instant::now();
-                self.upload(tw, tic, &f, &list, mem, fresh);
-                perf::add(&perf::UPLOADS, 1);
-                perf::since(&perf::UPLOAD_NS, t0);
-            }
+            let written = self.last_write(host, size);
             let t = self.textures.get_mut(tw).unwrap();
-            if fresh || h != t.hash {
-                t.version = write_count();
-                t.copied.clear();
-                t.stable = 0;
+            if !fresh && registration == t.registration && written.is_some_and(|w| w <= t.seen) {
+                (t.checked, t.stable) = (epoch, t.stable + 1);
+                perf::add(&perf::HASHES_SKIPPED, 1);
             } else {
-                t.stable += 1;
+                t.seen = self.write_scans;
+                self.check_texture(tw, tic, &f, &list, mem, fresh, registration);
             }
-            (t.hash, t.checked, t.registration) = (h, epoch, registration);
         }
         // A level the draw renders to stays in the view, with what it held before the draw (as the
         // hardware reads it): the game builds a mip chain by rendering each level from another and
@@ -2959,6 +2956,58 @@ impl Renderer {
 
     /// Copies the levels `list` of a texture out of guest memory `mem` into its image, Z24S8
     /// converted to floats and ASTC decoded as `f` says; a `fresh` image is put into GENERAL first.
+    /// Hash a texture's memory and upload it again if it changed.
+    #[allow(clippy::too_many_arguments)]
+    fn check_texture(
+        &mut self,
+        tw: &[u32; 8],
+        tic: &Tic,
+        f: &textures::Format,
+        list: &[tex::Level],
+        mem: &[u8],
+        fresh: bool,
+        registration: u64,
+    ) {
+        let epoch = self.epoch;
+        let t0 = std::time::Instant::now();
+        let h = tex::hash(mem);
+        perf::add(&perf::HASHES, 1);
+        perf::add(&perf::HASH_BYTES, mem.len() as u64);
+        perf::since(&perf::HASH_NS, t0);
+        if fresh || h != self.textures[tw].hash {
+            let t0 = std::time::Instant::now();
+            self.upload(tw, tic, f, list, mem, fresh);
+            perf::add(&perf::UPLOADS, 1);
+            perf::since(&perf::UPLOAD_NS, t0);
+        }
+        let t = self.textures.get_mut(tw).unwrap();
+        if fresh || h != t.hash {
+            t.version = write_count();
+            t.copied.clear();
+            t.stable = 0;
+        } else {
+            t.stable += 1;
+        }
+        (t.hash, t.checked, t.registration) = (h, epoch, registration);
+    }
+
+    /// The last write scan that found a write in a 64 KiB block of the range, after scanning
+    /// it (0: none yet), or `None` when the range is not watched.
+    fn last_write(&mut self, host: usize, size: usize) -> Option<u64> {
+        let mut ranges = [0u64; 32];
+        // SAFETY: the buffer holds 16 pairs.
+        let n = unsafe { write_watch_scan(host as u64, size.max(1) as u64, ranges.as_mut_ptr(), 16) };
+        let n = usize::try_from(n).ok()?;
+        self.write_scans += 1;
+        for r in ranges[..2 * n].chunks(2) {
+            for b in (r[0] as usize >> 16)..=((r[1] as usize - 1) >> 16) {
+                self.block_writes.insert(b, self.write_scans);
+            }
+        }
+        let blocks = (host >> 16)..=((host + size.max(1) - 1) >> 16);
+        Some(blocks.filter_map(|b| self.block_writes.get(&b).copied()).max().unwrap_or(0))
+    }
+
     fn upload(&mut self, tw: &[u32; 8], tic: &Tic, f: &textures::Format, list: &[tex::Level], mem: &[u8], fresh: bool) {
         let size = |l: &tex::Level| {
             if f.astc.is_some() {
@@ -4181,6 +4230,7 @@ impl Drop for Renderer {
 }
 
 unsafe extern "C" {
+    fn write_watch_scan(addr: u64, size: u64, out: *mut u64, max: i64) -> i64;
     fn gpu_copy_normal(dst: *mut u8, addr: u64, size: u64) -> i32;
     fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
 }

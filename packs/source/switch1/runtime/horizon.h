@@ -64,6 +64,14 @@ uint64_t new_tls(void);
 // Install NVN wrappers and optional call timing (nvn_trace.c).
 void nvn_start(void);
 uint64_t tick(void);
+// Watch a fresh mapping for writes (write_watch.c).
+void write_watch_add(uint64_t addr, uint64_t size);
+// Before moving pages: the kernel refuses to move watched ones.
+void write_watch_remove(uint64_t addr, uint64_t size);
+// The written page ranges of [addr, addr + size) since the last scan of each page, as up to `max`
+// start and end pairs in `out` (more are merged into the last), marking them unwritten again.
+// -1 when some page is not watched: treat the whole range as written.
+long write_watch_scan(uint64_t addr, uint64_t size, uint64_t *out, long max);
 
 // ---- kernel objects ------------------------------------------------------------------------
 // One kernel lock (klock) guards every object, the handle table and every wait. A waiting thread

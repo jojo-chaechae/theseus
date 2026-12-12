@@ -222,7 +222,11 @@ AnyPS5's `TechnicalDebt.md`.
   ([render.rs](../../packs/source/switch1/rt/src/render.rs)). [silent-stub]
 - Textures: a texture is read from guest memory and compared (hash) once per guest submission,
   and after it has been unchanged for a while only every few (up to 24) submissions, so a CPU
-  write to it shows up that much late; textures are never evicted, and one written by the CPU
+  write to it shows up that much late. A check hashes only when a write watch
+  ([write_watch.c](../../packs/source/switch1/runtime/write_watch.c), Linux 6.7 or later)
+  saw a write to one of the texture's 64 KiB blocks, or when its memory is not watched (only
+  heap and physical memory are). GPU writes into imported guest memory would go unseen, but
+  none are made today. Textures are never evicted, and one written by the CPU
   only between submissions is noticed; formats, kinds (1D, 3D,
   buffer), base layers and depth comparison against a texture no target holds that the host
   cannot sample as the guest says are fatal; a texture over part of a depth buffer is fatal

@@ -311,6 +311,7 @@ static void svc_set_heap_size(ThCtx *c) {
     pthread_mutex_lock(&mem_lock);
     if (size > heap_size) {
         map_fixed(HEAP_BASE + heap_size, size - heap_size);
+        write_watch_add(HEAP_BASE + heap_size, size - heap_size);
         pages_changed(HEAP_BASE + heap_size, size - heap_size);
     } else if (size < heap_size) {
         munmap((void *)(HEAP_BASE + size), heap_size - size);
@@ -340,9 +341,11 @@ static uint32_t check_map(uint64_t dst, uint64_t src, uint64_t size, int unmap) 
 static void move_pages(uint64_t from, uint64_t to, uint64_t size) {
     pages_changed(from, size);
     pages_changed(to, size);
+    write_watch_remove(from, size);
     void *p = mremap((void *)from, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)to);
     if (p == MAP_FAILED) rt_fatal("switch1: cannot move %#llx+%#llx to %#llx: %s", (unsigned long long)from,
                                   (unsigned long long)size, (unsigned long long)to, strerror(errno));
+    write_watch_add(to, size);
 }
 
 static void svc_map_memory(ThCtx *c, int unmap) {
@@ -396,6 +399,7 @@ static void svc_map_physical_memory(ThCtx *c, int unmap) {
             munmap((void *)a, n); // what an earlier unmap left to the GPU, if anything
             pages_changed(a, n);
             map_fixed(a, n);
+            write_watch_add(a, n);
             region_set(a, n, MS_NORMAL, ATTR_PHYS, PERM_R | PERM_W);
         } else if (unmap && r.state != MS_FREE && (r.attr & ATTR_PHYS)) {
             if (!keep) {

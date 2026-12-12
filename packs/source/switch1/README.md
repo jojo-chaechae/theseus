@@ -136,6 +136,10 @@ select. NVN binds them with their largest size (64 KiB), past the end of the mem
 them. Vertices and indices (16 or 32 bits, aligned, restart index none or all ones) are read where
 the guest wrote them, through guest memory imported with VK_EXT_external_memory_host, unless a
 GPU write is on its way there; `THESEUS_NO_ZERO_COPY=1` copies them instead.
+Heap and physical memory are registered with userfaultfd for asynchronous write protection.
+A texture check scans its range with PAGEMAP_SCAN, which also protects the pages again. It
+hashes the memory only if a 64 KiB block saw a write. Writes from system calls count too.
+Moving pages requires unregistering them first. `THESEUS_NO_WRITE_WATCH=1` hashes as before.
 `THESEUS_DUMP_SHADERS=<dir>` writes each new program a draw uses as `<stage>-<offset>-<hash>.bin`
 (stage 0 VertexA ... 5 Fragment, the offset from 0x582; local data, never committed).
 `cargo run --release -p theseus-switch1-gpu --example dis -- <file>` lists its instructions.

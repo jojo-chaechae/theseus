@@ -4,6 +4,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: texture checks hash guest memory only after a kernel write watch saw a write
+  to it. In the reference game's walk, hashes drop from about 2,200 to about 5 per second.
+  `THESEUS_NO_WRITE_WATCH=1` turns it off.
+
 - `switch1`: GPU address lookups remember the last mapping per 64 KiB block. With the macro
   change the reference game's walk goes from about 40 to about 44 fps.
 

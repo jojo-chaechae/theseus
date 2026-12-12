@@ -11,6 +11,8 @@ pub static FINISHES: AtomicU64 = AtomicU64::new(0);
 pub static FINISH_NS: AtomicU64 = AtomicU64::new(0);
 pub static SLOT_WAITS_NS: AtomicU64 = AtomicU64::new(0);
 pub static HASHES: AtomicU64 = AtomicU64::new(0);
+/// Texture checks that found no write to the memory since the last hash.
+pub static HASHES_SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub static HASH_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static HASH_NS: AtomicU64 = AtomicU64::new(0);
 pub static UPLOADS: AtomicU64 = AtomicU64::new(0);
@@ -63,7 +65,7 @@ pub fn frame() {
     let frames = g(&FRAMES);
     let draw_ms = ms(g(&DRAW_NS));
     eprintln!(
-        "[perf] t={:.0}s fps {:.1} | draws {} passes {} barriers {} dispatches {} submits {} | finish {}x {:.0}ms (readback {} writeback {} sync {} flush {}) | writebacks {} dropped {} zero-copy waits {} | slot wait {:.0}ms | draw {:.0}ms shader {:.0}ms | hash {}x {}MB {:.0}ms | upload {}x {:.0}ms | {frames} frames {:.2}ms/frame draw {:.2}ms/frame",
+        "[perf] t={:.0}s fps {:.1} | draws {} passes {} barriers {} dispatches {} submits {} | finish {}x {:.0}ms (readback {} writeback {} sync {} flush {}) | writebacks {} dropped {} zero-copy waits {} | slot wait {:.0}ms | draw {:.0}ms shader {:.0}ms | hash {}x {}MB {:.0}ms unwritten {}x | upload {}x {:.0}ms | {frames} frames {:.2}ms/frame draw {:.2}ms/frame",
         now.duration_since(start).as_secs_f64(),
         frames as f64 / dt,
         g(&DRAWS),
@@ -86,6 +88,7 @@ pub fn frame() {
         g(&HASHES),
         g(&HASH_BYTES) >> 20,
         ms(g(&HASH_NS)),
+        g(&HASHES_SKIPPED),
         g(&UPLOADS),
         ms(g(&UPLOAD_NS)),
         dt * 1000.0 / frames as f64,
