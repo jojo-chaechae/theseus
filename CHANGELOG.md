@@ -4,6 +4,8 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` caches two sampled views per bucket keyed by texture and sampler indices.
+
 - `switch1` reuses sampled single-layer target copies until their source changes.
 
 - `switch1` keeps texture views across writes to unrelated host ranges.

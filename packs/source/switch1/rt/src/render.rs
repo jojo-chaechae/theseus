@@ -721,7 +721,7 @@ impl Renderer {
             texture_pages: Default::default(),
             pass: None,
             zero,
-            samples: vec![None; 4096].into_boxed_slice(),
+            samples: vec![None; 16384].into_boxed_slice(),
             textures: HashMap::default(),
             parts: HashMap::default(),
             compare_copies: HashMap::default(),
@@ -1890,23 +1890,33 @@ impl Renderer {
         }
         let tw = read_words::<8>(va_of(r[0x55d], r[0x55e]) + ti as u64 * 32);
         let sw = read_words::<8>(va_of(r[0x557], r[0x558]) + si as u64 * 32);
-        let slot = ti as usize % self.samples.len();
+        // A header is often used with several samplers. Mix both indices and keep
+        // two candidates per bucket, promoting the last hit to the front.
+        let hash = ti.wrapping_mul(0x9e37_79b9) ^ si.wrapping_mul(0x85eb_ca6b);
+        let slot = (hash >> 19) as usize * 2;
         let ordinary = !t.depth && !trace && !env_flag!("THESEUS_LIST_TEX") && !env_flag!("THESEUS_TRACE_CBUF");
-        if ordinary
-            && let Some(hit) = &self.samples[slot]
-            && self.unchanged(hit.generation, hit.direct.host, hit.direct.size)
-            && hit.direct.copied.is_none_or(|v| self.targets.get(&hit.direct.host).is_some_and(|t| t.version == v))
-            && self.epoch <= hit.direct.until
-            && hit.kind == t.kind
-            && hit.header == tw
-            && hit.sampler == sw
-            && crate::gpu::translate(hit.address, 1) as usize == hit.direct.host
-            && (hit.direct.size == 1
-                || crate::gpu::translate(hit.address, hit.direct.size as u64) as usize == hit.direct.host)
-        {
-            let pair = hit.pair;
-            self.samples[slot].as_mut().unwrap().generation = self.hazards;
-            return pair;
+        if ordinary {
+            for index in slot..slot + 2 {
+                let Some(hit) = &self.samples[index] else { continue };
+                if hit.kind == t.kind
+                    && hit.header == tw
+                    && hit.sampler == sw
+                    && self.epoch <= hit.direct.until
+                    && self.unchanged(hit.generation, hit.direct.host, hit.direct.size)
+                    && hit
+                        .direct
+                        .copied
+                        .is_none_or(|v| self.targets.get(&hit.direct.host).is_some_and(|t| t.version == v))
+                    && crate::gpu::translate(hit.address, hit.direct.size as u64) as usize == hit.direct.host
+                {
+                    let pair = hit.pair;
+                    if index != slot {
+                        self.samples.swap(slot, index);
+                    }
+                    self.samples[slot].as_mut().unwrap().generation = self.hazards;
+                    return pair;
+                }
+            }
         }
         let sampler_entry = sw;
         let tic = Tic::decode(&tw).unwrap_or_else(|e| fatal(format!("texture header {ti:#x}: {e}")));
@@ -1945,6 +1955,7 @@ impl Renderer {
         let tsc = Tsc::decode(&sw);
         let (view, direct) = self.texture(&tw, &tic, ty, t.depth, (tsc.min_lod, tsc.max_lod));
         if ordinary && let Some(direct) = direct {
+            self.samples.swap(slot, slot + 1);
             self.samples[slot] = Some(Sample {
                 header: tw,
                 sampler: sampler_entry,
