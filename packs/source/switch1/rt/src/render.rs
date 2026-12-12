@@ -901,7 +901,21 @@ impl Renderer {
         for mut p in now {
             perf::add(&perf::WRITEBACKS, 1);
             let rows = p.surface.width as usize * p.surface.bpp() as usize * p.surface.height as usize;
+            // Memory under targets holding what the GPU wrote keeps what it has: every target
+            // over a pending writeback was made after it, so what the target writes back later is
+            // newer, and a reader that skipped this writeback (`settle_texture`) relied on that.
+            let kept: Vec<(usize, Vec<u8>)> = overlaps(&self.target_ranges, p.host, p.size)
+                .iter()
+                .filter(|(a, _)| self.targets[a].newer)
+                .map(|&(a, b)| {
+                    let (lo, hi) = (a.max(p.host), b.min(p.host + p.size));
+                    (lo, Self::mem(lo, hi - lo).to_vec())
+                })
+                .collect();
             p.surface.write(&p.buf.bytes()[..rows], Self::mem(p.host, p.size));
+            for (lo, bytes) in kept {
+                Self::mem(lo, bytes.len()).copy_from_slice(&bytes);
+            }
             // A texture read before over memory a draw could not need yet is read again.
             self.written(p.host, p.size);
             self.read_pool.push(p.buf);
@@ -985,6 +999,26 @@ impl Renderer {
             perf::add(&perf::WHY[1], 1);
             self.finish();
         }
+    }
+
+    /// `settle` for a texture read, which takes what targets holding what the GPU wrote cover
+    /// from those targets, not from memory: a pending writeback under them is not waited for
+    /// (`apply` leaves that memory alone when it lands).
+    #[track_caller]
+    fn settle_texture(&mut self, host: usize, size: usize) {
+        if !self.write_pages.overlaps(host, size) {
+            return;
+        }
+        let hidden = |p: &Pending| {
+            let (lo, hi) = (p.host.max(host), (p.host + p.size).min(host + size));
+            lo >= hi || self.newer_covers(lo, hi)
+        };
+        if self.pending.iter().all(hidden)
+            && !self.writebacks.iter().any(|w| w.host < host + size && host < w.host + w.before.len())
+        {
+            return;
+        }
+        self.settle(host, size);
     }
 
     /// Waits for the compute programs' writes to reach guest memory, for a reader outside the
@@ -1276,6 +1310,19 @@ impl Renderer {
         self.targets.get_mut(&host).unwrap()
     }
 
+    /// Whether targets holding what the GPU wrote cover all of host memory [lo, hi).
+    fn newer_covers(&self, lo: usize, hi: usize) -> bool {
+        let mut reach = lo;
+        // The ranges are disjoint and sorted.
+        for &(a, b) in overlaps(&self.target_ranges, lo, hi - lo) {
+            if a > reach || !self.targets[&a].newer {
+                return false;
+            }
+            reach = b;
+        }
+        reach >= hi
+    }
+
     /// Drops the pending writebacks over `size` bytes at `host` whose memory lies entirely under
     /// targets holding what the GPU wrote: those write their own contents back before anything
     /// reads that memory (`flush`, `texture`, and their own writeback when dropped), so what the
@@ -1285,22 +1332,10 @@ impl Renderer {
         if !self.pending.iter().any(|p| p.host < host + size && host < p.host + p.size) {
             return;
         }
-        let (ranges, targets) = (&self.target_ranges, &self.targets);
-        // Whether newer targets cover all of [lo, hi); the ranges are disjoint and sorted.
-        let covered = |lo: usize, hi: usize| {
-            let mut reach = lo;
-            for &(a, b) in overlaps(ranges, lo, hi - lo) {
-                if a > reach || !targets[&a].newer {
-                    return false;
-                }
-                reach = b;
-            }
-            reach >= hi
-        };
         let mut k = 0;
         while k < self.pending.len() {
             let p = &self.pending[k];
-            if p.host < host + size && host < p.host + p.size && covered(p.host, p.host + p.size) {
+            if p.host < host + size && host < p.host + p.size && self.newer_covers(p.host, p.host + p.size) {
                 perf::add(&perf::WRITEBACKS_DROPPED, 1);
                 // The copy into the buffer may still be running; a reuse is recorded after a
                 // full barrier (`flush_targets`) and read after its own submission's fence.
@@ -2312,7 +2347,7 @@ impl Renderer {
         let first = tic.min_level + lods.0.max(0.0).floor() as u32;
         let last = (tic.min_level + lods.1.max(0.0).ceil() as u32).min(tic.max_level).min(tic.levels - 1);
         if first == 0 && last + 1 >= tic.levels {
-            self.settle(host, size);
+            self.settle_texture(host, size);
         } else {
             for (k, l) in list.iter().enumerate() {
                 let level = k as u32 % tic.levels;
@@ -2320,7 +2355,7 @@ impl Renderer {
                     continue;
                 }
                 let end = list.get(k + 1).map_or(size, |n| n.offset);
-                self.settle(host + l.offset, end.saturating_sub(l.offset));
+                self.settle_texture(host + l.offset, end.saturating_sub(l.offset));
             }
         }
         let mem = Self::mem(host, size);

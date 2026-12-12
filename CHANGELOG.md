@@ -4,6 +4,11 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` GPU: a texture read over a pending target writeback no longer waits for the GPU when
+  newer targets cover the overlap; the writeback leaves memory under newer targets alone when it
+  lands. This removes the GPU wait the reference game hit once per frame (a bloom texture over a
+  dropped G-buffer target) and cuts the GPU thread's draw time per frame by about 12%.
+
 - `switch1` GPU: a target dropped for another is no longer written back to guest memory when newer
   targets cover all of its memory before the writeback lands; their own writebacks replace it. In
   the reference game this skips about 70% of target writebacks (transient targets cycled through the
