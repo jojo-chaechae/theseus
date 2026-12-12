@@ -1817,10 +1817,29 @@ impl Renderer {
     }
 
     /// The image of the top left of the target at `host` that texture header `tw` (`tic`)
-    /// describes, copied again if the GPU wrote the target since.
+    /// describes, copied again if the GPU wrote the target since. Each further layer of an array
+    /// is the target where that layer lies in memory, when there is one of the same shape (the
+    /// cascades of a shadow map are each rendered as a depth buffer of their own).
     fn part(&mut self, tw: &[u32; 8], host: usize, tic: &Tic, layers: u32) -> &mut Image {
         let t = &self.targets[&host];
-        let (version, src, format, aspect) = (t.version, t.image.image, t.image.format, t.image.aspect);
+        let (src, format, aspect) = (t.image.image, t.image.format, t.image.aspect);
+        let first = t.surface;
+        let mut srcs = vec![(0, src, t.version)];
+        if layers > 1 {
+            let list = tex::levels(tic, first.bpp(), (1, 1), layers).map(|(l, _)| l).unwrap_or_default();
+            for n in 1..layers {
+                let Some(l) = list.get((n * tic.levels) as usize) else { break };
+                let same = |o: &Target| {
+                    (o.surface.width, o.surface.height, o.surface.depth) == (first.width, first.height, first.depth)
+                        && o.image.format == format
+                };
+                if let Some(o) = self.targets.get(&(host + l.offset)).filter(|o| same(o)) {
+                    srcs.push((n, o.image.image, o.version));
+                }
+            }
+        }
+        // Versions only grow: the newest write and the layer count change when any layer does.
+        let version = srcs.iter().map(|s| s.2).max().unwrap_or(0) + srcs.len() as u64;
         let current = self.parts.get(tw).is_some_and(|p| p.host == host && p.image.format == format);
         if current && self.parts[tw].version == version {
             return &mut self.parts.get_mut(tw).unwrap().image;
@@ -1858,17 +1877,20 @@ impl Renderer {
         });
         let p = self.parts.get_mut(tw).unwrap();
         p.version = version;
-        // SAFETY: recording, outside rendering; both images are in GENERAL.
-        unsafe {
-            self.gpu.device.cmd_copy_image(
-                c,
-                src,
-                vk::ImageLayout::GENERAL,
-                p.image.image,
-                vk::ImageLayout::GENERAL,
-                &[region],
-            )
-        };
+        for (n, src, _) in srcs {
+            let dst = sub.base_array_layer(n);
+            // SAFETY: recording, outside rendering; both images are in GENERAL.
+            unsafe {
+                self.gpu.device.cmd_copy_image(
+                    c,
+                    src,
+                    vk::ImageLayout::GENERAL,
+                    p.image.image,
+                    vk::ImageLayout::GENERAL,
+                    &[region.dst_subresource(dst)],
+                )
+            };
+        }
         &mut p.image
     }
 
