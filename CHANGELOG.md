@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- Release builds use fat LTO with one codegen unit. The reference game's walk goes from about
+  84 to about 89 fps (render thread 8.3 to 7.7 ms a frame, three interleaved runs each).
+
 - `switch1`: the GPU thread only decodes; a render thread runs the draws, compute launches,
   clears, copies, memory writes and releases it sends, with its own copy of the registers kept
   current by the stream. Only a semaphore acquire waits for the render thread. The reference

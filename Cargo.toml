@@ -22,3 +22,7 @@ theseus-switch1-gpu = { path = "packs/source/switch1/gpu" }
 
 [profile.release]
 debug = 1
+# One codegen unit with whole-program LTO: the render thread inlines across crates (about 5% on
+# the reference game).
+lto = "fat"
+codegen-units = 1
