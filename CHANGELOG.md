@@ -4,6 +4,8 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` skips unchanged pipeline and stencil commands within a render pass.
+
 - `switch1` searches sorted target ranges for texture overlaps and readback.
 
 - `switch1` uses the renderer hash for graphics and compute pipeline lookups.

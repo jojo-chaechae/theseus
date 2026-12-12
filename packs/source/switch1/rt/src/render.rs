@@ -466,6 +466,8 @@ struct Compiled {
 /// The attachments of an open dynamic rendering: color views, depth view, render area.
 #[derive(PartialEq)]
 struct Pass {
+    pipeline: Option<vk::Pipeline>,
+    stencil: Option<[u32; 16]>,
     colors: Vec<vk::ImageView>,
     depth: Option<(vk::ImageView, vk::ImageAspectFlags)>,
     area: (u32, u32),
@@ -3071,13 +3073,12 @@ impl Renderer {
         // The dynamic rendering, unless the last draw's is still open.
         let depth_view = depth.map(|d| (d.0, d.2));
         let views = colors.iter().map(|c| c.0);
-        let dev = self.gpu.device.clone();
         if !self
             .pass
             .as_ref()
             .is_some_and(|p| p.area == area && p.depth == depth_view && views.clone().eq(p.colors.iter().copied()))
         {
-            let pass = Pass { colors: views.collect(), depth: depth_view, area };
+            let pass = Pass { pipeline: None, stencil: None, colors: views.collect(), depth: depth_view, area };
             self.barrier();
             let c = self.cmd();
             let att = |view| {
@@ -3103,12 +3104,13 @@ impl Renderer {
                 info = info.stencil_attachment(&datt);
             }
             // SAFETY: recording, with valid attachments in GENERAL.
-            unsafe { dev.cmd_begin_rendering(c, &info) };
+            unsafe { self.gpu.device.cmd_begin_rendering(c, &info) };
             perf::add(&perf::PASSES, 1);
             self.pass = Some(pass);
         }
         let c = self.slots[self.current].cmd;
 
+        let dev = &self.gpu.device;
         // Viewport 0 and scissor 0. With the origin at the lower left, both are flipped by the
         // surface clip's height.
         let f = |i: usize| f32::from_bits(r[i]);
@@ -3167,7 +3169,11 @@ impl Renderer {
         // SAFETY: recording inside the rendering; the pipeline matches its attachments, and what
         // the draw reads lives until the slot is done.
         unsafe {
-            dev.cmd_bind_pipeline(c, vk::PipelineBindPoint::GRAPHICS, pipe);
+            let pass = self.pass.as_mut().unwrap();
+            if pass.pipeline != Some(pipe) {
+                dev.cmd_bind_pipeline(c, vk::PipelineBindPoint::GRAPHICS, pipe);
+                pass.pipeline = Some(pipe);
+            }
             dev.cmd_bind_descriptor_sets(c, vk::PipelineBindPoint::GRAPHICS, self.pipelines.layout, 0, sets, &[]);
             if !buffers.is_empty() {
                 dev.cmd_bind_vertex_buffers2(c, 0, buffers, offsets, None, Some(strides));
@@ -3198,36 +3204,59 @@ impl Renderer {
                 f(0x55b),
             );
             dev.cmd_set_blend_constants(c, &[f(0x4c7), f(0x4c8), f(0x4c9), f(0x4ca)]);
-            dev.cmd_set_stencil_test_enable(c, stencil_test);
-            // Front: ops 0x4e1-0x4e4, reference 0x4e5, compare mask 0x4e6, write mask 0x4e7.
-            // Back, with two-sided stencil (0x565): ops 0x566-0x569, reference, write and compare
-            // masks 0x3d5-0x3d7.
-            let two = r[0x565] & 1 != 0;
-            let faces = [
-                (vk::StencilFaceFlags::FRONT, 0x4e1, [0x4e5, 0x4e6, 0x4e7]),
-                (
-                    vk::StencilFaceFlags::BACK,
-                    if two { 0x566 } else { 0x4e1 },
-                    if two { [0x3d5, 0x3d7, 0x3d6] } else { [0x4e5, 0x4e6, 0x4e7] },
-                ),
+            // All graphics pipelines use dynamic stencil state. A new pass starts
+            // with no remembered state, even after splitting a command buffer.
+            let stencil = [
+                stencil_test as u32,
+                r[0x565],
+                r[0x4e1],
+                r[0x4e2],
+                r[0x4e3],
+                r[0x4e4],
+                r[0x4e5],
+                r[0x4e6],
+                r[0x4e7],
+                r[0x566],
+                r[0x567],
+                r[0x568],
+                r[0x569],
+                r[0x3d5],
+                r[0x3d6],
+                r[0x3d7],
             ];
-            for (face, ops, [reference, compare_mask, write_mask]) in faces {
-                if stencil_test {
-                    dev.cmd_set_stencil_op(
-                        c,
-                        face,
-                        pipeline::stencil_op(r[ops]),
-                        pipeline::stencil_op(r[ops + 2]),
-                        pipeline::stencil_op(r[ops + 1]),
-                        pipeline::compare(r[ops + 3]),
-                    );
-                } else {
-                    let k = vk::StencilOp::KEEP;
-                    dev.cmd_set_stencil_op(c, face, k, k, k, vk::CompareOp::ALWAYS);
+            if pass.stencil != Some(stencil) {
+                pass.stencil = Some(stencil);
+                dev.cmd_set_stencil_test_enable(c, stencil_test);
+                // Front: ops 0x4e1-0x4e4, reference 0x4e5, compare mask 0x4e6, write mask 0x4e7.
+                // Back, with two-sided stencil (0x565): ops 0x566-0x569, reference, write and compare
+                // masks 0x3d5-0x3d7.
+                let two = r[0x565] & 1 != 0;
+                let faces = [
+                    (vk::StencilFaceFlags::FRONT, 0x4e1, [0x4e5, 0x4e6, 0x4e7]),
+                    (
+                        vk::StencilFaceFlags::BACK,
+                        if two { 0x566 } else { 0x4e1 },
+                        if two { [0x3d5, 0x3d7, 0x3d6] } else { [0x4e5, 0x4e6, 0x4e7] },
+                    ),
+                ];
+                for (face, ops, [reference, compare_mask, write_mask]) in faces {
+                    if stencil_test {
+                        dev.cmd_set_stencil_op(
+                            c,
+                            face,
+                            pipeline::stencil_op(r[ops]),
+                            pipeline::stencil_op(r[ops + 2]),
+                            pipeline::stencil_op(r[ops + 1]),
+                            pipeline::compare(r[ops + 3]),
+                        );
+                    } else {
+                        let k = vk::StencilOp::KEEP;
+                        dev.cmd_set_stencil_op(c, face, k, k, k, vk::CompareOp::ALWAYS);
+                    }
+                    dev.cmd_set_stencil_reference(c, face, r[reference] & 0xff);
+                    dev.cmd_set_stencil_compare_mask(c, face, r[compare_mask] & 0xff);
+                    dev.cmd_set_stencil_write_mask(c, face, r[write_mask] & 0xff);
                 }
-                dev.cmd_set_stencil_reference(c, face, r[reference] & 0xff);
-                dev.cmd_set_stencil_compare_mask(c, face, r[compare_mask] & 0xff);
-                dev.cmd_set_stencil_write_mask(c, face, r[write_mask] & 0xff);
             }
             match index {
                 Some((buf, off, ty, vertex_offset)) => {
