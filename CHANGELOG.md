@@ -4,6 +4,11 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: a render target's copy is not written to guest memory when newer targets cover all
+  of its memory (the game reuses its transient targets every frame); before, it was swizzled in
+  and the newer targets' bytes put back over it. The reference game's walk goes from about 90.4
+  to about 94.6 fps (three interleaved runs each).
+
 - `switch1`: finding the import that holds a range read in place asks a 64-slot cache of recent
   finds (by 1 MiB block, emptied when an import is dropped) before the import tree. The reference
   game's walk goes from about 88.5 to about 91 fps (render thread 7.8 to 7.5 ms a frame, three

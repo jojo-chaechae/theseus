@@ -1114,6 +1114,13 @@ impl Renderer {
             // Memory under targets holding what the GPU wrote keeps what it has: every target
             // over a pending writeback was made after it, so what the target writes back later is
             // newer, and a reader that skipped this writeback (`settle_texture`) relied on that.
+            // Transient targets are reused frame after frame, so usually newer targets cover all
+            // of it and nothing is written.
+            if self.newer_covers(p.host, p.host + p.size) {
+                self.read_pool.push(p.buf);
+                trim_buffers(&mut self.read_pool, BUFFER_POOL);
+                continue;
+            }
             let kept: Vec<(usize, Vec<u8>)> = overlaps(&self.target_ranges, p.host, p.size)
                 .iter()
                 .filter(|(a, _)| self.targets[a].newer)
