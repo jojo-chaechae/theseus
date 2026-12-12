@@ -833,9 +833,10 @@ pub struct Renderer {
     epoch: u64,
     /// Programs found unchanged at the same stamp need no second comparison: it moves on with
     /// each guest submission (the CPU may have written) and each write of the GPU's over a
-    /// program compared since (`code_checked`, host ranges).
+    /// program compared since (`code_pages`).
     code_stamp: u64,
-    code_checked: Vec<(usize, usize)>,
+    /// The stamp each 64 KiB page (aliased every 4 GiB) last had a program compared in.
+    code_pages: Box<[u64; 65536]>,
     /// Changes whenever a new target or GPU write could overlap a cached texture view.
     hazards: u64,
     /// The host ranges of the latest changes of `hazards` (its value after, start, end), oldest
@@ -1009,7 +1010,7 @@ impl Renderer {
             samplers: HashMap::default(),
             epoch: 1,
             code_stamp: 1,
-            code_checked: vec![],
+            code_pages: vec![0; 65536].into_boxed_slice().try_into().unwrap(),
             hazards: 0,
             hazard_log: Vec::new(),
             draws: 0,
@@ -1236,7 +1237,6 @@ impl Renderer {
     pub fn end_guest_submission(&mut self) {
         self.epoch += 1;
         self.code_stamp += 1;
-        self.code_checked.clear();
         self.submit();
     }
 
@@ -2032,9 +2032,9 @@ impl Renderer {
     /// The GPU wrote `len` bytes of guest memory at host address `host`: copies of it are stale.
     pub fn written(&mut self, host: usize, len: usize) {
         self.uploads.invalidate(host, len);
-        if self.code_checked.iter().any(|&(a, b)| a < host + len && host < b) {
+        if len != 0 && WritePages::pages(host, len).take(65536).any(|p| self.code_pages[p & 0xffff] == self.code_stamp)
+        {
             self.code_stamp += 1;
-            self.code_checked.clear();
         }
         if len == 0 || !(host >> 16..=(host + len - 1) >> 16).any(|p| self.texture_pages.contains(&p)) {
             return;
@@ -2093,7 +2093,9 @@ impl Renderer {
                     let now = unsafe { std::slice::from_raw_parts(host, len as usize) };
                     if now == &sh.code[skip..] {
                         self.shaders[i].checked = self.code_stamp;
-                        self.code_checked.push((host as usize, host as usize + len as usize));
+                        for p in WritePages::pages(host as usize, len as usize).take(65536) {
+                            self.code_pages[p & 0xffff] = self.code_stamp;
+                        }
                         perf::since(&perf::SHADER_NS, t0);
                         return Some(i);
                     }

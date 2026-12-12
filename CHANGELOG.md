@@ -4,6 +4,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: a GPU write is matched against the programs compared this submission by 64 KiB
+  page instead of against a list of every one, which each constant-buffer write walked. The
+  reference game's walk goes from about 71 to about 76 fps.
+
 - `switch1`: the resolved-texture cache also keeps depth samples, copies of layered targets
   (a shadow map's cascades) and guest textures over targets (cube maps the GPU renders), each
   checked against the versions of the targets it was made from. About 15% of texture lookups
