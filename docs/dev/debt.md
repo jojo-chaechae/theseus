@@ -182,10 +182,11 @@ AnyPS5's `TechnicalDebt.md`.
   decrypted RomFS to `romfs.bin` (as large as the game) and the console's shared fonts to
   `fonts.bin`, and the executable reads them at run time: local build artifacts that must never
   be shared or committed. [builder]
-- `nvdrv`: a submission's command lists are decoded at once; its fence is reached when they
-  return, or once the host GPU finishes the work while compute results are on their way to guest
-  memory. Syncpoint waits block, the asynchronous one too (its event never fires); a wait or
-  submission on a fence no submission hands out is fatal; error notifier events never fire; the ZBC table
+- `nvdrv`: a submission's command lists are run by the GPU thread after the ioctl returns; its
+  fence is reached once they have run, or once the host GPU finishes the work while compute
+  results are on their way to guest memory. The synchronous syncpoint wait ignores its timeout;
+  an asynchronous one that times out arms one of the first 16 registered event slots (fatal if
+  none is free); a wait or submission on a fence no submission hands out is fatal; error notifier events never fire; the ZBC table
   is kept but unused; the GPU is always a GM20B
   ([srv_nvdrv.c](../../packs/source/switch1/runtime/srv_nvdrv.c)). [silent-stub]
 - GPU: only what the CPU reads back runs: channel semaphores, 3D/compute report semaphores

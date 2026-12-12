@@ -13,7 +13,7 @@
 use crate::render::{self, ColorClear, DepthClear, Dispatch, Draw, Layout, Renderer, Surface};
 use std::ffi::{CString, c_char, c_void};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 use switch1_gpu::mme::{self, Mme};
 use switch1_gpu::shader;
@@ -21,6 +21,7 @@ use switch1_gpu::shader;
 unsafe extern "C" {
     fn gpu_translate(va: u64, size: u64) -> *mut c_void;
     fn gpu_mapped(va: u64, size: u64) -> u64;
+    fn gpu_maps_read(lock: i32);
     fn rt_fatal(fmt: *const c_char, ...) -> !;
 }
 
@@ -56,6 +57,7 @@ fn renderer() -> std::sync::MutexGuard<'static, Option<Renderer>> {
 /// Writes what the GPU rendered into `size` bytes of guest memory at host address `host` back
 /// to it, for a reader outside the GPU.
 pub fn flush(host: usize, size: usize) {
+    let _maps = MapsRead::new();
     let mut r = RENDER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = r.as_mut() {
         r.flush(host, size);
@@ -65,6 +67,7 @@ pub fn flush(host: usize, size: usize) {
 /// Runs `f` with the image (see [`Renderer::frame`]) holding `area` of the frame at host address
 /// `host`, if the GPU has it and memory does not. The image lives until `f` returns.
 pub fn with_frame<R>(host: usize, area: [u32; 4], f: impl FnOnce(vulkan::ash::vk::Image) -> R) -> Option<R> {
+    let _maps = MapsRead::new();
     let mut r = RENDER.lock().unwrap_or_else(|e| e.into_inner());
     let image = r.as_mut()?.frame(host, area)?;
     Some(f(image))
@@ -108,15 +111,6 @@ fn before_write(host: *mut u8, size: usize) {
     }
 }
 
-/// See `gpu_syncpt_later` in horizon.h.
-#[unsafe(no_mangle)]
-pub extern "C" fn gpu_syncpt_later(id: u32, inc: u32) -> i32 {
-    match RENDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        Some(r) => r.later(render::Done::Syncpt(id, inc)).is_none() as i32,
-        None => 0,
-    }
-}
-
 /// A word written when the work before it is done.
 fn release_u32(va: u64, v: u32) {
     complete(render::Done::Word(translate(va, 4) as usize, v));
@@ -127,15 +121,23 @@ fn release_long(va: u64, v: u64) {
     complete(render::Done::Long(translate(va, 16) as usize, v));
 }
 
-/// A semaphore acquire: `ok` on what memory holds, waiting for the GPU's work once if it fails.
+/// A semaphore acquire: `ok` on what memory holds. If it fails, waits for the GPU's work (a
+/// release among it may be what it waits for), then for the CPU, which runs on meanwhile.
 fn acquire(what: &str, va: u64, payload: u32, ok: impl Fn(u32) -> bool) {
     if ok(read_u32(va)) {
         return;
     }
     drain();
-    let have = read_u32(va);
-    if !ok(have) {
-        stuck_acquire(what, va, payload, have);
+    let start = Instant::now();
+    loop {
+        let have = read_u32(va);
+        if ok(have) {
+            return;
+        }
+        if start.elapsed().as_secs() >= 10 {
+            stuck_acquire(what, va, payload, have);
+        }
+        std::thread::sleep(std::time::Duration::from_micros(50));
     }
 }
 
@@ -208,7 +210,7 @@ pub(crate) fn read_code(va: u64, header: usize) -> Vec<u8> {
     fatal(format!("a shader program at {va:#x} has no end within 1 MiB"))
 }
 
-// The state is only touched with the lock held (and nvdrv's, around submissions).
+// The state is only touched with the lock held, on the GPU thread.
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -245,8 +247,7 @@ fn write_u32(va: u64, v: u32) {
     unsafe { (*(translate(va, 4) as *const AtomicU32)).store(v, Ordering::Release) }
 }
 
-/// The GPU waits for memory the CPU has not written yet: nothing would ever write it, since the
-/// work runs inside the submission.
+/// The GPU has waited 10 s for memory nothing wrote.
 fn stuck_acquire(what: &str, va: u64, want: u32, have: u32) -> ! {
     fatal(format!("{what} on {va:#x} waits for {want:#x}, memory holds {have:#x}"))
 }
@@ -850,17 +851,119 @@ impl mme::Engine for MacroEngine<'_> {
     }
 }
 
-/// Runs a submission's GPFIFO entries, with nvdrv's lock held. An entry: bits 2-39 the list's
-/// GPU address, 42-62 its length in words; a length of 0 is a control entry (no list).
+/// Holds nvdrv's GPU page table still (`gpu_maps_read`) while it lives.
+struct MapsRead;
+
+impl MapsRead {
+    fn new() -> MapsRead {
+        // SAFETY: nvdrv's lock; dropped below.
+        unsafe { gpu_maps_read(1) };
+        MapsRead
+    }
+}
+
+impl Drop for MapsRead {
+    fn drop(&mut self) {
+        // SAFETY: taken in new.
+        unsafe { gpu_maps_read(0) };
+    }
+}
+
+/// A submission waiting for the GPU thread: its GPFIFO entries and the syncpoint increments
+/// reached once its work is done.
+struct Job {
+    entries: Vec<u64>,
+    syncpt: u32,
+    inc: u32,
+}
+
+/// Submissions not yet run, oldest first, and how many were queued and run since boot.
+struct Queue {
+    jobs: std::collections::VecDeque<Job>,
+    queued: u64,
+    run: u64,
+}
+
+static QUEUE: Mutex<Queue> = Mutex::new(Queue { jobs: std::collections::VecDeque::new(), queued: 0, run: 0 });
+static QUEUE_MOVED: Condvar = Condvar::new();
+
+/// Submissions the guest may queue ahead of the GPU thread before a submission waits, like a
+/// full GPFIFO.
+const QUEUE_DEPTH: usize = 256;
+
+fn queue() -> std::sync::MutexGuard<'static, Queue> {
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Queues a submission for the GPU thread (see horizon.h). An entry: bits 2-39 the list's GPU
+/// address, 42-62 its length in words; a length of 0 is a control entry (no list).
 ///
 /// # Safety
 /// `entries` points to `n` entries.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gpu_submit(entries: *const u64, n: u32) {
+pub unsafe extern "C" fn gpu_queue(entries: *const u64, n: u32, syncpt: u32, inc: u32) {
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    THREAD.call_once(|| {
+        std::thread::Builder::new()
+            .name("gpu".into())
+            .spawn(gpu_thread)
+            .unwrap_or_else(|e| fatal(format!("the GPU thread: {e}")));
+    });
+    // SAFETY: the caller's entries.
+    let entries = unsafe { std::slice::from_raw_parts(entries, n as usize) }.to_vec();
+    let mut q = queue();
+    while q.jobs.len() >= QUEUE_DEPTH {
+        q = QUEUE_MOVED.wait(q).unwrap_or_else(|e| e.into_inner());
+    }
+    q.jobs.push_back(Job { entries, syncpt, inc });
+    q.queued += 1;
+    QUEUE_MOVED.notify_all();
+}
+
+/// How many submissions were queued since boot.
+#[unsafe(no_mangle)]
+pub extern "C" fn gpu_queued() -> u64 {
+    queue().queued
+}
+
+/// Waits until the GPU thread has run the first `n` submissions (their work is recorded for the
+/// host GPU, not necessarily done).
+#[unsafe(no_mangle)]
+pub extern "C" fn gpu_wait_run(n: u64) {
+    let mut q = queue();
+    while q.run < n {
+        q = QUEUE_MOVED.wait(q).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Runs submissions in order as they are queued, each with the GPU page table held still, and
+/// hands its syncpoint increments to the work it recorded.
+fn gpu_thread() {
+    loop {
+        let job = {
+            let mut q = queue();
+            while q.jobs.is_empty() {
+                q = QUEUE_MOVED.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+            q.jobs.pop_front().unwrap()
+        };
+        {
+            let _maps = MapsRead::new();
+            run_submission(&job.entries);
+        }
+        if job.inc != 0 {
+            complete(render::Done::Syncpt(job.syncpt, job.inc));
+        }
+        queue().run += 1;
+        QUEUE_MOVED.notify_all();
+    }
+}
+
+/// Runs a submission's GPFIFO entries.
+fn run_submission(entries: &[u64]) {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let s = guard.get_or_insert_with(State::new);
-    // SAFETY: the caller's entries.
-    for &e in unsafe { std::slice::from_raw_parts(entries, n as usize) } {
+    for &e in entries {
         let va = e & 0xff_ffff_fffc;
         let words = (e >> 42 & 0x1f_ffff) as usize;
         if s.trace != 0 {
@@ -869,7 +972,7 @@ pub unsafe extern "C" fn gpu_submit(entries: *const u64, n: u32) {
         if words == 0 {
             continue;
         }
-        // SAFETY: the list is mapped guest memory; the guest does not change a submitted list.
+        // SAFETY: the list is mapped guest memory; the guest does not change a submitted list before its fence.
         let list = unsafe { std::slice::from_raw_parts(translate(va, words as u64 * 4) as *const u32, words) };
         s.run_list(list);
     }

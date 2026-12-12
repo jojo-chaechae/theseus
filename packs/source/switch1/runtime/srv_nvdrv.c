@@ -270,9 +270,10 @@ static uint32_t ctrl_gpu_ioctl(uint32_t group, uint32_t nr, uint8_t *a, Buf out2
 // ---- syncpoints ------------------------------------------------------------------------------
 // A fence {syncpoint, value} is reached once the syncpoint's counter reaches the value. A
 // submission's increments are handed out at once (`syncpt_max`, what its fence names) and reached
-// when its work is done: at once, or once the host GPU finishes the work it waits for
-// (`gpu_syncpt_later`, which calls `nvdrv_syncpt_reach` from the GPU's completion thread). Video
-// engine submissions run at once and reach their increments when they return.
+// when its work is done: a GPU submission's once the GPU thread has run it and the host GPU has
+// finished the work it waits for (rt/src/gpu.rs calls `nvdrv_syncpt_reach`). Video engine
+// submissions run at once and reach their increments when they return. An asynchronous wait that
+// times out leaves an event slot armed (`armed`), signalled when its fence is reached.
 
 #define MAX_SYNCPOINTS 192
 static uint32_t syncpt[MAX_SYNCPOINTS];     // reached; read and written atomically
@@ -295,17 +296,39 @@ static int fence_reached(uint32_t id, uint32_t value) { return (int32_t)(syncpt_
 // Whether some submission will reach the fence: it names a value handed out.
 static int fence_known(uint32_t id, uint32_t value) { return (int32_t)(syncpt_max[id] - value) >= 0; }
 
+#define MAX_NV_EVENTS 64
+static KObj *nv_events[MAX_NV_EVENTS]; // registered event slots; with klock held
+
+// The fence each event slot waits for, with syncpt_lock held: armed by an asynchronous wait that
+// timed out, until it is reached or the wait is cleared.
+static struct {
+    int armed;
+    uint32_t id, value;
+} armed[MAX_NV_EVENTS];
+
+// Signals the armed slots whose fence is reached, with syncpt_lock held.
+static void armed_signal(void) {
+    for (int i = 0; i < MAX_NV_EVENTS; i++)
+        if (armed[i].armed && fence_reached(armed[i].id, armed[i].value)) {
+            armed[i].armed = 0;
+            pthread_mutex_lock(&klock);
+            if (nv_events[i]) event_signal(nv_events[i]);
+            pthread_mutex_unlock(&klock);
+        }
+}
+
 void nvdrv_syncpt_reach(uint32_t id, uint32_t inc) {
     pthread_mutex_lock(&syncpt_lock);
     __atomic_add_fetch(&syncpt[id], inc, __ATOMIC_RELEASE);
+    armed_signal();
     pthread_cond_broadcast(&syncpt_moved);
     pthread_mutex_unlock(&syncpt_lock);
 }
 
-// Hands out `inc` increments of syncpoint `id` for work just submitted; returns the fence value.
-static uint32_t syncpt_submit(uint32_t id, uint32_t inc, int gpu) {
+// Hands out `inc` increments of syncpoint `id` for work just done; returns the fence value.
+static uint32_t syncpt_submit(uint32_t id, uint32_t inc) {
     syncpt_max[id] += inc;
-    if (inc && !(gpu && gpu_syncpt_later(id, inc))) nvdrv_syncpt_reach(id, inc);
+    if (inc) nvdrv_syncpt_reach(id, inc);
     return syncpt_max[id];
 }
 
@@ -332,9 +355,6 @@ static int fence_wait(uint32_t id, uint32_t value, uint32_t ms) {
 
 // ---- nvhost-ctrl: syncpoint waits and their events --------------------------------------------
 
-#define MAX_NV_EVENTS 64
-static KObj *nv_events[MAX_NV_EVENTS]; // registered event slots
-
 static KObj *nv_event_slot(uint32_t slot) {
     pthread_mutex_lock(&klock);
     if (!nv_events[slot]) nv_events[slot] = event_new("nvdrv ctrl event");
@@ -352,18 +372,40 @@ static uint32_t ctrl_ioctl(uint32_t group, uint32_t nr, uint8_t *a) {
         return 0x30006;
     case 0x1c: // EventClearWait(slot)
         if ((w[0] & 0xffff) >= MAX_NV_EVENTS) return NV_BAD_PARAMETER;
+        pthread_mutex_lock(&syncpt_lock);
+        armed[w[0] & 0xffff].armed = 0;
+        pthread_mutex_unlock(&syncpt_lock);
         pthread_mutex_lock(&klock);
         if (nv_events[w[0] & 0xffff]) event_clear(nv_events[w[0] & 0xffff]);
         pthread_mutex_unlock(&klock);
         return NV_SUCCESS;
-    case 0x1d:   // EventWaitAsync {fence id, value, timeout, event value}
-    case 0x1e: { // EventWait
-        // The wait blocks: the asynchronous one too, whose event is then never needed.
+    case 0x1d:   // EventWait {fence id, value, timeout, event value}
+    case 0x1e: { // EventWaitAsync
+        // EventWait blocks until the fence is reached. EventWaitAsync waits up to its timeout,
+        // then arms a free registered slot (one this syncpoint used last, if it is free) and
+        // returns it in the event value: slot, syncpoint << 16, bit 28 (allocated).
         uint32_t id = w[0], value = w[1];
         if (id >= MAX_SYNCPOINTS) return NV_BAD_PARAMETER;
         if (value && !fence_known(id, value))
             rt_fatal("switch1: nvdrv: a wait on syncpoint %u for %u, which no submission reaches (at %u)", id, value, syncpt_max[id]);
-        if (value && !fence_wait(id, value, nr == 0x1d ? ~0u : w[2])) return NV_TIMEOUT;
+        if (value && !fence_wait(id, value, nr == 0x1d ? ~0u : w[2])) {
+            int slot = -1;
+            pthread_mutex_lock(&syncpt_lock);
+            pthread_mutex_lock(&klock);
+            for (int i = 0; i < 16; i++)
+                if (nv_events[i] && !armed[i].armed && (slot < 0 || armed[i].id == id)) slot = i;
+            if (slot >= 0) event_clear(nv_events[slot]);
+            pthread_mutex_unlock(&klock);
+            if (slot < 0) rt_fatal("switch1: nvdrv: an asynchronous wait on syncpoint %u with no free event slot", id);
+            armed[slot].armed = 1;
+            armed[slot].id = id;
+            armed[slot].value = value;
+            armed_signal(); // reached meanwhile
+            pthread_mutex_unlock(&syncpt_lock);
+            w[3] = (uint32_t)slot | id << 16 | 1u << 28;
+            memcpy(a + 12, &w[3], 4);
+            return NV_TIMEOUT;
+        }
         w[3] = syncpt_now(id);
         memcpy(a + 12, &w[3], 4);
         return NV_SUCCESS;
@@ -494,10 +536,29 @@ static void gmmu_map(uint64_t va, uint64_t cpu, uint64_t size) {
     ranges_insert(&as.gmmu, &as.ngmmu, &as.cgmmu, i, (GpuMap){va, cpu, size});
 }
 
+// The GPU page table (as.gmmu) changes only with nv_lock and maps_lock held for writing. The GPU
+// thread reads it with maps_lock held for reading (gpu_maps_read), nvdrv with nv_lock. Writers
+// come first, so a map waits for at most the submission being run.
+static pthread_rwlock_t maps_lock;
+static pthread_once_t maps_once = PTHREAD_ONCE_INIT;
+
+static void maps_init(void) {
+    pthread_rwlockattr_t a;
+    pthread_rwlockattr_init(&a);
+    pthread_rwlockattr_setkind_np(&a, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+    pthread_rwlock_init(&maps_lock, &a);
+}
+
+void gpu_maps_read(int lock) {
+    pthread_once(&maps_once, maps_init);
+    if (lock) pthread_rwlock_rdlock(&maps_lock);
+    else pthread_rwlock_unlock(&maps_lock);
+}
+
 // The mapping that holds va or comes after it. Draws look up a few hundred mappings many times
-// each, so a small table indexed by 64 KiB block remembers the last mapping found there. A stale
-// entry fails the bounds check (with nv_lock held, as every caller has it).
-static int gmmu_recent[256];
+// each, so a small table per thread, indexed by 64 KiB block, remembers the last mapping found
+// there. A stale entry fails the bounds check.
+static _Thread_local int gmmu_recent[256];
 static int gmmu_find(uint64_t va) {
     int *slot = &gmmu_recent[(va >> 16) & 255], l = *slot;
     if (l < as.ngmmu && as.gmmu[l].va <= va && va < as.gmmu[l].va + as.gmmu[l].size) return l;
@@ -665,8 +726,8 @@ static uint32_t as_ioctl(uint32_t group, uint32_t nr, uint8_t *a, uint32_t size,
 }
 
 // ---- nvhost-gpu: command channels ------------------------------------------------------------
-// A submission's command lists are decoded at once (rt/src/gpu.rs); its fence is reached when the
-// work it waits for is done (`syncpt_submit`).
+// A submission is queued for the GPU thread (rt/src/gpu.rs), which runs its command lists after
+// the ioctl returns; its fence is reached when that work is done.
 
 typedef struct {
     uint32_t syncpt;
@@ -709,9 +770,10 @@ static uint32_t gpu_ioctl(int fd, uint32_t group, uint32_t nr, uint8_t *a, Buf i
             const uint64_t *e = nr == 0x1b ? (const uint64_t *)in2.addr : (const uint64_t *)(a + 0x18);
             uint64_t avail = nr == 0x1b ? in2.size : 0x10000 - 0x18;
             if ((uint64_t)n * 8 > avail) rt_fatal("switch1: nvdrv: a submission of %u entries with room for %llu", n, (unsigned long long)(avail / 8));
-            gpu_submit(e, n);
             uint32_t inc = (flags & 2 ? 2 : 0) + (flags & 0x100 ? w[5] : 0);
-            uint32_t f[3] = {0, ch->syncpt, syncpt_submit(ch->syncpt, inc, 1)};
+            syncpt_max[ch->syncpt] += inc;
+            gpu_queue(e, n, ch->syncpt, inc);
+            uint32_t f[3] = {0, ch->syncpt, syncpt_max[ch->syncpt]};
             memcpy(a + 12, f, 12);
             return NV_SUCCESS;
         }
@@ -769,7 +831,7 @@ static uint32_t host1x_ioctl(int fd, uint32_t group, uint32_t nr, uint8_t *a, ui
             uint32_t inc[2];
             memcpy(inc, a + at + i * 20, 8);
             if (inc[0] >= MAX_SYNCPOINTS) return NV_BAD_VALUE;
-            uint32_t v = syncpt_submit(inc[0], inc[1], 0);
+            uint32_t v = syncpt_submit(inc[0], inc[1]);
             memcpy(a + fences + i * 4, &v, 4);
         }
         return NV_SUCCESS;
@@ -838,7 +900,12 @@ static uint32_t ioctl(int fd, uint32_t code, Buf in, Buf out, Buf in2, Buf out2)
     case DEV_NVMAP: if (group == 0x01) rc = nvmap_ioctl(nr, arg); break;
     case DEV_CTRL: rc = ctrl_ioctl(group, nr, arg); break;
     case DEV_CTRL_GPU: rc = ctrl_gpu_ioctl(group, nr, arg, out2); break;
-    case DEV_AS_GPU: rc = as_ioctl(group, nr, arg, (uint32_t)in_size, out2); break;
+    case DEV_AS_GPU:
+        pthread_once(&maps_once, maps_init);
+        pthread_rwlock_wrlock(&maps_lock);
+        rc = as_ioctl(group, nr, arg, (uint32_t)in_size, out2);
+        pthread_rwlock_unlock(&maps_lock);
+        break;
     case DEV_GPU: rc = gpu_ioctl(fd, group, nr, arg, in2); break;
     case DEV_NVDEC:
     case DEV_VIC: rc = host1x_ioctl(fd, group, nr, arg, (uint32_t)in_size); break;

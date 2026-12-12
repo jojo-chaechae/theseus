@@ -4,6 +4,14 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: GPU submissions run on a GPU thread of their own. The guest's submit ioctl queues
+  the entries and returns instead of decoding and rendering them before it does (about 21 ms a
+  frame the guest's render thread waited). Fences are reached once the GPU thread has run the
+  work; an asynchronous syncpoint wait that times out now arms an event slot that fires when the
+  fence is reached; vi shows a queued buffer once the submissions before it have run. The
+  reference game's walk stays at about 76 fps: the GPU thread is now about 89% busy and is the
+  limit.
+
 - `switch1`: a draw whose bindings match the last draw with the same descriptor layout in the
   same submission reuses that draw's descriptor set and skips the rebind. About 60% of
   descriptor writes were repeats; the reference game's draw time goes from about 8.2 to about

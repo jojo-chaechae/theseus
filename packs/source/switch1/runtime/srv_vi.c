@@ -3,7 +3,9 @@
 // thread ticks at 60 Hz (or, when a game pack asks for it, at the host display's refresh rate;
 // see vi_follow_host_refresh): it signals the vsync events and takes the oldest queued buffer of each
 // layer as the one on screen, releasing the one before, and hands it to the display (rt/). Only
-// one layer's frames can be shown. The fence a title queues a buffer with is not waited on. A
+// one layer's frames can be shown. A queued buffer is shown once the GPU thread has run the
+// submissions queued before it (its rendering is then recorded for the host GPU, ahead of the
+// display's copy); the fence a title queues it with is not waited on. A
 // shown buffer is released as soon as the display has copied it, not at the next frame.
 #define _GNU_SOURCE // nanosleep
 #include "horizon.h"
@@ -35,6 +37,7 @@ typedef struct {
         uint64_t frame;
         int32_t crop[4]; // left, top, right, bottom as queued; all zero for the whole buffer
         uint32_t transform; // the buffer transform as queued (2: shown upside down)
+        uint64_t gpu_queued; // GPU submissions queued before it (gpu_queued)
     } slots[SLOTS];
     int queue[SLOTS], nqueue; // queued slots, oldest first
     uint64_t frames;
@@ -113,6 +116,7 @@ static void *display_thread(void *arg) {
         uint8_t frame[GRAPHIC_BUFFER];
         int32_t crop[4];
         uint32_t transform = 0;
+        uint64_t gpu_seq = 0;
         int have_frame = 0, shown_slot = -1;
         Layer *shown_on = NULL;
         next.tv_nsec += tick_ns();
@@ -133,12 +137,14 @@ static void *display_thread(void *arg) {
             memcpy(frame, l->slots[l->queue[0]].buffer, GRAPHIC_BUFFER);
             memcpy(crop, l->slots[l->queue[0]].crop, sizeof crop);
             transform = l->slots[l->queue[0]].transform;
+            gpu_seq = l->slots[l->queue[0]].gpu_queued;
             have_frame = 1;
             shown_slot = l->queue[0], shown_on = l;
             memmove(l->queue, l->queue + 1, (size_t)--l->nqueue * sizeof l->queue[0]);
         }
         pthread_mutex_unlock(&vi.lock);
         if (have_frame) {
+            gpu_wait_run(gpu_seq);
             show(frame, crop, transform);
             // The frame was copied out of the buffer: the producer may render into it again.
             pthread_mutex_lock(&vi.lock);
@@ -307,6 +313,7 @@ static int32_t transact(Layer *l, uint32_t code, In *in, Out *o) {
         memcpy(&l->slots[s].transform, input + 32, sizeof l->slots[s].transform);
         l->slots[s].state = SLOT_QUEUED;
         l->slots[s].frame = ++l->frames;
+        l->slots[s].gpu_queued = gpu_queued();
         __atomic_add_fetch(&queued_frames, 1, __ATOMIC_RELAXED);
         l->queue[l->nqueue++] = (int)s;
         queue_output(o, l);

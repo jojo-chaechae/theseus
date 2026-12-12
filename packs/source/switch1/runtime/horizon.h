@@ -255,14 +255,18 @@ uint64_t vi_frames(void);
 // (signals vsync, shows a frame) at the host display's refresh rate from now on, not 60 Hz.
 void vi_follow_host_refresh(void);
 
-// The GPU (rt/src/gpu.rs): runs a submission's GPFIFO entries, with nvdrv's lock held. gpu_translate
-// (srv_nvdrv.c) is the guest memory behind a GPU address range; an unmapped one stops the program.
-// gpu_mapped is how much of a range, up to size, one mapping holds from va (0: va is unmapped).
-void gpu_submit(const uint64_t *entries, uint32_t n);
-// After gpu_submit: whether the GPU takes `inc` increments of syncpoint `id` for itself, to
-// reach once the work they follow is done (nvdrv_syncpt_reach, from another thread); otherwise
-// they are reached now.
-int gpu_syncpt_later(uint32_t id, uint32_t inc);
+// The GPU (rt/src/gpu.rs): gpu_queue copies a submission's GPFIFO entries and returns; the GPU
+// thread runs submissions in order and reaches `inc` increments of syncpoint `id`
+// (nvdrv_syncpt_reach) once the work of this one is done. gpu_queued counts the submissions
+// queued since boot; gpu_wait_run waits until the first n have run (their work is recorded for
+// the host GPU). gpu_translate (srv_nvdrv.c) is the guest memory behind a GPU address range; an
+// unmapped one stops the program. gpu_mapped is how much of a range, up to size, one mapping
+// holds from va (0: va is unmapped). Both are called with the page table held still:
+// gpu_maps_read(1) takes it for reading, gpu_maps_read(0) lets it go.
+void gpu_queue(const uint64_t *entries, uint32_t n, uint32_t syncpt, uint32_t inc);
+uint64_t gpu_queued(void);
+void gpu_wait_run(uint64_t n);
+void gpu_maps_read(int lock);
 void nvdrv_syncpt_reach(uint32_t id, uint32_t inc);
 void *gpu_translate(uint64_t va, uint64_t size);
 // (horizon.c) Copies a live normal region under the mapping lock, returning 0 if not copied.
