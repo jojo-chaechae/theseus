@@ -4,6 +4,8 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` keeps recently used render targets and transfer buffers available for reuse when
+  the pools fill up.
 - `switch1` reuses the transfer buffer for depth comparisons on color textures and skips the
   copy when the source is unchanged.
 - `switch1` samples an R16 or R32F texture with depth comparison through a D16 or D32F copy of it.

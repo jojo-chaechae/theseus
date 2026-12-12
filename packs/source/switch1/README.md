@@ -262,3 +262,11 @@ after the change, including a moving shadow and a surface in shadow. Check that 
 updates and light stays behind the occluder. In a Vulkan call trace, repeated samples of the
 same version should issue no further image-to-buffer copies. Updating one layer should issue
 a fresh copy using the same buffer, with no new allocation.
+
+### Resource pool regression check
+
+Replay a loading sequence that fills the spare image and buffer pools, followed by repeated
+frames using different target dimensions and upload sizes. Trace Vulkan allocations after the
+frames repeat. A working set that fits in the pools should stop allocating target images and
+transfer buffers once the submissions using them have completed. Compare screenshots across
+the transition to check that recycled images are initialized for their new targets.

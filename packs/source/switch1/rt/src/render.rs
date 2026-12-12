@@ -193,13 +193,22 @@ macro_rules! env_flag {
     }};
 }
 
-const POOL: usize = 48;
+const BUFFER_POOL: usize = 48;
+const IMAGE_POOL: usize = 96;
+
+/// Keep the most recently returned resources. Otherwise unused sizes from loading can
+/// occupy the whole pool and every resource returned during gameplay gets dropped.
+fn trim_pool<T>(pool: &mut Vec<T>, limit: usize) {
+    if pool.len() > limit {
+        pool.drain(..pool.len() - limit);
+    }
+}
 
 /// A staging (or readback) buffer of at least `need` bytes: a pooled one, or a new one rounded up
 /// to a power of two so that it fits similar later requests.
 fn pooled(pool: &mut Vec<Buffer>, gpu: &Arc<Gpu>, need: u64, readback: bool) -> Buffer {
     if let Some(i) = pool.iter().position(|b| b.size >= need && b.size <= need.max(1 << 16) * 2) {
-        return pool.swap_remove(i);
+        return pool.remove(i);
     }
     let size = need.next_power_of_two().max(1 << 16);
     let b = if readback {
@@ -554,9 +563,9 @@ impl Renderer {
             unsafe {
                 s.keep.clear();
                 self.stage_pool.append(&mut s.stage);
-                self.stage_pool.truncate(POOL);
+                trim_pool(&mut self.stage_pool, BUFFER_POOL);
                 self.spare.append(&mut s.dead);
-                self.spare.truncate(POOL);
+                trim_pool(&mut self.spare, IMAGE_POOL);
                 s.images.clear();
                 s.cursor = (0, 0);
                 for &p in &s.pools {
@@ -590,9 +599,8 @@ impl Renderer {
         for mut p in now {
             let rows = p.surface.width as usize * p.surface.bpp() as usize * p.surface.height as usize;
             p.surface.write(&p.buf.bytes()[..rows], Self::mem(p.host, p.size));
-            if self.read_pool.len() < POOL {
-                self.read_pool.push(p.buf);
-            }
+            self.read_pool.push(p.buf);
+            trim_pool(&mut self.read_pool, BUFFER_POOL);
         }
     }
 
@@ -635,9 +643,8 @@ impl Renderer {
             if changed {
                 self.written(w.host, len);
             }
-            if self.read_pool.len() < POOL {
-                self.read_pool.push(back);
-            }
+            self.read_pool.push(back);
+            trim_pool(&mut self.read_pool, BUFFER_POOL);
         }
     }
 
@@ -797,7 +804,7 @@ impl Renderer {
             vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
         let spare = |pool: &mut Vec<Image>, f: vk::Format, a: vk::ImageAspectFlags| {
             let i = pool.iter().position(|i| (i.format, i.aspect, i.width, i.height) == (f, a, s.width, s.height))?;
-            Some(pool.swap_remove(i))
+            Some(pool.remove(i))
         };
         let image = if s.depth {
             let (formats, _, aspect) = depth_format(s.format).unwrap();
@@ -947,9 +954,8 @@ impl Renderer {
             let rows = t.surface.width as usize * t.surface.bpp() as usize * t.surface.height as usize;
             t.surface.write(&buf.bytes()[..rows], Self::mem(t.host, t.size));
             t.newer = false;
-            if self.read_pool.len() < POOL {
-                self.read_pool.push(buf);
-            }
+            self.read_pool.push(buf);
+            trim_pool(&mut self.read_pool, BUFFER_POOL);
         }
     }
 
