@@ -61,6 +61,10 @@ int rt_image_segment(int i, uint64_t *vaddr, uint64_t *memsz, uint32_t *flags);
 extern const uint8_t theseus_platform_config[];
 extern const uint64_t theseus_platform_config_size;
 
+// A game pack setting: THESEUS_SET_<NAME> (name upper-cased) when set, else the pack's default.
+// Stops the program when the value is not one the pack allows or the pack has no such setting.
+const char *th_game_setting(const char *name);
+
 // Guest threads. Each runs on its own host thread with its own copy of the context.
 // rt_thread_spawn starts one at init->pc (through rt_lookup, so code the build did not find is
 // interpreted); `data` is the pack's per-thread state, returned by rt_thread_data on that thread

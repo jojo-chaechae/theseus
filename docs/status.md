@@ -91,6 +91,10 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   render, as do the file select and difficulty screens, and the name entry (a software keyboard
   applet that answers at once); frames are shown with the buffer transform the title queues
   (flip vertically). Its compute dispatches are missing.
+- Game packs, format v0 ([gamepack.rs](../crates/cli/src/gamepack.rs)): `packs/game/<name>/game.pack`
+  names the title, the builds it supports by module build ID, native entry hooks
+  (`<module>+<offset>` to a C function in the pack's `src/`) and settings
+  (`THESEUS_SET_<NAME>`, `th_game_setting`). A title with a pack builds only from a listed build.
 - Function discovery: entry, symbols, call targets to a fixed point; branches to other function
   starts are tail calls, fall-through into another function is a tail call.
 - Jump tables: a forward dataflow over each function's discovered code evaluates `br` targets for

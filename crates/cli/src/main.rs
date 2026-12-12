@@ -1,5 +1,7 @@
 //! `theseus`: the builder's command line.
 
+mod gamepack;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -108,6 +110,8 @@ struct Guest {
     /// The source platform pack whose runtime half the build links, and its settings.
     pack: &'static str,
     config: Vec<u8>,
+    /// The title's program ID and code modules, when it has them (for its game pack).
+    title: Option<(u64, Vec<gamepack::Module>)>,
 }
 
 fn load(a: &Args) -> Result<(PathBuf, image::Image), String> {
@@ -118,16 +122,22 @@ fn load(a: &Args) -> Result<(PathBuf, image::Image), String> {
 fn load_guest(a: &Args) -> Result<Guest, String> {
     let p = a.positional.first().ok_or("no image given")?;
     let path = std::fs::canonicalize(p).map_err(|e| format!("{p}: {e}"))?;
-    let (img, run, pack, config) = if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("nsp")) {
+    let (img, run, pack, config, title) = if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("nsp")) {
         let t = load_switch1(a, &path)?;
-        (t.image(), Some(t.runtime_image()), "switch1", t.platform_config().map_err(|e| e.to_string())?)
+        let modules = t
+            .modules
+            .iter()
+            .map(|(base, m)| gamepack::Module { name: m.name.clone(), base: *base, build_id: m.build_id.to_vec() })
+            .collect();
+        let config = t.platform_config().map_err(|e| e.to_string())?;
+        (t.image(), Some(t.runtime_image()), "switch1", config, Some((t.program_id, modules)))
     } else {
-        (image::Image::load(&path).map_err(|e| e.to_string())?, None, "a64-linux-test", Vec::new())
+        (image::Image::load(&path).map_err(|e| e.to_string())?, None, "a64-linux-test", Vec::new(), None)
     };
     if img.machine != image::EM_AARCH64 {
         return Err(format!("{}: only AArch64 images are supported so far", path.display()));
     }
-    Ok(Guest { path, img, run, pack, config })
+    Ok(Guest { path, img, run, pack, config, title })
 }
 
 /// A Switch title from its NSP (and an update NSP), with the console keys.
@@ -394,6 +404,7 @@ fn lift(args: &[String]) -> Result<(), String> {
             miss_log: String::new(),
             sync: sync_policy(&a),
             platform_config: Vec::new(),
+            hooks: Default::default(),
         };
         llvm::emit_module(&funcs, &meta)
     };
@@ -483,7 +494,14 @@ fn c_sources(dir: &Path) -> Result<Vec<PathBuf>, String> {
 
 fn build(args: &[String]) -> Result<(), String> {
     let a = Args::parse(args, &["-o", "--work", "--cc", "--opt", "--roots", "--firmware", LOAD_OPTS[0], LOAD_OPTS[1]]);
-    let Guest { path, img, run, pack, config } = load_guest(&a)?;
+    let Guest { path, img, run, pack, config, title } = load_guest(&a)?;
+    let game = match &title {
+        Some((program, modules)) => gamepack::select(&gamepack::packs_dir(), *program, modules)?,
+        None => None,
+    };
+    if let Some(g) = &game {
+        eprintln!("theseus: game pack {} for build {}", g.dir.display(), g.build);
+    }
     let out = PathBuf::from(a.value("-o").ok_or("build needs -o <exe>")?);
     let work = match a.value("--work") {
         Some(w) => PathBuf::from(w),
@@ -491,7 +509,10 @@ fn build(args: &[String]) -> Result<(), String> {
     };
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
 
-    let extra = roots(&a)?;
+    let mut extra = roots(&a)?;
+    if let Some(g) = &game {
+        extra.extend(g.hooks.keys());
+    }
     let interp_only = a.flag("--interp-only");
     let funcs = if interp_only {
         Vec::new()
@@ -524,7 +545,13 @@ fn build(args: &[String]) -> Result<(), String> {
         miss_log: format!("{}.misses", out_abs.display()),
         sync: sync_policy(&a),
         platform_config: config,
+        hooks: game.as_ref().map(|g| g.hooks.clone()).unwrap_or_default(),
     };
+    for (addr, f) in &meta.hooks {
+        if interp_only || !funcs.iter().any(|x| x.addr == *addr) {
+            return Err(format!("game pack hook {f}: no lifted function at {addr:#x}"));
+        }
+    }
     let objs = compile_lifted(&a, &funcs, &meta, &work)?;
 
     let rt = runtime_dir();
@@ -533,6 +560,14 @@ fn build(args: &[String]) -> Result<(), String> {
     cmd.arg("-I").arg(rt.join("include")).args(&objs);
     cmd.args(c_sources(&rt)?);
     cmd.args(c_sources(&plat)?);
+    let settings = work.join("game_settings.c");
+    let text = game.as_ref().map_or_else(gamepack::no_settings_c, |g| g.settings_c());
+    std::fs::write(&settings, text).map_err(|e| format!("{}: {e}", settings.display()))?;
+    cmd.arg(&settings);
+    if let Some(g) = &game {
+        // A game pack's C sees its source platform pack's runtime headers.
+        cmd.arg("-I").arg(&plat).args(g.sources()?);
+    }
     let (lib, libs) = rtlib(pack)?;
     cmd.arg(lib).args(libs);
     // What the Rust standard library in the runtime library needs (rustc --print native-static-libs).

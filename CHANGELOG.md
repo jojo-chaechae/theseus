@@ -4,6 +4,11 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- Game packs, format v0: `packs/game/<name>/game.pack` names a title, the builds it supports by
+  module build ID, native C hooks called on entry to guest functions, and settings
+  (`THESEUS_SET_<NAME>`). The builder links the pack for a title it names and refuses builds it does
+  not list.
+
 - `theseus dump <image> -o <dir>` writes each loaded segment and the symbol list, for reading a
   title's code with other tools.
 

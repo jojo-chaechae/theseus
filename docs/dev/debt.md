@@ -344,6 +344,14 @@ AnyPS5's `TechnicalDebt.md`.
   `build` runs discovery a third time for the unsupported-instruction count. [builder] [perf]
 - ELF64 AArch64 images and Switch NSPs (by file extension) are read; the source platform pack is chosen implicitly
   ([main.rs](../../crates/cli/src/main.rs)). [builder]
+- Game packs (format v0, [gamepack.rs](../../crates/cli/src/gamepack.rs)) have build-ID keyed
+  entry hooks and settings only: no GIR edits, function replacement, recovered types, asset rules
+  or capability requirements. Settings are read from `THESEUS_SET_<NAME>`, with no menu. Packs are
+  found through `CARGO_MANIFEST_DIR` (`THESEUS_GAME_PACKS` overrides). [builder]
+- A game pack hook runs on entry to its lifted function: the builder refuses a hook on an address
+  it did not lift, but code that reaches the address without entering that function (falling
+  through into it, or a branch from inside another function's body) skips the hook
+  ([lib.rs](../../crates/llvm/src/lib.rs)). [correctness]
 
 ## Tests and CI
 
