@@ -297,7 +297,7 @@ AnyPS5's `TechnicalDebt.md`.
   segments use the general loop. [perf]
 - Uploads crossing guest regions or finding the memory map locked still call `mincore`
   to check the host pages. [perf]
-- Draws reuse scratch space but still decode the vertex layout and hash the pipeline key
+- Draws reuse scratch space but still decode the vertex layout and hash the pipeline key with the standard hasher
   even when none of those registers changed. [perf]
 - Index uploads still scan every index for the vertex range on each draw. Quads and 8-bit
   indices use the general conversion loop. [perf]

@@ -78,6 +78,7 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   with pending target and compute writes to avoid scanning unrelated writes.
   Uploads within one live normal region use the guest memory map. Other ranges still use
   host page checks to account for pages retained by the GPU.
+  Renderer maps hash addresses and headers with multiplication and rotation.
   The renderer rebuilds vertex and pipeline state in reusable arrays.
   Each slot reuses its descriptor sets. A Vulkan update template per shader selects the
   bindings to rewrite from fixed-size arrays. Global memory reads (LDG) go through storage

@@ -26,7 +26,56 @@ use crate::gpu::fatal;
 use crate::perf;
 use crate::pipeline::{self, Key, Pipelines};
 use crate::textures;
-use std::collections::HashMap;
+use std::collections::HashMap as StdMap;
+
+/// The renderer's maps, keyed by addresses and texture headers: hashed with a multiply and
+/// rotate (as rustc's FxHasher) instead of SipHash, which took a few percent of the render thread.
+type HashMap<K, V> = StdMap<K, V, std::hash::BuildHasherDefault<Fx>>;
+type HashSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<Fx>>;
+
+#[derive(Default)]
+struct Fx(u64);
+
+impl Fx {
+    #[inline]
+    fn add(&mut self, x: u64) {
+        self.0 = (self.0 ^ x).wrapping_mul(0xf135_7aea_2e62_a9c5);
+    }
+}
+
+impl std::hash::Hasher for Fx {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut c = bytes.chunks_exact(8);
+        for w in &mut c {
+            self.add(u64::from_le_bytes(w.try_into().unwrap()));
+        }
+        let r = c.remainder();
+        if !r.is_empty() {
+            let mut w = [0u8; 8];
+            w[..r.len()].copy_from_slice(r);
+            self.add(u64::from_le_bytes(w));
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, x: u32) {
+        self.add(x as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, x: u64) {
+        self.add(x);
+    }
+    #[inline]
+    fn write_usize(&mut self, x: usize) {
+        self.add(x as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        // The low bits of a product depend only on the low bits of its factors (addresses are
+        // page aligned); the table indexes with them.
+        self.0.rotate_left(26)
+    }
+}
 use std::sync::Arc;
 use switch1_gpu::shader::{self, AttribType, Options, Shader, Stage};
 use switch1_gpu::surface;
@@ -539,14 +588,14 @@ pub struct Renderer {
     /// Programs by address.
     programs: HashMap<u64, Vec<usize>>,
     /// Programs that did not translate, with THESEUS_SKIP_BAD_SHADERS set.
-    bad_programs: std::collections::HashSet<u64>,
+    bad_programs: HashSet<u64>,
     /// Guest memory copied into the stream this submission, by host address and size.
     uploads: std::collections::BTreeMap<(usize, usize), (vk::Buffer, u64)>,
     /// The longest upload in `uploads`, to bound a search of it by address.
     upload_longest: usize,
     /// The 64 KiB pages of host memory some texture covers: a write elsewhere needs no scan of
     /// the textures.
-    texture_pages: std::collections::HashSet<usize>,
+    texture_pages: HashSet<usize>,
     pass: Option<Pass>,
     /// Zeros, for attributes that read no vertex buffer.
     zero: Buffer,
@@ -660,9 +709,9 @@ impl Renderer {
             slots,
             current: 0,
             recording: false,
-            targets: HashMap::new(),
+            targets: HashMap::default(),
             shaders: vec![],
-            programs: HashMap::new(),
+            programs: HashMap::default(),
             bad_programs: Default::default(),
             uploads: Default::default(),
             upload_longest: 0,
@@ -671,16 +720,16 @@ impl Renderer {
             zero,
             samples: vec![None; 4096].into_boxed_slice(),
             texture_writes: 0,
-            textures: HashMap::new(),
-            parts: HashMap::new(),
-            compare_copies: HashMap::new(),
+            textures: HashMap::default(),
+            parts: HashMap::default(),
+            compare_copies: HashMap::default(),
             stage_pool: vec![],
             read_pool: vec![],
             write_pages: WritePages(Box::new([0; 1024])),
             pending: vec![],
             writebacks: vec![],
             spare: vec![],
-            samplers: HashMap::new(),
+            samplers: HashMap::default(),
             epoch: 1,
             hazards: 0,
             draws: 0,
@@ -1685,7 +1734,7 @@ impl Renderer {
         // program's address checks never select. A program that writes gets copies of its own,
         // whose changes are written to guest memory once it is done.
         let writes = self.shaders[i].shader.writes;
-        let mut own: HashMap<(usize, usize), (vk::Buffer, u64)> = HashMap::new();
+        let mut own: HashMap<(usize, usize), (vk::Buffer, u64)> = HashMap::default();
         for j in 0..self.shaders[i].shader.storage.len() {
             let off = self.shaders[i].shader.storage[j];
             let (buffer, offset, range) = match Self::storage_range(cbufs[0].0, off) {
@@ -2151,7 +2200,7 @@ impl Renderer {
                     checked: 0,
                     direct: None,
                     stable: 0,
-                    copied: HashMap::new(),
+                    copied: HashMap::default(),
                 },
             );
         }
