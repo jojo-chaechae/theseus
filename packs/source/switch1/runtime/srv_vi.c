@@ -3,7 +3,8 @@
 // thread ticks at 60 Hz (or, when a game pack asks for it, at the host display's refresh rate;
 // see vi_follow_host_refresh): it signals the vsync events and takes the oldest queued buffer of each
 // layer as the one on screen, releasing the one before, and hands it to the display (rt/). Only
-// one layer's frames can be shown. The fence a title queues a buffer with is not waited on.
+// one layer's frames can be shown. The fence a title queues a buffer with is not waited on. A
+// shown buffer is released as soon as the display has copied it, not at the next frame.
 #define _GNU_SOURCE // nanosleep
 #include "horizon.h"
 
@@ -112,7 +113,8 @@ static void *display_thread(void *arg) {
         uint8_t frame[GRAPHIC_BUFFER];
         int32_t crop[4];
         uint32_t transform = 0;
-        int have_frame = 0;
+        int have_frame = 0, shown_slot = -1;
+        Layer *shown_on = NULL;
         next.tv_nsec += tick_ns();
         if (next.tv_nsec >= 1000000000) {
             next.tv_nsec -= 1000000000;
@@ -132,11 +134,17 @@ static void *display_thread(void *arg) {
             memcpy(crop, l->slots[l->queue[0]].crop, sizeof crop);
             transform = l->slots[l->queue[0]].transform;
             have_frame = 1;
+            shown_slot = l->queue[0], shown_on = l;
             memmove(l->queue, l->queue + 1, (size_t)--l->nqueue * sizeof l->queue[0]);
         }
         pthread_mutex_unlock(&vi.lock);
-        if (have_frame) show(frame, crop, transform);
-        else switch1_display_poll();
+        if (have_frame) {
+            show(frame, crop, transform);
+            // The frame was copied out of the buffer: the producer may render into it again.
+            pthread_mutex_lock(&vi.lock);
+            if (shown_on->used && shown_on->slots[shown_slot].state == SLOT_SHOWN) release_slot(shown_on, shown_slot);
+            pthread_mutex_unlock(&vi.lock);
+        } else switch1_display_poll();
         pthread_mutex_lock(&klock);
         if (vi.vsync) event_signal(vi.vsync);
         pthread_mutex_unlock(&klock);

@@ -4,6 +4,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: vi releases a shown buffer once the display has copied it, instead of at the
+  next frame, so a double-buffered title can render the next frame while this one is shown.
+  The reference game's walk goes from about 44 to about 54 fps.
+
 - `switch1`: texture checks hash guest memory only after a kernel write watch saw a write
   to it. In the reference game's walk, hashes drop from about 2,200 to about 5 per second.
   `THESEUS_NO_WRITE_WATCH=1` turns it off.
