@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: macro calls collect their parameters in one reused buffer instead of a new one
+  each (about 3% of the render thread in allocation).
+
 - `switch1`: the range of an index buffer read in place is found with AVX2 when the CPU has
   it. The reference game's walk goes from about 60 to about 62 fps.
 

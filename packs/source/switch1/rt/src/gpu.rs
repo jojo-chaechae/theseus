@@ -158,8 +158,9 @@ struct State {
     upload_left: u32,
     upload_sub: usize,
     mme: Arc<Mme>,
-    /// A macro call collecting its parameters: the macro, its subchannel and the parameters.
-    call: Option<(usize, usize, Vec<u32>)>,
+    /// A macro call collecting its parameters: the macro and its subchannel; the parameters.
+    call: Option<(usize, usize)>,
+    params: Vec<u32>,
     draw: DrawState,
     dump: Option<std::path::PathBuf>,
     dumped: std::collections::HashSet<u64>,
@@ -262,6 +263,7 @@ impl State {
             upload_sub: 0,
             mme: Arc::default(),
             call: None,
+            params: Vec::new(),
             draw: DrawState::default(),
             dump: std::env::var_os("THESEUS_DUMP_SHADERS").map(std::path::PathBuf::from),
             dumped: Default::default(),
@@ -702,16 +704,22 @@ impl State {
     /// list's method header that carried the last parameter ends.
     fn macro_method(&mut self, sub: usize, m: u32, v: u32, last: bool) {
         let index = ((m - MACRO_METHODS) / 2) as usize;
-        match &mut self.call {
-            None if m & 1 == 0 => self.call = Some((index, sub, vec![v])),
-            Some((_, s, params)) if *s == sub => params.push(v),
+        match self.call {
+            None if m & 1 == 0 => {
+                self.call = Some((index, sub));
+                self.params.clear();
+                self.params.push(v);
+            }
+            Some((_, s)) if s == sub => self.params.push(v),
             _ => fatal(format!("macro method {m:#x} without a call in progress")),
         }
         if last {
-            let (index, sub, params) = self.call.take().unwrap();
+            let (index, sub) = self.call.take().unwrap();
             // A shared handle: a macro that loads code changes a copy, not the running one.
             let mme = Arc::clone(&self.mme);
+            let params = std::mem::take(&mut self.params);
             let r = mme.run(index, &params, &mut MacroEngine { s: self, sub });
+            self.params = params;
             if let Err(e) = r {
                 fatal(e);
             }
