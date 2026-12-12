@@ -899,6 +899,7 @@ impl Renderer {
             self.write_pages.0.fill(0);
         }
         for mut p in now {
+            perf::add(&perf::WRITEBACKS, 1);
             let rows = p.surface.width as usize * p.surface.bpp() as usize * p.surface.height as usize;
             p.surface.write(&p.buf.bytes()[..rows], Self::mem(p.host, p.size));
             // A texture read before over memory a draw could not need yet is read again.
@@ -965,7 +966,16 @@ impl Renderer {
             let wait = self.pending.iter().any(|p| p.host < host + size && host < p.host + p.size);
             let wb = self.writebacks.iter().any(|w| w.host < host + size && host < w.host + w.before.len());
             if wait || wb {
-                eprintln!("[settle] {} pending {wait} writeback {wb} size {size:#x}", std::panic::Location::caller());
+                eprintln!(
+                    "[settle] {} pending {wait} writeback {wb} size {size:#x} at {host:#x}",
+                    std::panic::Location::caller()
+                );
+                for p in self.pending.iter().filter(|p| p.host < host + size && host < p.host + p.size) {
+                    eprintln!(
+                        "[settle]   pending {}x{} fmt {:#x} at {:#x} size {:#x} slot {} current {}",
+                        p.surface.width, p.surface.height, p.surface.format, p.host, p.size, p.slot, self.current
+                    );
+                }
             }
         }
         if self.pending.iter().any(|p| p.host < host + size && host < p.host + p.size) {
@@ -1260,7 +1270,47 @@ impl Renderer {
         self.target_ranges.splice(start..start + replaced, [(host, host + size)]);
         self.hazard(lo, hi);
         self.targets.insert(host, Target { surface: s, host, size, image, newer, version: write_count() });
+        if newer {
+            self.drop_covered(host, size);
+        }
         self.targets.get_mut(&host).unwrap()
+    }
+
+    /// Drops the pending writebacks over `size` bytes at `host` whose memory lies entirely under
+    /// targets holding what the GPU wrote: those write their own contents back before anything
+    /// reads that memory (`flush`, `texture`, and their own writeback when dropped), so what the
+    /// pending writeback would write is dead. The game cycles transient targets of many shapes
+    /// through the same memory every frame; without this each is written back.
+    fn drop_covered(&mut self, host: usize, size: usize) {
+        if !self.pending.iter().any(|p| p.host < host + size && host < p.host + p.size) {
+            return;
+        }
+        let (ranges, targets) = (&self.target_ranges, &self.targets);
+        // Whether newer targets cover all of [lo, hi); the ranges are disjoint and sorted.
+        let covered = |lo: usize, hi: usize| {
+            let mut reach = lo;
+            for &(a, b) in overlaps(ranges, lo, hi - lo) {
+                if a > reach || !targets[&a].newer {
+                    return false;
+                }
+                reach = b;
+            }
+            reach >= hi
+        };
+        let mut k = 0;
+        while k < self.pending.len() {
+            let p = &self.pending[k];
+            if p.host < host + size && host < p.host + p.size && covered(p.host, p.host + p.size) {
+                perf::add(&perf::WRITEBACKS_DROPPED, 1);
+                // The copy into the buffer may still be running; a reuse is recorded after a
+                // full barrier (`flush_targets`) and read after its own submission's fence.
+                let p = self.pending.remove(k);
+                self.read_pool.push(p.buf);
+            } else {
+                k += 1;
+            }
+        }
+        trim_buffers(&mut self.read_pool, BUFFER_POOL);
     }
 
     /// Writes what the GPU rendered to color surfaces overlapping `size` bytes of host memory at
@@ -1320,6 +1370,7 @@ impl Renderer {
                     t.surface.width, t.surface.height, t.surface.format, t.surface.depth, t.host, t.size
                 );
             }
+            perf::add(&perf::WRITEBACKS, 1);
             let rows = t.surface.width as usize * t.surface.bpp() as usize * t.surface.height as usize;
             t.surface.write(&buf.bytes()[..rows], Self::mem(t.host, t.size));
             t.newer = false;

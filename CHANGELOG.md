@@ -4,6 +4,12 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` GPU: a target dropped for another is no longer written back to guest memory when newer
+  targets cover all of its memory before the writeback lands; their own writebacks replace it. In
+  the reference game this skips about 70% of target writebacks (transient targets cycled through the
+  same memory every frame) and cuts swizzling on the GPU thread by a third. `THESEUS_TRACE_PERF`
+  counts writebacks done and dropped.
+
 - Game pack for the reference game (1.6.0): dynamic frame rate. It presents every vblank at the
   host display's refresh rate and scales game time by the measured frame time (`THESEUS_SET_FPS=original`
   keeps 30 fps); about 36-40 fps in the opening area where it held 30.
