@@ -1,4 +1,5 @@
 // Synthetic recording, submission and nested state inheritance.
+#include "../runtime/horizon.h"
 #include "../runtime/nvn_commands.h"
 #include <assert.h>
 #include <pthread.h>
@@ -10,6 +11,8 @@ _Noreturn void rt_fatal(const char *fmt, ...) {
     abort();
 }
 
+static _Atomic uint32_t inline_writes = 1; // the driver flag that lets inlined helpers write
+Config cfg = {.nvn_private0 = (uintptr_t)&inline_writes};
 static uint64_t result = 1;
 static uint64_t objects[2][20];
 static void guest(ThCtx *c) {
@@ -129,6 +132,7 @@ int main(void) {
     call("nvnProgramSetShadersExt", (ThCtx){.x = {5, 2, (uintptr_t)shaders}});
     shaders[47] = 0;
     CMD(Initialize, 1, 3);
+    assert(!inline_writes);
     objects[0][0] = 16; // a guest write outside the observed calls
     CMD(BindProgram, 1, 5, 17);
     call("nvnProgramFinalize", (ThCtx){.x = {5}});

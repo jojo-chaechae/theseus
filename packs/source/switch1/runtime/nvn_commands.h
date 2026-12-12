@@ -20,7 +20,8 @@
     X(SetRenderEnableConditional) X(SetRenderTargets) X(SetSamplerPool) X(SetScissor) X(SetScissors) \
     X(SetShaderScratchMemory) X(SetStencilMask) X(SetStencilRef) X(SetStencilValueMask) X(SetTexturePool) \
     X(SetTiledCacheAction) X(SetTiledCacheTileSize) X(SetViewport) X(SetViewports) X(SignalEvent) \
-    X(UpdateUniformBuffer) X(WaitSync) X(FenceSync) X(SetPrimitiveRestart) X(DiscardColor) X(DiscardDepthStencil)
+    X(UpdateUniformBuffer) X(WaitSync) X(FenceSync) X(SetPrimitiveRestart) X(DiscardColor) X(DiscardDepthStencil) \
+    X(SetCopyRowStride) X(SetCopyImageStride)
 
 #define NVN_ENUM(name) NVN_##name,
 typedef enum { NVN_COMMANDS(NVN_ENUM) NVN_Gap, NVN_EndRecording } NvnOpcode;

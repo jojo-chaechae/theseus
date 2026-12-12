@@ -336,10 +336,18 @@ calls. In a local probe of the reference walk, 800,000 forward command spans sho
 They included over 210,000 macro headers. The recorded NVN draw calls alone do not
 describe the rendered frame. The recorder emits a gap with both cursor pairs and the next
 method and warns on the first submitted gap per queue. It never follows those cursors.
-An unchanged cursor cannot prove the absence of in-place edits. One reference walk interval
-had 37 submits, 36,866 recorded draws and 54,105 gaps. Of the other two tested titles, one
-showed no gaps during its intro and the other advanced the control cursor between calls.
-A replay implementation needs to account for both streams before suppressing driver work.
+An unchanged cursor cannot prove the absence of in-place edits.
+
+The gaps come from the driver's exported u32 `nvnPrivate0`, which titles reach through the GOT.
+While it is nonzero, command buffer helpers the title inlined write packets themselves and
+call the procedure only when space runs out or for the compute stage. The reference game has
+47 such sites (uniform buffer binds and updates, counter reports and similar). Title settings
+carry the flag's address, and the recorder clears it whenever a recording opens, so every
+command goes through a wrapper. Afterwards two tested titles walked with no gaps (about 131,000
+recorded draws per second in one). The third showed none after `SetCopyRowStride` and
+`SetCopyImageStride` were recorded. Before, one reference walk interval had 37 submits,
+36,866 recorded draws and 54,105 gaps. Driver preambles after BeginRecording still move the
+cursors inside wrapped calls.
 
 | Method or value | Recording ABI |
 |---|---|

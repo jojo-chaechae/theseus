@@ -121,10 +121,15 @@ AnyPS5's `TechnicalDebt.md`.
   are not tracked. The renderer still reads descriptors and hashes texels because registration
   does not imply immutable contents. Two extra locked lookups per sample in recording mode.
   [correctness] [perf]
-- [NVN recording](../../packs/source/switch1/runtime/nvn_commands.c) detects changes to command
-  and control cursors between wrapped commands. The reference game writes Maxwell packets
-  there. Gap markers identify the boundaries only. Refills reset the observations and edits
-  that leave cursors unchanged are invisible. The logs cannot yet replace Maxwell. [correctness]
+- [NVN recording](../../packs/source/switch1/runtime/nvn_commands.c) clears the driver's
+  `nvnPrivate0` so inlined command helpers call the procedures, which removed every observed
+  gap. Cursor changes between wrapped commands are still only flagged. Refills reset the
+  observations and edits that leave cursors unchanged are invisible. Writes to the flag from
+  outside a recording are only undone at the next recording start. The logs cannot yet replace
+  Maxwell. [correctness]
+- One recording-mode run of a tested title out of five faulted at guest address 0x10 while
+  clearing a null event in a video decoder teardown outside NVN. Not reproduced since. Cause
+  unknown. [correctness]
 - Command logs own immediate data and nested recordings, but only shader descriptor arrays,
   raw addresses for deferred bindings, events and pools, and possibly incomplete image
   descriptions for copied objects. Handle entries live until finalization or reuse. Nesting

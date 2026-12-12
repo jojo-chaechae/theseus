@@ -244,7 +244,7 @@ void plat_start(ThCtx *c, uint64_t stack_top) {
     (void)stack_top; // the main thread's stack goes in the stack region instead
     if (theseus_platform_config_size != sizeof cfg) rt_fatal("switch1: no title settings in this build");
     memcpy(&cfg, theseus_platform_config, sizeof cfg);
-    if (memcmp(cfg.magic, "TSW1", 4) != 0 || cfg.version != 2) rt_fatal("switch1: title settings of another version");
+    if (memcmp(cfg.magic, "TSW1", 4) != 0 || cfg.version != 3) rt_fatal("switch1: title settings of another version");
 
     uint64_t va, sz;
     uint32_t fl;

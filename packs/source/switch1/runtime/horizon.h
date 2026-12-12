@@ -49,8 +49,11 @@ typedef struct {
     uint32_t system_resource_size;
     uint32_t pad;
     uint64_t nvn_bootstrap; // nvnBootstrapLoader, or 0 when no module exports it
+    // nvnPrivate0, or 0: the driver's flag that lets a title's inlined command buffer calls
+    // write commands themselves instead of calling the driver.
+    uint64_t nvn_private0;
 } Config;
-_Static_assert(sizeof(Config) == 40, "Config layout");
+_Static_assert(sizeof(Config) == 48, "Config layout");
 
 extern Config cfg;
 extern const char *const svc_names[0x80];

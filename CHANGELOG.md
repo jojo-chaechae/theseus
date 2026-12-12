@@ -4,6 +4,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: recording turns off the driver's inline command flag (`nvnPrivate0`, located
+  from title settings) so every command goes through a wrapper. The tested titles record
+  without gaps. Copy row and image strides are recorded.
+
 - `switch1`: `THESEUS_NVN_RECORD=1` records immutable command lists and reports writes
   outside observed calls. Queue operations reach an ordered consumer without a history limit.
   `THESEUS_TRACE_NVN_OPS=1` counts submitted commands, draws, dispatches and recording gaps.

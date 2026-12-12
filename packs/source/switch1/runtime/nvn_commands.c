@@ -1,5 +1,6 @@
 // One writer per open command buffer. Only sealed logs are visible through handles.
 // A child is always an older immutable version, so recycling a handle cannot make a cycle.
+#include "horizon.h"
 #include "nvn_commands.h"
 
 #include <inttypes.h>
@@ -118,7 +119,16 @@ static NvnCursors cursors(uint64_t address) {
     return out;
 }
 
+// A title's inlined command buffer calls write commands themselves while the driver's
+// nvnPrivate0 flag is set, which no log would see. Cleared, they call the driver.
+static void no_inline_commands(void) {
+    if (!cfg.nvn_private0) return;
+    _Atomic uint32_t *flag = (_Atomic uint32_t *)(uintptr_t)cfg.nvn_private0;
+    if (atomic_load_explicit(flag, memory_order_relaxed)) atomic_store_explicit(flag, 0, memory_order_relaxed);
+}
+
 static void start(uint64_t address) {
+    no_inline_commands();
     NvnLog *log = calloc(1, sizeof *log);
     if (!log) rt_fatal("switch1: NVN recording allocation at %#" PRIx64, address);
     log->refs = 1;

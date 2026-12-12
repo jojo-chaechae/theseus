@@ -61,7 +61,8 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   Queue operations get serials before calling the driver and are delivered in order after
   return. `THESEUS_NVN_RECORD=1` seals immutable command logs, snapshots state and immediate
   data, retains child logs across handle reuse and flags cursor changes outside wrapped
-  calls. `THESEUS_TRACE_NVN_OPS=1` reports counts. The guest driver and Maxwell path still
+  calls. It turns off the driver flag that lets inlined title code write packets directly,
+  so all three tested titles record without gaps. `THESEUS_TRACE_NVN_OPS=1` reports counts. The guest driver and Maxwell path still
   run all work, including synchronization.
 - `switch1` with `THESEUS_NVN_RECORD=1` records memory pools, buffers, textures, samplers,
   views and descriptor slots. The renderer checks the registered slot revision and the
