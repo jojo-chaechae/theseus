@@ -115,6 +115,10 @@ AnyPS5's `TechnicalDebt.md`.
 - NVN wrappers see calls through addresses handed out by the loader. Direct lifted calls inside
   the driver bypass them. Different adapters at one address cannot be distinguished. [correctness]
 
+- NVN observations are a rolling history ordered after guest calls return. A replay consumer
+  will need lossless publication in submission order, resource lifetimes through GPU completion,
+  and synchronization across queue and surface operations. The history owns only the handle
+  values, not the commands they name. [correctness]
 - Only NSP with NCA3 and common tickets: XCI, NSZ/NCZ, NCA0/NCA2 and personalized tickets are
   refused; only CTR, AES-CTR-extended (update patches) and unencrypted sections
   ([nca.rs](../../packs/source/switch1/src/nca.rs), [romfs.rs](../../packs/source/switch1/src/romfs.rs)).

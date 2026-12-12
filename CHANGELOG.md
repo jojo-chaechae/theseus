@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` records NVN object lifetimes and recent queue operations alongside the guest
+  driver. `THESEUS_TRACE_NVN_OPS=1` reports per-queue serials and counts about once a second.
+
 - `switch1` resolves host NVN wrappers by name at lookup. Optional call timing includes the
   wrapper and now covers device procedure lookup too.
 

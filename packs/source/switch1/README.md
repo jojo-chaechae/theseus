@@ -169,6 +169,13 @@ wait and signal, and `kill -USR1 <pid>` what each guest thread waits on.
 `THESEUS_TRACE_NVN=1` prints, every 10 seconds, each NVN function the title called through the
 addresses NVN handed out, with calls, time per call and whether more than one thread called it
 (`runtime/nvn_trace.c`).
+
+`THESEUS_TRACE_NVN_OPS=1` prints a summary on the first queue operation after each second
+of activity. Divide presents by the interval in seconds to compare with `THESEUS_TRACE_PERF`
+frames per second. Host waits and window acquires are process totals over that queue's
+interval. Other counters belong to the queue. A guest submit can produce several host GPU
+submissions.
+
 A vertex shader's position output starts as (0, 0, 0, 1), as on the hardware: the full-screen
 passes only store x and y.
 
@@ -223,6 +230,54 @@ says -1..1), scissor 0 (0x380), culling (0x646-0x648), depth (0x4b3, 0x4ba, 0x4c
 0x56f / 2, 0x55b, clamp 0x61f), blend constants (0x4c7), primitive restart (0x591/0x592).
 Indexed draws read IndexBuffer (0x5f2: address, 0x5f6 format u8/u16/u32, 0x5f7 first, 0x5f8
 count) with BaseVertex 0x50d; direct draws 0x35d first, 0x35e count; BaseInstance is 0x50e.
+
+### NVN object and queue observations
+
+`runtime/nvn_trace.c` wraps the guest bootstrap loader and device procedure lookup. A
+nonzero returned address selects an adapter once, by name. An adapter gets the guest
+context and the original function, including the interpreter fallback. It saves input
+registers before calling the original and leaves the guest's output registers intact.
+`runtime/nvn_ops.c` observes calls made through those addresses. It never writes an NVN
+object or submits commands to the GPU.
+
+The ABI uses x0 for the object pointer. Initialize takes the builder in x1 (the device for
+a sync) and returns a boolean in the low byte of x0. Successful initialization starts a
+new generation at that address. Finalize removes it. Builder setters operate on copyable
+values, so initialization reads the supplied builder even if its address has never been
+seen. The builder cache is direct mapped and diagnostic only.
+
+| Guest object | ABI bytes | Largest observed changed extent in bytes |
+|---|---:|---:|
+| Device | 0x3000 | 0x1b72 |
+| Queue | 0x2000 | 0x179b |
+| Window | 0x180 | 0xe5 |
+| Sync | 0x40 | 0x5 |
+| Device builder | 0x40 | 0x18 |
+| Queue builder | 0x40 | 0x3c |
+| Window builder | 0x40 | 0x1d |
+
+The ABI sizes follow the opaque types in the NVN header in the Peanuts Native study checkout.
+For the three tested titles, comparing bytes within each span before and after Initialize
+or BuilderSetDefaults gave the extents above (last differing offset plus one). These are
+lower bounds. Unchanged padding and stores of the previous value are invisible. Consecutive
+syncs also occur at stride 0x40. Only the 0x40-byte builders are copied by the recorder.
+
+| Entry point after the nvn prefix | Arguments after x0, in register order | Observation |
+|---|---|---|
+| QueueSubmitCommands | signed 32-bit count, pointer to 64-bit handles | Copy the array before the call, publish after return |
+| QueueFenceSync | sync, condition, flags | Associate the sync with this queue and serial |
+| QueueWaitSync | sync | Keep the boolean result, including failure |
+| QueueFlush, QueueFinish | none | Each advances the queue serial |
+| QueuePresentTexture | window, signed 32-bit slot | Record the window generation and slot |
+| WindowAcquireTexture | sync, output pointer to signed 32-bit slot | Read the slot only on result zero |
+| WindowSetCrop | x, y, width, height | Four signed 32-bit values |
+| SyncWait | 64-bit timeout | Keep the raw 32-bit result separately from queue waits |
+
+Only the latest 256 operations per queue are retained. The serial starts at one and orders
+publication after the original calls return. It does not indicate GPU completion. In the
+reference walk replay each frame normally has one submit with one handle, one fence, one
+flush and one present, with one window acquire and two CPU sync waits. One other title
+omits explicit flushes. See `tests/nvn.c` for a synthetic lookup and lifetime test.
 
 ## Shaders
 
