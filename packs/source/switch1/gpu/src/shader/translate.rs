@@ -119,6 +119,8 @@ struct T<'o> {
     builtins: HashMap<u32, Id>,
     frag_out: HashMap<u32, Id>,
     cbufs: HashMap<u32, Id>,
+    /// Bytes from the start of each constant buffer the program can read (`u32::MAX`: any).
+    cbuf_reach: [u32; CBUFS as usize],
     textures: Vec<(Texture, Id)>,
     /// Condition code flags: zero, sign, carry, overflow.
     cc: [Option<Id>; 4],
@@ -166,6 +168,7 @@ impl<'o> T<'o> {
             builtins: HashMap::new(),
             frag_out: HashMap::new(),
             cbufs: HashMap::new(),
+            cbuf_reach: [0; CBUFS as usize],
             textures: Vec::new(),
             cc: [None; 4],
             storage: Vec::new(),
@@ -420,6 +423,19 @@ impl<'o> T<'o> {
 
     /// The 32-bit word at word index `word` (an id) of constant buffer `index`.
     fn cbuf_word(&mut self, index: u32, word: Id) -> Id {
+        self.cbuf_reach[index as usize] = u32::MAX;
+        self.cbuf_load(index, word)
+    }
+
+    /// The 32-bit word at constant word index `word` of constant buffer `index`.
+    fn cbuf_const(&mut self, index: u32, word: u32) -> Id {
+        let r = &mut self.cbuf_reach[index as usize];
+        *r = (*r).max((word + 1) * 4);
+        let w = self.cu(word);
+        self.cbuf_load(index, w)
+    }
+
+    fn cbuf_load(&mut self, index: u32, word: Id) -> Id {
         let var = self.cbuf_var(index);
         let zero = self.cu(0);
         let p = self.m.ptr(SC_STORAGE_BUFFER, self.u);
@@ -504,8 +520,7 @@ impl<'o> T<'o> {
         if index >= CBUFS {
             return Err(self.err(format!("constant buffer {index}")));
         }
-        let w = self.cu(word);
-        Ok(self.cbuf_word(index, w))
+        Ok(self.cbuf_const(index, word))
     }
     fn as_f(&mut self, v: Id) -> Id {
         self.m.op(OP_BITCAST, self.f, &[v])
@@ -583,8 +598,7 @@ impl<'o> T<'o> {
             if index >= CBUFS {
                 return Err(self.err(format!("constant buffer {index}")));
             }
-            let (w0, w1) = (self.cu(word), self.cu(word + 1));
-            let (lo, hi) = (self.cbuf_word(index, w0), self.cbuf_word(index, w1));
+            let (lo, hi) = (self.cbuf_const(index, word), self.cbuf_const(index, word + 1));
             return Ok(self.dpair(lo, hi));
         }
         if name.ends_with("_imm") {
@@ -2098,10 +2112,9 @@ impl<'o> T<'o> {
         let (u, b) = (self.u, self.b);
         let (one, zero) = (self.cu(1), self.cu(0));
         let w = self.storage[j] / 4;
-        let (wl, wh, ws) = (self.cu(w), self.cu(w + 1), self.cu(w + 2));
-        let base_lo = self.cbuf_word(0, wl);
-        let base_hi = self.cbuf_word(0, wh);
-        let len = self.cbuf_word(0, ws);
+        let base_lo = self.cbuf_const(0, w);
+        let base_hi = self.cbuf_const(0, w + 1);
+        let len = self.cbuf_const(0, w + 2);
         let d_lo = self.m.op(OP_I_SUB, u, &[lo, base_lo]);
         let borrowed = self.m.op(OP_U_LESS_THAN, b, &[lo, base_lo]);
         let borrow = self.m.op(OP_SELECT, u, &[borrowed, one, zero]);
@@ -3571,6 +3584,7 @@ impl<'o> T<'o> {
         };
         Shader {
             cbufs: mask(&mut self.cbufs.keys().copied()),
+            cbuf_reach: self.cbuf_reach,
             textures: self.textures.iter().map(|t| t.0).collect(),
             storage: if self.storage_vars.is_empty() { vec![] } else { self.storage },
             writes: self.writes,

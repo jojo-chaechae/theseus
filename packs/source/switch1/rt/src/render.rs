@@ -1663,7 +1663,9 @@ impl Renderer {
             if va == 0 || size == 0 {
                 fatal(format!("a program reads constant buffer {n}, which is not bound"));
             }
-            // Buffers are bound with their largest size (64 KiB) past the end of their memory.
+            // Buffers are bound with their largest size (64 KiB) past the end of their memory;
+            // only what the program can read is copied.
+            let size = size.min(self.shaders[i].shader.cbuf_reach[n]);
             let size = crate::gpu::mapped(va, size as u64) as u32;
             if size == 0 {
                 fatal(format!("constant buffer {n} at {va:#x} is not mapped"));

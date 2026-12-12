@@ -118,6 +118,9 @@ pub struct Shader {
     pub spirv: Vec<u32>,
     /// The constant buffers it reads (bit n: buffer n).
     pub cbufs: u32,
+    /// Bytes from the start of each constant buffer it can read; `u32::MAX` when an index
+    /// computed at run time (LDC) reaches any of it.
+    pub cbuf_reach: [u32; CBUFS as usize],
     pub textures: Vec<Texture>,
     /// Global memory reads go to the storage buffers whose descriptors (address low and high
     /// words, size in bytes) are at these byte offsets of constant buffer 0, as NVN places them.

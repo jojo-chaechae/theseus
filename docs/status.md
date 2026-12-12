@@ -63,7 +63,8 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   is a multiple of 64 and the height is even.
   Draws build pipelines from the 3D state (vertex input, blending, depth and stencil, raster
   state, viewport and scissor 0) with constant buffers, vertices and indices copied from guest
-  memory. For 16-bit and 32-bit indices the upload computes the vertex range in a single
+  memory. Constant uploads stop at the last readable word unless indexed dynamically.
+  For 16-bit and 32-bit indices the upload computes the vertex range in a single
   fixed-width pass, except when expanding quads. Textures (2D, array, cube, the common color
   formats, BC1-BC7, ASTC LDR decoded on the CPU) are made from guest
   memory or, over a render target, use its image. Ordinary views of unchanged guest textures
