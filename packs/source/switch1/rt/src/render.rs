@@ -708,6 +708,27 @@ pub struct DepthClear {
     pub rect: [u32; 4],
 }
 
+/// Whether no change since `hazards` was `generation` overlaps `size` bytes at `host`.
+fn range_unchanged(log: &[(u64, usize, usize)], hazards: u64, generation: u64, host: usize, size: usize) -> bool {
+    if generation == hazards {
+        return true;
+    }
+    if log.first().is_none_or(|&(g, ..)| g > generation + 1) {
+        return false;
+    }
+    let end = host + size.max(1);
+    log.iter().rev().take_while(|&&(g, ..)| g > generation).all(|&(_, lo, hi)| hi <= host || end <= lo)
+}
+
+#[test]
+fn replaced_copy_invalidates_old_host_even_after_mapping_returns() {
+    let log = [(2, 100, 101), (3, 200, 201)];
+    assert!(!range_unchanged(&log, 3, 1, 100, 1));
+    assert!(range_unchanged(&log, 3, 2, 100, 1));
+    assert!(range_unchanged(&log, 3, 1, 101, 99));
+    assert!(!range_unchanged(&log, 3, 0, 101, 99));
+}
+
 fn overlaps(ranges: &[(usize, usize)], host: usize, size: usize) -> &[(usize, usize)] {
     let start = ranges.partition_point(|&(_, end)| end <= host);
     let rest = &ranges[start..];
@@ -1646,16 +1667,8 @@ impl Renderer {
         self.hazard_log.push((self.hazards, lo, hi));
     }
 
-    /// Whether no change since `hazards` was `generation` overlaps `size` bytes at `host`.
     fn unchanged(&self, generation: u64, host: usize, size: usize) -> bool {
-        if generation == self.hazards {
-            return true;
-        }
-        if self.hazard_log.first().is_none_or(|&(g, ..)| g > generation + 1) {
-            return false;
-        }
-        let end = host + size.max(1);
-        self.hazard_log.iter().rev().take_while(|&&(g, ..)| g > generation).all(|&(_, lo, hi)| hi <= host || end <= lo)
+        range_unchanged(&self.hazard_log, self.hazards, generation, host, size)
     }
 
     /// The program at `va`, translated for `stage` with `opts` if it was not.
@@ -1952,7 +1965,9 @@ impl Renderer {
                         .direct
                         .copied
                         .is_none_or(|v| self.targets.get(&hit.direct.host).is_some_and(|t| t.version == v))
-                    && crate::gpu::translate(hit.address, hit.direct.size as u64) as usize == hit.direct.host
+                    // A remap to a smaller target may no longer hold the old guest texture.
+                    && crate::gpu::translate(hit.address, 1) as usize == hit.direct.host
+                    && (hit.direct.size == 1 || crate::gpu::translate(hit.address, hit.direct.size as u64) as usize == hit.direct.host)
                 {
                     let pair = hit.pair;
                     if index != slot {
@@ -2606,6 +2621,9 @@ impl Renderer {
             let c = self.cmd();
             self.to_general(c, &image);
             if let Some(old) = self.parts.insert(*tw, Part { image, host, version: 0 }) {
+                // A remap can later restore the old host and target version.
+                // Cached views must never name the retired copy in that case.
+                self.hazard(old.host, old.host + 1);
                 self.slots[self.current].images.push(old.image);
             }
         }

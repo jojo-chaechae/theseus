@@ -215,9 +215,9 @@ AnyPS5's `TechnicalDebt.md`.
 - Shader translation: IADD.CC with .X, SHR.X, ISET.X, I2F and F2I other than 32-bit float
   operands are errors naming the instruction
   ([translate.rs](../../packs/source/switch1/gpu/src/shader/translate.rs)). [correctness]
-- Draws still copy reachable constant buffer prefixes (whole bindings for indirect loads), vertices and indices from guest memory into a stream buffer
-  each time (a copy is reused within a submission until a write to the same 64 KiB page or one aliased 4 GiB away), and
-  re-read and compare each program's code to find its translation
+- Draws still copy reachable constant buffer prefixes (whole bindings for indirect loads), vertices
+  and indices from guest memory into a stream buffer. A copy is reused within a submission
+  until a write to the same 64 KiB page or one aliased 4 GiB away. Draws also re-read and compare each program's code to find its translation
   ([render.rs](../../packs/source/switch1/rt/src/render.rs)). [perf]
 - Rendering: targets stay in the GENERAL layout and every operation waits for all before it with
   a full memory barrier; read-backs stall until the GPU is idle and swizzle on the CPU
@@ -291,7 +291,7 @@ AnyPS5's `TechnicalDebt.md`.
   texture is not copied in, so the draw reads it as last uploaded or copied. [correctness]
 - Three active texture and sampler pairs in one bucket can evict each other. [perf]
 - A texture spanning targets still rebuilds the list of matching levels on each use. [perf]
-- Texture views older than the retained range log (up to 256 changes) need a full check. [perf]
+- Texture views older than the range log (up to 256 writes or replacements) need a full check. [perf]
 - The GPU write bitmap aliases pages 4 GiB apart and keeps bits until both write queues
   drain. False positives cost a range scan. [perf]
 - Target writeback still rearranges rows on the CPU. Odd heights and partial 64-byte row

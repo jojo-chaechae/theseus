@@ -4,6 +4,8 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` invalidates sampled views when remapping replaces a cropped target copy.
+
 - `switch1` borrows the GPU handle when allocating stream space.
 
 - `switch1` skips repeated raster, depth and blend constant commands within a pass.

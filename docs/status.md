@@ -69,12 +69,14 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   formats, BC1-BC7, ASTC LDR decoded on the CPU) are made from guest
   memory or, over a render target, use its image. Ordinary views of unchanged guest textures
   can be reused until the next hash check, an overlapping guest write or GPU writer. A cache indexed
-  by texture and sampler indices pairs these views and whole or versioned single-layer target views with samplers, checking
-  both pool entries and the mapping on reuse. Depth comparisons on R16 and R32F reuse a depth
-  copy and its transfer buffer. An address index finds overlapping targets. Target writes, texture uploads and layer or mip copies invalidate
-  the cached contents. The renderer reuses completed target images and transfer buffers,
+  by texture and sampler indices pairs these views and whole or versioned single-layer target
+  views with samplers. Reuse checks both pool entries and the mapping. Replacing a cropped
+  copy invalidates its old views. Depth comparisons on R16 and R32F reuse a depth
+  copy and its transfer buffer. An address index finds overlapping targets. Target writes,
+  texture uploads and layer or mip copies invalidate the cached contents. The renderer reuses completed target images and transfer buffers,
   evicting the oldest returns first. Batches of 300 draws share a fence
-  so the GPU can start work while later draws still use the same buffers. Stream allocations borrow the device. Stream uploads check 64 KiB page write stamps. A bitmap tracks pages
+  so the GPU can start work while later draws still use the same buffers. Stream allocations
+  borrow the device. Stream uploads check 64 KiB page write stamps. A bitmap tracks pages
   with pending target and compute writes to avoid scanning unrelated writes.
   GPU address translation checks the last mapping before searching the table.
   Uploads within one live normal region use the guest memory map. Other ranges still use
