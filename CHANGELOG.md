@@ -4,6 +4,12 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` GPU: syncpoint increments, semaphore releases and reports that follow compute work
+  now wait for the host GPU to finish it (a timeline semaphore and a completion thread), instead
+  of the GPU thread waiting for all work at the end of each such submission and before each
+  report. nvdrv hands out fences before they are reached and syncpoint waits block. In the
+  reference game GPU waits drop from about 37 to 1 a second.
+
 - `switch1` GPU: a texture read over a pending target writeback no longer waits for the GPU when
   newer targets cover the overlap; the writeback leaves memory under newer targets alone when it
   lands. This removes the GPU wait the reference game hit once per frame (a bloom texture over a

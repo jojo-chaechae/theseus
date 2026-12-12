@@ -158,8 +158,10 @@ AnyPS5's `TechnicalDebt.md`.
   decrypted RomFS to `romfs.bin` (as large as the game) and the console's shared fonts to
   `fonts.bin`, and the executable reads them at run time: local build artifacts that must never
   be shared or committed. [builder]
-- `nvdrv`: a submission's command lists run at once and its fence is reached when they return; a
-  wait on a fence no submission reached is fatal; error notifier events never fire; the ZBC table
+- `nvdrv`: a submission's command lists are decoded at once; its fence is reached when they
+  return, or once the host GPU finishes the work while compute results are on their way to guest
+  memory. Syncpoint waits block, the asynchronous one too (its event never fires); a wait or
+  submission on a fence no submission hands out is fatal; error notifier events never fire; the ZBC table
   is kept but unused; the GPU is always a GM20B
   ([srv_nvdrv.c](../../packs/source/switch1/runtime/srv_nvdrv.c)). [silent-stub]
 - GPU: only what the CPU reads back runs: channel semaphores, 3D/compute report semaphores
@@ -168,7 +170,9 @@ AnyPS5's `TechnicalDebt.md`.
   draws (below) and compute dispatches (a launch runs the QMD's program); every
   other engine method only sets registers (2D blits run, below); firmware call 4 only sets scratch register 0; copies with a block-linear side are
   dropped; syncpoint methods in command lists are ignored (the submission's fence flags count);
-  an acquire that memory does not satisfy yet is fatal
+  semaphore releases and reports are written at once or, while compute results are on their
+  way to guest memory, by the completion thread once the host GPU is done (the timestamp is taken
+  then); an acquire that memory does not satisfy after waiting for all GPU work is fatal
   ([gpu.rs](../../packs/source/switch1/rt/src/gpu.rs)). [silent-stub]
 - Shader translation: every float operation rounds to nearest whatever mode the instruction asks
   for (RZ, RM, RP), FTZ flags are ignored (denormals are what the host GPU does), MUFU results

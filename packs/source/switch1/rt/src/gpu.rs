@@ -13,7 +13,7 @@
 use crate::render::{self, ColorClear, DepthClear, Dispatch, Draw, Layout, Renderer, Surface};
 use std::ffi::{CString, c_char, c_void};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 use switch1_gpu::mme::{self, Mme};
 use switch1_gpu::shader;
@@ -36,7 +36,19 @@ static RENDER: Mutex<Option<Renderer>> = Mutex::new(None);
 fn renderer() -> std::sync::MutexGuard<'static, Option<Renderer>> {
     let mut r = RENDER.lock().unwrap_or_else(|e| e.into_inner());
     if r.is_none() {
-        *r = Some(Renderer::new(crate::host_gpu()));
+        let new = Renderer::new(crate::host_gpu());
+        let c = new.completion();
+        std::thread::Builder::new()
+            .name("gpu completion".into())
+            .spawn(move || {
+                c.run(|f| {
+                    if let Some(r) = RENDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                        f(r)
+                    }
+                })
+            })
+            .unwrap_or_else(|e| fatal(format!("the GPU completion thread: {e}")));
+        *r = Some(new);
     }
     r
 }
@@ -58,11 +70,61 @@ pub fn with_frame<R>(host: usize, area: [u32; 4], f: impl FnOnce(vulkan::ash::vk
     Some(f(image))
 }
 
-/// Waits for what compute programs wrote to reach guest memory, before the guest can see that the
-/// work is done (a semaphore) or a copy reads it.
-fn sync_compute() {
+/// Lets the guest see `d` (a semaphore or report written, a syncpoint increment reached) once the
+/// work before it is done: now, or from the completion thread.
+fn complete(d: render::Done) {
+    let d = match RENDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        Some(r) => r.later(d),
+        None => Some(d),
+    };
+    if let Some(d) = d {
+        d.run();
+    }
+}
+
+/// For a semaphore acquire whose value is not in memory yet: waits for the GPU's work and runs
+/// what waited for it, in case a release among that is what it waits for.
+fn drain() {
     if let Some(r) = RENDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        r.sync();
+        r.drain();
+    }
+}
+
+/// Makes guest memory current for a reader outside the GPU's work (a copy).
+fn settle(host: *mut u8, size: usize) {
+    if let Some(r) = RENDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        r.settle(host as usize, size);
+    }
+}
+
+/// See `gpu_syncpt_later` in horizon.h.
+#[unsafe(no_mangle)]
+pub extern "C" fn gpu_syncpt_later(id: u32, inc: u32) -> i32 {
+    match RENDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        Some(r) => r.later(render::Done::Syncpt(id, inc)).is_none() as i32,
+        None => 0,
+    }
+}
+
+/// A word written when the work before it is done.
+fn release_u32(va: u64, v: u32) {
+    complete(render::Done::Word(translate(va, 4) as usize, v));
+}
+
+/// A four-word semaphore or report (value, then timestamp) written when the work before it is done.
+fn release_long(va: u64, v: u64) {
+    complete(render::Done::Long(translate(va, 16) as usize, v));
+}
+
+/// A semaphore acquire: `ok` on what memory holds, waiting for the GPU's work once if it fails.
+fn acquire(what: &str, va: u64, payload: u32, ok: impl Fn(u32) -> bool) {
+    if ok(read_u32(va)) {
+        return;
+    }
+    drain();
+    let have = read_u32(va);
+    if !ok(have) {
+        stuck_acquire(what, va, payload, have);
     }
 }
 
@@ -140,7 +202,7 @@ unsafe impl Send for State {}
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 /// GPU timestamps count at 19.2 MHz.
-fn gpu_ticks() -> u64 {
+pub(crate) fn gpu_ticks() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let ns = START.get_or_init(Instant::now).elapsed().as_nanos() as u64;
     ns / 625 * 12
@@ -169,16 +231,6 @@ fn read_u32(va: u64) -> u32 {
 fn write_u32(va: u64, v: u32) {
     // SAFETY: as above.
     unsafe { (*(translate(va, 4) as *const AtomicU32)).store(v, Ordering::Release) }
-}
-
-/// A four-word semaphore or report: the value, then the timestamp; the value goes last.
-fn write_long(va: u64, v: u64) {
-    let p = translate(va, 16) as *const AtomicU64;
-    // SAFETY: sixteen bytes of mapped, aligned guest memory.
-    unsafe {
-        (*p.add(1)).store(gpu_ticks(), Ordering::Relaxed);
-        (*p).store(v, Ordering::Release);
-    }
 }
 
 /// The GPU waits for memory the CPU has not written yet: nothing would ever write it, since the
@@ -239,21 +291,13 @@ impl State {
                 // SemaphoreOperation: on SemaphoreAddressHigh/Low (4/5), payload (6)
                 let va = va_of(self.host[4], self.host[5]);
                 let (payload, op) = (self.host[6], v & 0x1f);
-                if op == 2 {
-                    // release
-                    if v >> 24 & 1 != 0 {
-                        write_u32(va, payload)
-                    } else {
-                        write_long(va, payload as u64)
-                    }
-                    return;
-                }
-                let have = read_u32(va);
+                let what = "a channel semaphore acquire";
                 match op {
-                    1 if have == payload => {}                          // acquire equal
-                    4 if (have.wrapping_sub(payload) as i32) >= 0 => {} // acquire greater or equal
-                    8 if have & payload != 0 => {}                      // acquire and
-                    1 | 4 | 8 => stuck_acquire("a channel semaphore acquire", va, payload, have),
+                    2 if v >> 24 & 1 != 0 => release_u32(va, payload),
+                    2 => release_long(va, payload as u64),
+                    1 => acquire(what, va, payload, |have| have == payload), // equal
+                    4 => acquire(what, va, payload, |have| (have.wrapping_sub(payload) as i32) >= 0), // greater or equal
+                    8 => acquire(what, va, payload, |have| have & payload != 0),                      // and
                     _ => fatal(format!("channel semaphore operation {v:#x} is not implemented")),
                 }
             }
@@ -300,20 +344,14 @@ impl State {
     /// 3D and compute ReportSemaphore (0x6c0-0x6c3): address, payload, then the operation:
     /// bits 0-1 release, acquire, report counter, trap; 28 one word instead of value + timestamp.
     fn report(&mut self, sub: usize, v: u32) {
-        sync_compute();
         let r = &self.regs[sub];
         let va = va_of(r[0x6c0], r[0x6c1]);
         let payload = r[0x6c2];
         let short = v >> 28 & 1 != 0;
-        let put = |value: u64| if short { write_u32(va, value as u32) } else { write_long(va, value) };
+        let put = |value: u64| if short { release_u32(va, value as u32) } else { release_long(va, value) };
         match v & 3 {
             0 => put(payload as u64),
-            1 => {
-                let have = read_u32(va);
-                if have != payload {
-                    stuck_acquire("a report semaphore acquire", va, payload, have);
-                }
-            }
+            1 => acquire("a report semaphore acquire", va, payload, |have| have == payload),
             // Report counter: bits 23-27 which. 0 is the payload; nothing is drawn, so every count
             // is 0.
             2 => put(if v >> 23 & 0x1f == 0 { payload as u64 } else { 0 }),
@@ -326,7 +364,6 @@ impl State {
     /// and out (0x102/0x103), pitches (0x104/0x105), LineLengthIn (0x106), LineCount (0x107);
     /// the semaphore (0x90/0x91, payload 0x92).
     fn dma_launch(&mut self, sub: usize, v: u32) {
-        sync_compute();
         let r = &self.regs[sub];
         let len = r[0x106] as u64;
         let lines = if v >> 9 & 1 != 0 { r[0x107] } else { 1 };
@@ -337,6 +374,8 @@ impl State {
                 if len != 0 {
                     let s = translate(src + i * pitch_in, len);
                     let d = translate(dst + i * pitch_out, len);
+                    // What compute programs or targets wrote there has to be in memory.
+                    settle(s, len as usize);
                     // SAFETY: both ranges are mapped; they may overlap.
                     unsafe { std::ptr::copy(s, d, len as usize) };
                     self.wrote(d, len as usize);
@@ -348,8 +387,8 @@ impl State {
         let r = &self.regs[sub];
         let sva = va_of(r[0x90], r[0x91]);
         match v >> 3 & 3 {
-            1 => write_u32(sva, r[0x92]),
-            2 => write_long(sva, r[0x92] as u64),
+            1 => release_u32(sva, r[0x92]),
+            2 => release_long(sva, r[0x92] as u64),
             _ => {}
         }
     }
@@ -815,6 +854,5 @@ pub unsafe extern "C" fn gpu_submit(entries: *const u64, n: u32) {
     s.dirty.clear();
     if let Some(r) = RENDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         r.end_guest_submission();
-        r.sync();
     }
 }

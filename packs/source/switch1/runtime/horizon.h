@@ -245,6 +245,11 @@ void vi_follow_host_refresh(void);
 // (srv_nvdrv.c) is the guest memory behind a GPU address range; an unmapped one stops the program.
 // gpu_mapped is how much of a range, up to size, one mapping holds from va (0: va is unmapped).
 void gpu_submit(const uint64_t *entries, uint32_t n);
+// After gpu_submit: whether the GPU takes `inc` increments of syncpoint `id` for itself, to
+// reach once the work they follow is done (nvdrv_syncpt_reach, from another thread); otherwise
+// they are reached now.
+int gpu_syncpt_later(uint32_t id, uint32_t inc);
+void nvdrv_syncpt_reach(uint32_t id, uint32_t inc);
 void *gpu_translate(uint64_t va, uint64_t size);
 // (horizon.c) Copies a live normal region under the mapping lock, returning 0 if not copied.
 int gpu_copy_normal(void *dst, uint64_t addr, uint64_t size);

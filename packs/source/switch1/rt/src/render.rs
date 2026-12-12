@@ -76,7 +76,9 @@ impl std::hash::Hasher for Fx {
         self.0.rotate_left(26)
     }
 }
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use switch1_gpu::shader::{self, AttribType, Options, Shader, Stage};
 use switch1_gpu::surface;
 use switch1_gpu::texture::{self as tex, Tic, Tsc};
@@ -360,6 +362,76 @@ struct CompareCopy {
     depth: Vec<vk::BufferImageCopy>,
 }
 
+/// What the guest sees of the GPU's progress: a semaphore or report written, a syncpoint
+/// increment reached.
+pub enum Done {
+    /// Host address, value.
+    Word(usize, u32),
+    /// A four-word semaphore or report at the host address: value, then the timestamp.
+    Long(usize, u64),
+    Syncpt(u32, u32),
+}
+
+impl Done {
+    pub fn run(self) {
+        match self {
+            // SAFETY: mapped, aligned guest memory (translated when the work was submitted).
+            Done::Word(at, v) => unsafe { (*(at as *const AtomicU32)).store(v, Ordering::Release) },
+            Done::Long(at, v) => {
+                let p = at as *const AtomicU64;
+                // SAFETY: as above, sixteen bytes.
+                unsafe {
+                    (*p.add(1)).store(crate::gpu::gpu_ticks(), Ordering::Relaxed);
+                    (*p).store(v, Ordering::Release);
+                }
+            }
+            // SAFETY: plain values.
+            Done::Syncpt(id, inc) => unsafe { nvdrv_syncpt_reach(id, inc) },
+        }
+    }
+}
+
+unsafe extern "C" {
+    fn nvdrv_syncpt_reach(id: u32, inc: u32);
+}
+
+/// What waits for the host GPU: each entry runs once the timeline reaches its value, in order.
+/// The renderer adds to it; the completion thread ([`Completion::run`]) takes from it.
+pub struct Completion {
+    queue: Mutex<VecDeque<(u64, Done)>>,
+    added: Condvar,
+    gpu: Arc<Gpu>,
+    timeline: vk::Semaphore,
+}
+
+impl Completion {
+    /// The completion thread's loop: waits for the oldest entry's work, then `retire`s with the
+    /// renderer `with` gives.
+    pub fn run(&self, with: impl Fn(&mut dyn FnMut(&mut Renderer))) -> ! {
+        loop {
+            let want = {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                while q.is_empty() {
+                    q = self.added.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+                q.front().unwrap().0
+            };
+            let sems = [self.timeline];
+            let values = [want];
+            let info = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&values);
+            // SAFETY: a timeline semaphore of the device; a host wait may come before the signal
+            // is submitted (the renderer submits the work an entry follows by the end of the guest
+            // submission that queued it).
+            match unsafe { self.gpu.device.wait_semaphores(&info, 10_000_000_000) } {
+                Ok(()) => {}
+                Err(vk::Result::TIMEOUT) => fatal(format!("the host GPU has not reached submission {want} in 10 s")),
+                Err(e) => fatal(format!("vkWaitSemaphores: {e}")),
+            }
+            with(&mut |r| r.retire());
+        }
+    }
+}
+
 /// Command buffers, their shared fence, and what must live until it signals: buffers and
 /// images, stream buffers (filled up to `cursor`, chunk and offset) and descriptor pools.
 struct Slot {
@@ -368,6 +440,8 @@ struct Slot {
     sent: Vec<vk::CommandBuffer>,
     ready: Vec<vk::CommandBuffer>,
     fence: vk::Fence,
+    /// The timeline value its last submission signals.
+    value: u64,
     keep: Vec<Buffer>,
     /// Pooled staging buffers and dropped targets' images in use until the slot is done.
     stage: Vec<Buffer>,
@@ -632,6 +706,10 @@ pub struct Renderer {
     gpu: Arc<Gpu>,
     pool: vk::CommandPool,
     slots: Vec<Slot>,
+    /// Signalled with the count of submissions so far as each completes.
+    timeline: vk::Semaphore,
+    submitted: u64,
+    completion: Arc<Completion>,
     current: usize,
     recording: bool,
     targets: HashMap<usize, Target>,
@@ -774,6 +852,7 @@ impl Renderer {
                         d.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None),
                         "vkCreateFence",
                     ),
+                    value: 0,
                     keep: vec![],
                     stage: vec![],
                     dead: vec![],
@@ -789,7 +868,22 @@ impl Renderer {
         };
         let mut zero = Buffer::new(&gpu, 64, vk::BufferUsageFlags::VERTEX_BUFFER).unwrap_or_else(|e| fatal(e));
         zero.bytes().fill(0);
+        let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        // SAFETY: valid create info.
+        let timeline = check(
+            unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) },
+            "vkCreateSemaphore",
+        );
+        let completion = Arc::new(Completion {
+            queue: Mutex::new(VecDeque::new()),
+            added: Condvar::new(),
+            gpu: gpu.clone(),
+            timeline,
+        });
         Renderer {
+            timeline,
+            submitted: 0,
+            completion,
             scratch: DrawScratch::default(),
             pipelines: Pipelines::new(&gpu),
             gpu,
@@ -972,7 +1066,7 @@ impl Renderer {
 
     /// Makes guest memory current over `size` bytes at `host` for a reader of it.
     #[track_caller]
-    fn settle(&mut self, host: usize, size: usize) {
+    pub fn settle(&mut self, host: usize, size: usize) {
         if !self.write_pages.overlaps(host, size) {
             return;
         }
@@ -1021,15 +1115,6 @@ impl Renderer {
         self.settle(host, size);
     }
 
-    /// Waits for the compute programs' writes to reach guest memory, for a reader outside the
-    /// GPU's work.
-    pub fn sync(&mut self) {
-        if !self.writebacks.is_empty() {
-            perf::add(&perf::WHY[2], 1);
-            self.finish();
-        }
-    }
-
     /// Orders everything recorded before against everything after.
     fn barrier(&mut self) {
         perf::add(&perf::BARRIERS, 1);
@@ -1058,17 +1143,83 @@ impl Renderer {
         if !self.recording {
             return;
         }
+        self.submitted += 1;
+        self.slots[self.current].value = self.submitted;
         self.send(self.slots[self.current].fence);
         self.recording = false;
         self.current = (self.current + 1) % self.slots.len();
     }
 
+    /// Ends and submits the command buffer being recorded; the last one of a slot (with its
+    /// fence) signals the timeline with the slot's value.
     fn send(&mut self, fence: vk::Fence) {
         self.end_pass();
         let cmd = self.slots[self.current].cmd;
         // SAFETY: the buffer is recording. Only the last send signals the slot's fence.
         unsafe { check(self.gpu.device.end_command_buffer(cmd), "vkEndCommandBuffer") };
-        self.gpu.submit(&[vk::SubmitInfo::default().command_buffers(&[cmd])], fence).unwrap_or_else(|e| fatal(e));
+        let cmds = [cmd];
+        let (sems, values) = ([self.timeline], [self.slots[self.current].value]);
+        let mut timeline = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+        let mut info = vk::SubmitInfo::default().command_buffers(&cmds);
+        if fence != vk::Fence::null() {
+            info = info.signal_semaphores(&sems).push_next(&mut timeline);
+        }
+        self.gpu.submit(&[info], fence).unwrap_or_else(|e| fatal(e));
+    }
+
+    /// The queue the completion thread serves ([`Completion::run`]).
+    pub fn completion(&self) -> Arc<Completion> {
+        self.completion.clone()
+    }
+
+    /// Whether what the guest sees of the GPU's progress has to wait for the host GPU: compute
+    /// programs' writes are on their way to guest memory, or something waits already (which
+    /// keeps the order).
+    fn deferring(&self) -> bool {
+        !self.writebacks.is_empty() || !self.completion.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Queues `d` to run once the work recorded so far is done, if it has to wait
+    /// ([`Self::deferring`]); otherwise hands it back to run now.
+    pub fn later(&mut self, d: Done) -> Option<Done> {
+        if !self.deferring() {
+            return Some(d);
+        }
+        // What is being recorded is submitted by the end of the guest submission at the latest.
+        let want = self.submitted + self.recording as u64;
+        self.completion.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back((want, d));
+        self.completion.added.notify_one();
+        None
+    }
+
+    /// Writes what compute programs of finished submissions wrote to guest memory, then runs what
+    /// waited for them.
+    pub fn retire(&mut self) {
+        // SAFETY: a timeline semaphore of the device.
+        let done =
+            check(unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }, "vkGetSemaphoreCounterValue");
+        let (current, recording) = (self.current, self.recording);
+        let finished: Vec<bool> =
+            self.slots.iter().enumerate().map(|(i, s)| (i != current || !recording) && s.value <= done).collect();
+        self.apply_writebacks(|w| finished[w.slot]);
+        loop {
+            let d = {
+                let mut q = self.completion.queue.lock().unwrap_or_else(|e| e.into_inner());
+                match q.front() {
+                    Some(&(want, _)) if want <= done => q.pop_front().unwrap().1,
+                    _ => break,
+                }
+            };
+            d.run();
+        }
+    }
+
+    /// Waits for all recorded work and runs everything that waited for it, for a reader that
+    /// needs it now (a semaphore acquire).
+    pub fn drain(&mut self) {
+        perf::add(&perf::WHY[2], 1);
+        self.finish();
+        self.retire();
     }
 
     /// Start GPU work without recycling stream uploads or compute results used by later draws.

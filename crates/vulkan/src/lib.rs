@@ -152,7 +152,9 @@ impl Gpu {
         // SAFETY: valid physical device.
         let max_anisotropy = unsafe { instance.get_physical_device_properties(physical) }.limits.max_sampler_anisotropy;
         let mut v11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
-        let mut v12 = vk::PhysicalDeviceVulkan12Features::default().sampler_mirror_clamp_to_edge(mirror_clamp_to_edge);
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default()
+            .sampler_mirror_clamp_to_edge(mirror_clamp_to_edge)
+            .timeline_semaphore(true);
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
         let mut cbf = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default()
             .custom_border_colors(custom_border_color)
