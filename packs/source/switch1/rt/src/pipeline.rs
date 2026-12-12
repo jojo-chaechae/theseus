@@ -338,6 +338,8 @@ pub struct Key {
     pub blends: Vec<[u32; 8]>,
     pub depth: vk::Format,
     pub stencil: vk::Format,
+    /// Depth clamp instead of clipping at the near and far planes.
+    pub depth_clamp: bool,
 }
 
 fn pack(b: &vk::PipelineColorBlendAttachmentState) -> [u32; 8] {
@@ -380,6 +382,15 @@ impl Key {
             ));
         }
         polygon_mode(r[0x36b]).as_raw() as u32
+    }
+
+    /// Whether depth is clamped rather than clipped: ViewportClipControl (0x64f) bits 11-13, the
+    /// geometry clip, other than Passthrough (1), FrustumXYZ (3) and FrustumZ (5) leaves z
+    /// unclipped and the pixel's depth clamped to the viewport's range (Eden's
+    /// `UpdateDepthClampEnable`; THIRD_PARTY.md). Shadow maps rely on it: a caster nearer the
+    /// light than the near plane still lands in the map, at its nearest depth.
+    pub fn depth_clamp(r: &[u32]) -> bool {
+        !matches!(r[0x64f] >> 11 & 7, 1 | 3 | 5)
     }
 }
 
@@ -508,6 +519,7 @@ impl Pipelines {
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(key.class);
         let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
         let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .depth_clamp_enable(key.depth_clamp)
             .polygon_mode(vk::PolygonMode::from_raw(key.polygon as i32))
             .line_width(1.0);
         let multisample =

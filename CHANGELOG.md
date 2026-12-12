@@ -4,11 +4,16 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` clamps depth instead of clipping it when ViewportClipControl's geometry clip asks for
+  it (WZero, FrustumXY and the other modes that leave z unclipped). Breath of the Wild renders its
+  sun shadow cascades that way, so the casters between the sun and a cascade's near plane (the
+  ceiling and walls of the Shrine of Resurrection) were clipped out of the shadow map and its
+  volumetric light lit the whole room, a bright sun glow in the upper right. The room is blue and
+  shadowed now. The draw list shows the register.
 - `switch1` fills every layer of an array texture over depth buffers from the depth buffer
   rendered at that layer's address. Breath of the Wild renders its three sun shadow cascades as
-  separate 896x896 depth buffers and samples them as one array; only the first layer was copied,
-  the two farther cascades were undefined, and sunlight came through the walls and ceiling of the
-  Shrine of Resurrection as a warm patch. The room is lit blue now with a pale light shaft.
+  separate 896x896 depth buffers and samples them as one array; only the first layer was copied
+  and the two farther cascades were undefined.
 - `switch1` records and replays input: `THESEUS_INPUT_RECORD=<file>` writes player 1's buttons and
   sticks at each change with the frame the game was at, `THESEUS_INPUT_REPLAY=<file>` gives them
   back at the same frames, so a walk played once by hand can be repeated to compare builds at the

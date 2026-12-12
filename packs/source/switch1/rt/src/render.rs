@@ -2310,6 +2310,7 @@ impl Renderer {
             blends: vec![],
             depth: if has(vk::ImageAspectFlags::DEPTH) { depth.unwrap().1 } else { vk::Format::UNDEFINED },
             stencil: if has(vk::ImageAspectFlags::STENCIL) { depth.unwrap().1 } else { vk::Format::UNDEFINED },
+            depth_clamp: Key::depth_clamp(r) && self.gpu.features.depth_clamp != 0,
         };
         static NO_BLEND: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         let no_blend = NO_BLEND
@@ -2531,7 +2532,7 @@ impl Renderer {
             && self.dump_secs.as_ref().is_some_and(|r| r.contains(&self.started.elapsed().as_secs()))
         {
             eprintln!(
-                "[list] {} {}x{} v{:x} f{:x} colors {:x?} {topology:?} n{count} x{} z{} s{} zc{:#x} zw{} blend {:?} mask {:?} sc {:?} vp {:?} zeta {:x?} zr {:?} bias {}",
+                "[list] {} {}x{} v{:x} f{:x} colors {:x?} {topology:?} n{count} x{} z{} s{} zc{:#x} zw{} blend {:?} mask {:?} sc {:?} vp {:?} zeta {:x?} zr {:?} bias {} clip {:#x}",
                 self.draws,
                 area.0,
                 area.1,
@@ -2553,7 +2554,8 @@ impl Renderer {
                 (viewport.x, viewport.y, viewport.width, viewport.height),
                 d.depth.as_ref().map(|z| (z.va & 0xf_ffff_ffff, z.format)),
                 (viewport.min_depth, viewport.max_depth),
-                bias_enable
+                bias_enable,
+                r[0x64f]
             );
             for (st, set) in d.cbufs.iter().enumerate() {
                 let mut h = 0xcbf29ce484222325u64;
@@ -2900,6 +2902,7 @@ fn to_rgba(format: vk::Format, bytes: &[u8]) -> Option<Vec<u8>> {
         F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB | F::A8B8G8R8_UNORM_PACK32 => bytes.to_vec(),
         F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB => bytes.chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect(),
         F::R8_UNORM => bytes.iter().flat_map(|&x| [x, x, x, 255]).collect(),
+        F::R16_UNORM => bytes.chunks(2).flat_map(|p| [p[1], p[1], p[1], 255]).collect(),
         F::B10G11R11_UFLOAT_PACK32 => bytes
             .chunks(4)
             .flat_map(|p| {
