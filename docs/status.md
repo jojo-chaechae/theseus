@@ -74,7 +74,7 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   copy and its transfer buffer. An address index finds overlapping targets. Target writes, texture uploads and layer or mip copies invalidate
   the cached contents. The renderer reuses completed target images and transfer buffers,
   evicting the oldest returns first. Batches of 300 draws share a fence
-  so the GPU can start work while later draws still use the same buffers. A bitmap tracks pages
+  so the GPU can start work while later draws still use the same buffers. Stream uploads check 64 KiB page write stamps. A bitmap tracks pages
   with pending target and compute writes to avoid scanning unrelated writes.
   GPU address translation checks the last mapping before searching the table.
   Uploads within one live normal region use the guest memory map. Other ranges still use

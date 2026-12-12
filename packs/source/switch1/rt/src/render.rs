@@ -521,6 +521,52 @@ struct Writeback {
     before: Vec<u8>,
 }
 
+/// Guest memory copied into the submission's stream. Writes stamp each 64 KiB
+/// page they touch. Pages 4 GiB apart share a stamp, which only costs a recopy.
+struct Uploads {
+    entries: HashMap<(usize, usize), (u64, (vk::Buffer, u64))>,
+    generation: u64,
+    written: Box<[u64]>,
+}
+
+impl Default for Uploads {
+    fn default() -> Self {
+        Self { entries: HashMap::default(), generation: 0, written: vec![0; 65536].into_boxed_slice() }
+    }
+}
+
+impl Uploads {
+    fn get(&self, host: usize, len: usize) -> Option<(vk::Buffer, u64)> {
+        let &(generation, binding) = self.entries.get(&(host, len))?;
+        (generation == self.generation || WritePages::pages(host, len).all(|p| self.written[p & 0xffff] <= generation))
+            .then_some(binding)
+    }
+
+    fn invalidate(&mut self, host: usize, len: usize) {
+        if self.entries.is_empty() || len == 0 {
+            return;
+        }
+        self.generation += 1;
+        for page in WritePages::pages(host, len).take(self.written.len()) {
+            self.written[page & 0xffff] = self.generation;
+        }
+    }
+}
+
+#[test]
+fn upload_invalidation_checks_the_last_page() {
+    let mut uploads = Uploads::default();
+    let binding = (vk::Buffer::null(), 4);
+    uploads.entries.insert((65535, 2), (0, binding));
+    uploads.invalidate(131072, 4);
+    assert_eq!(uploads.get(65535, 2), Some(binding));
+    assert_eq!(uploads.get(65535, 1), None);
+    uploads.invalidate(65536, 1);
+    assert_eq!(uploads.get(65535, 2), None);
+    uploads.entries.insert((65535, 2), (uploads.generation, binding));
+    assert_eq!(uploads.get(65535, 2), Some(binding));
+}
+
 /// Coarse rejection for the outstanding GPU writes. Each bit covers a 64 KiB page,
 /// aliased every 4 GiB. A hit always goes through the exact range checks.
 struct WritePages(Box<[u64; 1024]>);
@@ -595,10 +641,7 @@ pub struct Renderer {
     programs: HashMap<u64, Vec<usize>>,
     /// Programs that did not translate, with THESEUS_SKIP_BAD_SHADERS set.
     bad_programs: HashSet<u64>,
-    /// Guest memory copied into the stream this submission, by host address and size.
-    uploads: std::collections::BTreeMap<(usize, usize), (vk::Buffer, u64)>,
-    /// The longest upload in `uploads`, to bound a search of it by address.
-    upload_longest: usize,
+    uploads: Uploads,
     /// The 64 KiB pages of host memory some texture covers: a write elsewhere needs no scan of
     /// the textures.
     texture_pages: HashSet<usize>,
@@ -736,8 +779,7 @@ impl Renderer {
             shaders: vec![],
             programs: HashMap::default(),
             bad_programs: Default::default(),
-            uploads: Default::default(),
-            upload_longest: 0,
+            uploads: Uploads::default(),
             texture_pages: Default::default(),
             pass: None,
             zero,
@@ -944,8 +986,7 @@ impl Renderer {
     /// Submits what was recorded.
     pub fn submit(&mut self) {
         perf::add(&perf::SUBMITS, 1);
-        self.uploads.clear();
-        self.upload_longest = 0;
+        self.uploads.entries.clear();
         self.since_submit = 0;
         if !self.recording {
             return;
@@ -1501,7 +1542,7 @@ impl Renderer {
         } else {
             false
         };
-        if let Some(&b) = self.uploads.get(&(host, len)) {
+        if let Some(b) = self.uploads.get(host, len) {
             return b;
         }
         let (buf, off, dst) = self.stream(len as u64);
@@ -1509,8 +1550,7 @@ impl Renderer {
         if gpu {
             self.compose(host, len, (buf, off));
         }
-        self.uploads.insert((host, len), (buf, off));
-        self.upload_longest = self.upload_longest.max(len);
+        self.uploads.entries.insert((host, len), (self.uploads.generation, (buf, off)));
         (buf, off)
     }
 
@@ -1577,27 +1617,9 @@ impl Renderer {
         self.barrier();
     }
 
-    /// Drops the stream's copies of guest memory over `len` bytes at host address `host`.
-    fn drop_uploads(&mut self, host: usize, len: usize) {
-        if self.uploads.is_empty() {
-            return;
-        }
-        // Uploads starting in [host - longest, host + len) are the candidates.
-        let from = (host.saturating_sub(self.upload_longest), 0);
-        let hit: Vec<_> = self
-            .uploads
-            .range(from..(host + len, 0))
-            .map(|(&k, _)| k)
-            .filter(|&(h, l)| h < host + len && host < h + l)
-            .collect();
-        for k in hit {
-            self.uploads.remove(&k);
-        }
-    }
-
     /// The GPU wrote `len` bytes of guest memory at host address `host`: copies of it are stale.
     pub fn written(&mut self, host: usize, len: usize) {
-        self.drop_uploads(host, len);
+        self.uploads.invalidate(host, len);
         if len == 0 || !(host >> 16..=(host + len - 1) >> 16).any(|p| self.texture_pages.contains(&p)) {
             return;
         }
@@ -1802,7 +1824,7 @@ impl Renderer {
                     let (buffer, offset) = self.forward(host, len).unwrap();
                     self.barrier();
                     self.writebacks[k].again = true;
-                    self.drop_uploads(host, len);
+                    self.uploads.invalidate(host, len);
                     (buffer, offset, len as u64)
                 }
                 Some((host, len)) if writes => {
@@ -1832,7 +1854,7 @@ impl Renderer {
                                 again: false,
                                 before,
                             });
-                            self.drop_uploads(host, len);
+                            self.uploads.invalidate(host, len);
                             own.insert((host, len), (buffer, offset));
                             (buffer, offset)
                         }

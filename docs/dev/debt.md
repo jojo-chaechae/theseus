@@ -216,7 +216,7 @@ AnyPS5's `TechnicalDebt.md`.
   operands are errors naming the instruction
   ([translate.rs](../../packs/source/switch1/gpu/src/shader/translate.rs)). [correctness]
 - Draws copy reachable constant buffer prefixes (whole bindings for indirect loads), vertices and indices from guest memory into a stream buffer
-  each time (a copy is reused within a submission until the GPU writes over its source), and
+  each time (a copy is reused within a submission until a write to the same 64 KiB page or one aliased 4 GiB away), and
   re-read and compare each program's code to find its translation
   ([render.rs](../../packs/source/switch1/rt/src/render.rs)). [perf]
 - Rendering: targets stay in the GENERAL layout and every operation waits for all before it with

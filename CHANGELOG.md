@@ -4,6 +4,8 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` looks up stream uploads by address and size and checks page write stamps.
+
 - `switch1` skips unchanged pipeline and stencil commands within a render pass.
 
 - `switch1` searches sorted target ranges for texture overlaps and readback.
