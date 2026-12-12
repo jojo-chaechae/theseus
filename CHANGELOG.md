@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` writes back pairs of rows together for block-linear targets with whole 64-byte
+  row segments and an even height.
+
 - `switch1` copies uploads from live heap and physical regions under the memory map lock,
   avoiding a host page query for each buffer.
 

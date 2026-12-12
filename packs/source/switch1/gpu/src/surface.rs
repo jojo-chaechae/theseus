@@ -90,6 +90,27 @@ pub fn swizzle(rows: &[u8], row_bytes: usize, height: usize, block_height_log2: 
     let gobs_per_row = row_bytes.div_ceil(64);
     let block_rows = 8 << block_height_log2;
     let block_bytes = 512 << block_height_log2;
+    // Each pair of adjacent rows fills two 64-byte cache lines per GOB.
+    // Write all four pieces of each line before moving to the next GOB.
+    if row_bytes.is_multiple_of(64) && height.is_multiple_of(2) {
+        for y in (0..height).step_by(2) {
+            let row = (y / block_rows) * gobs_per_row * block_bytes + ((y % block_rows) / 8) * 512 + gob_offset(0, y);
+            let (a, b) = rows[y * row_bytes..(y + 2) * row_bytes].split_at(row_bytes);
+            for (i, (a, b)) in a.as_chunks::<64>().0.iter().zip(b.as_chunks::<64>().0).enumerate() {
+                let at = row + i * block_bytes;
+                let dst = &mut out[at..at + 320];
+                for half in 0..2 {
+                    let x = half * 32;
+                    let line = &mut dst[half * 256..][..64];
+                    line[..16].copy_from_slice(&a[x..x + 16]);
+                    line[16..32].copy_from_slice(&b[x..x + 16]);
+                    line[32..48].copy_from_slice(&a[x + 16..x + 32]);
+                    line[48..].copy_from_slice(&b[x + 16..x + 32]);
+                }
+            }
+        }
+        return;
+    }
     for y in 0..height {
         let row = (y / block_rows) * gobs_per_row * block_bytes + ((y % block_rows) / 8) * 512;
         let src = &rows[y * row_bytes..(y + 1) * row_bytes];
@@ -144,6 +165,24 @@ mod tests {
             for x in 0..row {
                 assert_eq!(out[y * row + x], (x * 7 + y * 13) as u8, "{x},{y}");
             }
+        }
+    }
+
+    #[test]
+    fn swizzle_row_pairs_match_individual_gob_offsets() {
+        for (row, height, bh) in [(64, 2, 0), (192, 18, 1), (256, 72, 3)] {
+            let rows: Vec<u8> = (0..row * height).map(|i| (i * 31 % 251) as u8).collect();
+            let mut expected = vec![0xee; block_linear_size(row, height, bh)];
+            let mut actual = expected.clone();
+            for y in 0..height {
+                for x in 0..row {
+                    let block = (y >> (3 + bh)) * (row / 64) + x / 64;
+                    let gob = (block << bh) + (y / 8) % (1 << bh);
+                    expected[gob * 512 + gob_offset(x, y)] = rows[y * row + x];
+                }
+            }
+            swizzle(&rows, row, height, bh, &mut actual);
+            assert_eq!(actual, expected);
         }
     }
 

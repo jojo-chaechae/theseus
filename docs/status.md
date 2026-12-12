@@ -59,6 +59,8 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   game's intro draws with all translate and pass `spirv-val`. Clears and draws run on the host
   GPU (Vulkan 1.3, dynamic rendering) into images that stand for render targets and depth
   buffers; a frame vi shows is first written back from its image if the GPU rendered to it.
+  Block-linear writebacks fill complete cache lines from pairs of rows when the width in bytes
+  is a multiple of 64 and the height is even.
   Draws build pipelines from the 3D state (vertex input, blending, depth and stencil, raster
   state, viewport and scissor 0) with constant buffers, vertices and indices copied from guest
   memory. For 16-bit and 32-bit indices the upload computes the vertex range in a single

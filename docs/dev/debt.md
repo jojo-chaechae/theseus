@@ -293,6 +293,8 @@ AnyPS5's `TechnicalDebt.md`.
   all 4096 cached view and sampler pairs. They are checked again on use. [perf]
 - The GPU write bitmap aliases pages 4 GiB apart and keeps bits until both write queues
   drain. False positives cost a range scan. [perf]
+- Target writeback still rearranges rows on the CPU. Odd heights and partial 64-byte row
+  segments use the general loop. [perf]
 - Uploads crossing guest regions or finding the memory map locked still call `mincore`
   to check the host pages. [perf]
 - Draws reuse scratch space but still decode the vertex layout and hash the pipeline key
