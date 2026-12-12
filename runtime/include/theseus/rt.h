@@ -51,6 +51,12 @@ void rt_interp_enter(ThCtx *c);
 uint64_t rt_interp_current(void);
 
 // Core helpers for platform packs.
+
+// From now on, indirect calls and tail calls to the guest function at `addr` run `fn` instead
+// (direct calls inside the guest's own code keep going to the guest function). A call already
+// running finishes in the guest function. rt_lookup_guest is the guest function, replaced or not.
+void rt_replace(uint64_t addr, ThGuestFn fn);
+ThGuestFn rt_lookup_guest(ThCtx *c, uint64_t addr);
 _Noreturn void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 // The guest image's loaded segments (ELF p_flags: 1 X, 2 W, 4 R); returns 0 past the last.

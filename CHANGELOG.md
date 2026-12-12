@@ -4,6 +4,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- Runtime: `rt_replace` puts a native function in place of a guest function for indirect calls
+  and tail calls (calls across modules included), at any time: replacing empties every thread's
+  lookup cache. `rt_lookup_guest` still reaches the guest function.
+
 - `switch1` GPU: syncpoint increments, semaphore releases and reports that follow compute work
   now wait for the host GPU to finish it (a timeline semaphore and a completion thread), instead
   of the GPU thread waiting for all work at the end of each such submission and before each

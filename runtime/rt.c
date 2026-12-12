@@ -9,6 +9,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,24 +51,70 @@ typedef struct {
 } LookupSlot;
 static __thread LookupSlot lookup_cache[LOOKUP_CACHE];
 
-ThGuestFn rt_lookup(ThCtx *c, uint64_t addr) {
-    LookupSlot *slot = &lookup_cache[(addr >> 2) & (LOOKUP_CACHE - 1)];
-    if (slot->addr == addr && slot->fn) return slot->fn;
+// Native functions standing in for guest functions (rt_replace): an open-addressed table that
+// only grows. A slot's address is claimed first and its function stored after, so a reader can
+// see a claimed slot without a function yet and takes the guest's code that time.
+#define REPLACED 4096
+static struct {
+    _Atomic uint64_t addr;
+    _Atomic(ThGuestFn) fn;
+} replaced[REPLACED];
+static _Atomic uint32_t replaced_count;
+// Bumped by every rt_replace; a thread whose cache is older empties it.
+static _Atomic uint32_t replaced_gen;
+static __thread uint32_t lookup_gen;
+
+void rt_replace(uint64_t addr, ThGuestFn fn) {
+    if (!addr) rt_fatal("rt_replace: address 0");
+    for (uint64_t i = addr >> 2;; i++) {
+        uint64_t want = 0;
+        if (atomic_compare_exchange_strong(&replaced[i % REPLACED].addr, &want, addr)) {
+            if (atomic_fetch_add(&replaced_count, 1) >= REPLACED / 2) rt_fatal("rt_replace: table full");
+        } else if (want != addr) {
+            continue;
+        }
+        atomic_store_explicit(&replaced[i % REPLACED].fn, fn, memory_order_release);
+        atomic_fetch_add_explicit(&replaced_gen, 1, memory_order_release);
+        return;
+    }
+}
+
+static ThGuestFn replacement(uint64_t addr) {
+    for (uint64_t i = addr >> 2;; i++) {
+        uint64_t a = atomic_load_explicit(&replaced[i % REPLACED].addr, memory_order_acquire);
+        if (a == addr) return atomic_load_explicit(&replaced[i % REPLACED].fn, memory_order_acquire);
+        if (!a) return NULL;
+    }
+}
+
+ThGuestFn rt_lookup_guest(ThCtx *c, uint64_t addr) {
     size_t lo = 0, hi = theseus_fn_count;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
         uint64_t a = theseus_fn_table[mid].addr;
-        if (a == addr) {
-            slot->addr = addr;
-            slot->fn = theseus_fn_table[mid].fn;
-            return slot->fn;
-        }
+        if (a == addr) return theseus_fn_table[mid].fn;
         if (a < addr) lo = mid + 1;
         else hi = mid;
     }
     // Code the build did not find: interpret it (and log it for the next build).
     c->pc = addr;
     return rt_interp_enter;
+}
+
+ThGuestFn rt_lookup(ThCtx *c, uint64_t addr) {
+    uint32_t gen = atomic_load_explicit(&replaced_gen, memory_order_acquire);
+    if (__builtin_expect(gen != lookup_gen, 0)) {
+        memset(lookup_cache, 0, sizeof lookup_cache);
+        lookup_gen = gen;
+    }
+    LookupSlot *slot = &lookup_cache[(addr >> 2) & (LOOKUP_CACHE - 1)];
+    if (slot->addr == addr && slot->fn) return slot->fn;
+    ThGuestFn fn = atomic_load_explicit(&replaced_count, memory_order_relaxed) ? replacement(addr) : NULL;
+    if (!fn) fn = rt_lookup_guest(c, addr);
+    if (fn == rt_interp_enter) return fn;
+    slot->addr = addr;
+    slot->fn = fn;
+    return fn;
 }
 
 void rt_svc(ThCtx *c, uint32_t imm, uint64_t pc) {
