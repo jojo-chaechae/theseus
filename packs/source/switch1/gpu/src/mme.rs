@@ -21,6 +21,7 @@ pub const MACROS: usize = 0x80;
 const CODE_WORDS: usize = 0x2000;
 const STEP_LIMIT: u64 = 1 << 26;
 
+#[derive(Clone)]
 pub struct Mme {
     code: Vec<u32>,
     starts: [u32; MACROS],

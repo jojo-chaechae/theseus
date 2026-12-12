@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: macro calls no longer allocate and clear a copy of macro memory each (about 8%
+  of the render thread).
+
 - `switch1`: recording turns off the driver's inline command flag (`nvnPrivate0`, located
   from title settings) so every command goes through a wrapper. The tested titles record
   without gaps. Copy row and image strides are recorded.

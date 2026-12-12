@@ -12,8 +12,8 @@
 
 use crate::render::{self, ColorClear, DepthClear, Dispatch, Draw, Layout, Renderer, Surface};
 use std::ffi::{CString, c_char, c_void};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use switch1_gpu::mme::{self, Mme};
 use switch1_gpu::shader;
@@ -157,7 +157,7 @@ struct State {
     upload: *mut u8,
     upload_left: u32,
     upload_sub: usize,
-    mme: Mme,
+    mme: Arc<Mme>,
     /// A macro call collecting its parameters: the macro, its subchannel and the parameters.
     call: Option<(usize, usize, Vec<u32>)>,
     draw: DrawState,
@@ -260,7 +260,7 @@ impl State {
             upload: std::ptr::null_mut(),
             upload_left: 0,
             upload_sub: 0,
-            mme: Mme::default(),
+            mme: Arc::default(),
             call: None,
             draw: DrawState::default(),
             dump: std::env::var_os("THESEUS_DUMP_SHADERS").map(std::path::PathBuf::from),
@@ -709,9 +709,9 @@ impl State {
         }
         if last {
             let (index, sub, params) = self.call.take().unwrap();
-            let mme = std::mem::take(&mut self.mme);
+            // A shared handle: a macro that loads code changes a copy, not the running one.
+            let mme = Arc::clone(&self.mme);
             let r = mme.run(index, &params, &mut MacroEngine { s: self, sub });
-            self.mme = mme;
             if let Err(e) = r {
                 fatal(e);
             }
@@ -744,10 +744,10 @@ impl State {
                 0xaf if cls == CLASS_COMPUTE => self.compute_launch(sub),
                 0x6d => self.inline_data(sub, v),
                 0x6c3 if cls != CLASS_INLINE => self.report(sub, v),
-                0x45 if cls == CLASS_3D => self.mme.set_code_pointer(v),
-                0x46 if cls == CLASS_3D => self.mme.load_code(v).unwrap_or_else(|e| fatal(e)),
-                0x47 if cls == CLASS_3D => self.mme.set_start_pointer(v),
-                0x48 if cls == CLASS_3D => self.mme.load_start(v).unwrap_or_else(|e| fatal(e)),
+                0x45 if cls == CLASS_3D => Arc::make_mut(&mut self.mme).set_code_pointer(v),
+                0x46 if cls == CLASS_3D => Arc::make_mut(&mut self.mme).load_code(v).unwrap_or_else(|e| fatal(e)),
+                0x47 if cls == CLASS_3D => Arc::make_mut(&mut self.mme).set_start_pointer(v),
+                0x48 if cls == CLASS_3D => Arc::make_mut(&mut self.mme).load_start(v).unwrap_or_else(|e| fatal(e)),
                 0x8e4..=0x8f3 if cls == CLASS_3D => self.constant_upload(sub, v),
                 0x585 | 0x586 | 0x5f8 | 0x674 if cls == CLASS_3D => self.draw_method(sub, m, v),
                 0x57a..=0x57c | 0x4c0 | 0x485 | 0x486 | 0x5f9..=0x5fe if cls == CLASS_3D => {
