@@ -219,9 +219,13 @@ AnyPS5's `TechnicalDebt.md`.
 - Shader translation: IADD.CC with .X, SHR.X, ISET.X, I2F and F2I other than 32-bit float
   operands are errors naming the instruction
   ([translate.rs](../../packs/source/switch1/gpu/src/shader/translate.rs)). [correctness]
-- Draws still copy reachable constant buffer prefixes (whole bindings for indirect loads), vertices
-  and indices from guest memory into a stream buffer. A copy is reused within a submission
-  until a write to the same 64 KiB page or one aliased 4 GiB away. Draws also re-read and compare each program's code to find its translation
+- Draws still copy reachable constant buffer prefixes (whole bindings for indirect loads) from
+  guest memory into a stream buffer, and vertices and indices too where a GPU write is on its way
+  to them, the device cannot import host memory, or indices are 8-bit, quads or use a restart
+  index other than all ones. A copy is reused within a submission
+  until a write to the same 64 KiB page or one aliased 4 GiB away. A constant, inline or copy
+  write the GPU makes over memory queued work reads in place waits for that work (whole
+  renderer finish); semaphore and report writes do not check. Draws also re-read and compare each program's code to find its translation
   ([render.rs](../../packs/source/switch1/rt/src/render.rs)). [perf]
 - Rendering: targets stay in the GENERAL layout and every operation waits for all before it with
   a full memory barrier; read-backs stall until the GPU is idle and swizzle on the CPU

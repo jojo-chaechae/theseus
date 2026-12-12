@@ -62,8 +62,8 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   Block-linear writebacks fill complete cache lines from pairs of rows when the width in bytes
   is a multiple of 64 and the height is even.
   Draws build pipelines from the 3D state (vertex input, blending, depth and stencil, raster
-  state, viewport and scissor 0) with constant buffers, vertices and indices copied from guest
-  memory. Constant uploads stop at the last readable word unless indexed dynamically.
+  state, viewport and scissor 0) with constant buffers copied from guest memory and vertices and
+  indices read in place where they can be (VK_EXT_external_memory_host). Constant uploads stop at the last readable word unless indexed dynamically.
   For 16-bit and 32-bit indices the upload computes the vertex range in a single
   fixed-width pass, except when expanding quads. Textures (2D, array, cube, the common color
   formats, BC1-BC7, ASTC LDR decoded on the CPU) are made from guest

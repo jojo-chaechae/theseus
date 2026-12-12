@@ -443,6 +443,8 @@ struct Slot {
     /// The timeline value its last submission signals.
     value: u64,
     keep: Vec<Buffer>,
+    /// Imports of guest memory dropped while the slot was recorded.
+    imports: Vec<vulkan::HostBuffer>,
     /// Pooled staging buffers and dropped targets' images in use until the slot is done.
     stage: Vec<Buffer>,
     dead: Vec<Image>,
@@ -722,6 +724,8 @@ pub struct Renderer {
     /// Programs that did not translate, with THESEUS_SKIP_BAD_SHADERS set.
     bad_programs: HashSet<u64>,
     uploads: Uploads,
+    /// Guest memory read in place.
+    imports: crate::host::Imports,
     /// The 64 KiB pages of host memory some texture covers: a write elsewhere needs no scan of
     /// the textures.
     texture_pages: HashSet<usize>,
@@ -854,6 +858,7 @@ impl Renderer {
                     ),
                     value: 0,
                     keep: vec![],
+                    imports: vec![],
                     stage: vec![],
                     dead: vec![],
                     images: vec![],
@@ -880,6 +885,7 @@ impl Renderer {
             gpu: gpu.clone(),
             timeline,
         });
+        let imports = crate::host::Imports::new(gpu.clone());
         Renderer {
             timeline,
             submitted: 0,
@@ -897,6 +903,7 @@ impl Renderer {
             programs: HashMap::default(),
             bad_programs: Default::default(),
             uploads: Uploads::default(),
+            imports,
             texture_pages: Default::default(),
             pass: None,
             zero,
@@ -958,6 +965,7 @@ impl Renderer {
             unsafe {
                 s.ready.append(&mut s.sent);
                 s.keep.clear();
+                s.imports.clear();
                 self.stage_pool.append(&mut s.stage);
                 trim_buffers(&mut self.stage_pool, BUFFER_POOL);
                 self.spare.append(&mut s.dead);
@@ -1198,6 +1206,7 @@ impl Renderer {
         // SAFETY: a timeline semaphore of the device.
         let done =
             check(unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }, "vkGetSemaphoreCounterValue");
+        crate::host::reached(done);
         let (current, recording) = (self.current, self.recording);
         let finished: Vec<bool> =
             self.slots.iter().enumerate().map(|(i, s)| (i != current || !recording) && s.value <= done).collect();
@@ -1268,6 +1277,7 @@ impl Renderer {
         let fences: Vec<_> = self.slots.iter().map(|s| s.fence).collect();
         // SAFETY: valid fences.
         unsafe { check(self.gpu.device.wait_for_fences(&fences, true, u64::MAX), "vkWaitForFences") };
+        crate::host::reached(self.submitted);
         self.apply(|_| true);
         self.apply_writebacks(|_| true);
     }
@@ -1811,6 +1821,31 @@ impl Renderer {
         }
         self.uploads.entries.insert((host, len), (self.uploads.generation, (buf, off)));
         (buf, off)
+    }
+
+    /// `len` bytes of guest memory at host address `host`, read in place by the work being
+    /// recorded, if they can be: no GPU write is on its way there and the memory is imported.
+    fn direct(&mut self, host: usize, len: usize) -> Option<(vk::Buffer, u64)> {
+        // The bitmap is coarse and aliased: check the GPU writes themselves when it hits.
+        if self.write_pages.overlaps(host, len)
+            && (self.pending.iter().any(|p| p.host < host + len && host < p.host + p.size)
+                || self.writebacks.iter().any(|w| w.host < host + len && host < w.host + w.before.len()))
+        {
+            return None;
+        }
+        self.begin();
+        let b = self.imports.get(host, len, &mut self.slots[self.current].imports)?;
+        crate::host::mark(host, len, self.submitted + 1);
+        Some(b)
+    }
+
+    /// Waits for the queued work that reads the `len` bytes at `host` in place, before they
+    /// change.
+    pub fn before_write(&mut self, host: usize, len: usize) {
+        if crate::host::read_in_flight(host, len) {
+            perf::add(&perf::ZERO_COPY_WAITS, 1);
+            self.finish();
+        }
     }
 
     /// The copy of `len` bytes at host address `host` that a compute program recorded in the
@@ -3196,52 +3231,71 @@ impl Renderer {
             if out_count == 0 {
                 return;
             }
-            let src: &[u8] = if d.indexed {
+            let (host, src): (usize, &[u8]) = if d.indexed {
                 let bytes = count as u64 * size;
                 let src = crate::gpu::translate(va_of(r[0x5f2], r[0x5f3]) + first * size, bytes) as usize;
                 self.settle(src, bytes as usize);
-                Self::mem(src, bytes as usize)
+                (src, Self::mem(src, bytes as usize))
             } else {
-                &[]
+                (0, &[])
             };
             let wide = if d.indexed { size.max(2) as usize } else { 4 };
-            let (buf, off, dst) = self.stream(out_count as u64 * wide as u64);
-            let (mut min, mut max) = (u32::MAX, 0);
-            let marker = restart.then_some(r[0x592]);
-            if !quads && size == 2 {
-                (min, max) = copy_indices(src, dst, marker, |b| u16::from_le_bytes(b) as u32);
-            } else if !quads && size == 4 {
-                (min, max) = copy_indices(src, dst, marker, u32::from_le_bytes);
-            } else {
-                let at = |i: usize| -> u32 {
-                    if !d.indexed {
-                        return (first as u32).wrapping_add(i as u32);
-                    }
-                    match size {
-                        1 => src[i] as u32,
-                        2 => u16::from_le_bytes([src[2 * i], src[2 * i + 1]]) as u32,
-                        _ => u32::from_le_bytes(src[4 * i..4 * i + 4].try_into().unwrap()),
-                    }
-                };
-                for (k, out) in dst.chunks_exact_mut(wide).take(out_count as usize).enumerate() {
-                    // A quad's vertices 0 1 2 3 make the triangles 0 1 2 and 0 2 3.
-                    let i = if quads { k / 6 * 4 + [0, 1, 2, 0, 2, 3][k % 6] } else { k };
-                    let mut v = at(i);
-                    if restart && v == r[0x592] {
-                        v = u32::MAX;
-                    } else {
-                        min = min.min(v);
-                        max = max.max(v);
-                    }
-                    out.copy_from_slice(&v.to_le_bytes()[..wide]);
-                }
-            }
-            if min > max {
-                return;
-            }
-            let base = if d.indexed { r[0x50d] as i32 as i64 } else { 0 };
             let ty = if wide == 2 { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 };
-            (out_count, min as i64 + base, max as i64 + base + 1, Some((buf, off, ty, -(min as i32))))
+            let base = if d.indexed { r[0x50d] as i32 as i64 } else { 0 };
+            // Indices the host GPU reads as they are: 16 or 32 bits, aligned, with the restart
+            // index Vulkan has (all ones) if any.
+            let marker = restart.then_some(r[0x592]);
+            let in_place = d.indexed
+                && !quads
+                && (size == 2 || size == 4)
+                && host.is_multiple_of(size as usize)
+                && marker.is_none_or(|m| m == u32::MAX >> (32 - 8 * size));
+            if in_place && let Some((buf, off)) = self.direct(host, src.len()) {
+                let (min, max) = if size == 2 {
+                    index_range(src, marker, |b| u16::from_le_bytes(b) as u32)
+                } else {
+                    index_range(src, marker, u32::from_le_bytes)
+                };
+                if min > max {
+                    return;
+                }
+                (count, min as i64 + base, max as i64 + base + 1, Some((buf, off, ty, -(min as i32))))
+            } else {
+                let (buf, off, dst) = self.stream(out_count as u64 * wide as u64);
+                let (mut min, mut max) = (u32::MAX, 0);
+                if !quads && size == 2 {
+                    (min, max) = copy_indices(src, dst, marker, |b| u16::from_le_bytes(b) as u32);
+                } else if !quads && size == 4 {
+                    (min, max) = copy_indices(src, dst, marker, u32::from_le_bytes);
+                } else {
+                    let at = |i: usize| -> u32 {
+                        if !d.indexed {
+                            return (first as u32).wrapping_add(i as u32);
+                        }
+                        match size {
+                            1 => src[i] as u32,
+                            2 => u16::from_le_bytes([src[2 * i], src[2 * i + 1]]) as u32,
+                            _ => u32::from_le_bytes(src[4 * i..4 * i + 4].try_into().unwrap()),
+                        }
+                    };
+                    for (k, out) in dst.chunks_exact_mut(wide).take(out_count as usize).enumerate() {
+                        // A quad's vertices 0 1 2 3 make the triangles 0 1 2 and 0 2 3.
+                        let i = if quads { k / 6 * 4 + [0, 1, 2, 0, 2, 3][k % 6] } else { k };
+                        let mut v = at(i);
+                        if restart && v == r[0x592] {
+                            v = u32::MAX;
+                        } else {
+                            min = min.min(v);
+                            max = max.max(v);
+                        }
+                        out.copy_from_slice(&v.to_le_bytes()[..wide]);
+                    }
+                }
+                if min > max {
+                    return;
+                }
+                (out_count, min as i64 + base, max as i64 + base + 1, Some((buf, off, ty, -(min as i32))))
+            }
         } else {
             let (first, count) = (r[0x35d] as i64, r[0x35e]);
             if count == 0 {
@@ -3311,7 +3365,11 @@ impl Renderer {
                 continue;
             }
             let host = crate::gpu::translate(start, end - start) as usize;
-            let (buf, off) = self.guest(host, (end - start) as usize);
+            let len = (end - start) as usize;
+            let (buf, off) = match self.direct(host, len) {
+                Some(b) => b,
+                None => self.guest(host, len),
+            };
             buffers.push(buf);
             offsets.push(off);
             strides.push(stride);
@@ -4133,6 +4191,18 @@ fn copy_indices<const N: usize>(
         let v = decode(bytes);
         let skip = restart == Some(v);
         *out = if skip { [0xff; N] } else { bytes };
+        min = min.min(if skip { u32::MAX } else { v });
+        max = max.max(if skip { 0 } else { v });
+    }
+    (min, max)
+}
+
+/// The smallest and largest index in `src`, without the restart index.
+fn index_range<const N: usize>(src: &[u8], restart: Option<u32>, decode: impl Fn([u8; N]) -> u32) -> (u32, u32) {
+    let (mut min, mut max) = (u32::MAX, 0);
+    for &bytes in src.as_chunks::<N>().0 {
+        let v = decode(bytes);
+        let skip = restart == Some(v);
         min = min.min(if skip { u32::MAX } else { v });
         max = max.max(if skip { 0 } else { v });
     }

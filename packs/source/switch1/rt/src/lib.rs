@@ -23,6 +23,7 @@ use switch1_gpu::surface;
 
 mod audio;
 mod gpu;
+mod host;
 mod perf;
 mod pipeline;
 mod png;

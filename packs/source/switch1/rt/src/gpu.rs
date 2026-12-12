@@ -97,6 +97,17 @@ fn settle(host: *mut u8, size: usize) {
     }
 }
 
+/// Waits for queued work that reads the `size` bytes at `host` in place before the GPU's work
+/// being decoded changes them.
+fn before_write(host: *mut u8, size: usize) {
+    if size != 0
+        && crate::host::read_in_flight(host as usize, size)
+        && let Some(r) = RENDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        r.before_write(host as usize, size);
+    }
+}
+
 /// See `gpu_syncpt_later` in horizon.h.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpu_syncpt_later(id: u32, inc: u32) -> i32 {
@@ -323,6 +334,7 @@ impl State {
         }
         let bytes = len as u64 * lines as u64;
         self.upload = if bytes != 0 { translate(dst, bytes) } else { std::ptr::null_mut() };
+        before_write(self.upload, bytes as usize);
         self.wrote(self.upload, bytes as usize);
         self.upload_left = bytes as u32;
         self.upload_sub = sub;
@@ -376,6 +388,7 @@ impl State {
                     let d = translate(dst + i * pitch_out, len);
                     // What compute programs or targets wrote there has to be in memory.
                     settle(s, len as usize);
+                    before_write(d, len as usize);
                     // SAFETY: both ranges are mapped; they may overlap.
                     unsafe { std::ptr::copy(s, d, len as usize) };
                     self.wrote(d, len as usize);
@@ -403,6 +416,7 @@ impl State {
         }
         let va = va_of(r[0x8e1], r[0x8e2]) + offset as u64;
         r[0x8e3] = offset + 4;
+        before_write(translate(va, 4), 4);
         write_u32(va, v);
         self.wrote(translate(va, 4), 4);
     }

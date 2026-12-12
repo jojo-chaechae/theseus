@@ -133,7 +133,9 @@ the state it was made with, not the next draw's) and takes constant buffer uploa
 A stage's constant buffer slot is bound by BindGroups (0x904 + 8 per stage: vertex, two
 tessellation stages, geometry, pixel; bit 0 valid, bits 4-8 the slot) to the buffer 0x8e0-0x8e2
 select. NVN binds them with their largest size (64 KiB), past the end of the memory behind
-them.
+them. Vertices and indices (16 or 32 bits, aligned, restart index none or all ones) are read where
+the guest wrote them, through guest memory imported with VK_EXT_external_memory_host, unless a
+GPU write is on its way there; `THESEUS_NO_ZERO_COPY=1` copies them instead.
 `THESEUS_DUMP_SHADERS=<dir>` writes each new program a draw uses as `<stage>-<offset>-<hash>.bin`
 (stage 0 VertexA ... 5 Fragment, the offset from 0x582; local data, never committed).
 `cargo run --release -p theseus-switch1-gpu --example dis -- <file>` lists its instructions.

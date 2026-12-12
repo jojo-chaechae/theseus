@@ -4,6 +4,13 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: draws read vertices and indices where the guest wrote them, through guest memory
+  imported with VK_EXT_external_memory_host, instead of copying them, unless a GPU write is on its
+  way there. The runtime reports unmapped and replaced pages so stale imports are dropped; a
+  constant, inline or copy write over memory that queued work reads waits for it.
+  `THESEUS_NO_ZERO_COPY=1` copies as before. In the reference game the bytes copied per frame fall
+  from 28 MB to 15 MB and the walk replay runs at about 41 fps instead of 38.5.
+
 - `switch1` `audout:u`: Stop releases the buffers still appended, as Horizon does. A Unity title
   waited for them forever when it stopped its output.
 

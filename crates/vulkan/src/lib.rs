@@ -39,6 +39,8 @@ pub struct Gpu {
     pub custom_border_color: bool,
     /// The most anisotropy a sampler may ask for.
     pub max_anisotropy: f32,
+    /// VK_EXT_external_memory_host, when the device has it, and the alignment of what it imports.
+    host_memory: Option<(ext::external_memory_host::Device, u64)>,
 }
 
 impl Gpu {
@@ -103,10 +105,9 @@ impl Gpu {
         // SAFETY: valid physical device.
         let dext = unsafe { instance.enumerate_device_extension_properties(physical) }
             .map_err(vkerr("vkEnumerateDeviceExtensionProperties"))?;
-        let swapchain =
-            surface && dext.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == khr::swapchain::NAME));
-        let mut custom_border_color =
-            dext.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == ext::custom_border_color::NAME));
+        let available_ext = |name: &CStr| dext.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == name));
+        let swapchain = surface && available_ext(khr::swapchain::NAME);
+        let mut custom_border_color = available_ext(ext::custom_border_color::NAME);
         if custom_border_color {
             let mut cb = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut cb);
@@ -117,6 +118,10 @@ impl Gpu {
         let mut dext: Vec<*const c_char> = if swapchain { vec![khr::swapchain::NAME.as_ptr()] } else { vec![] };
         if custom_border_color {
             dext.push(ext::custom_border_color::NAME.as_ptr());
+        }
+        let host_memory = available_ext(ext::external_memory_host::NAME);
+        if host_memory {
+            dext.push(ext::external_memory_host::NAME.as_ptr());
         }
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
@@ -173,6 +178,13 @@ impl Gpu {
         let device = unsafe { instance.create_device(physical, &dinfo, None) }.map_err(vkerr("vkCreateDevice"))?;
         // SAFETY: the queue the device was made with.
         let queue = Mutex::new(unsafe { device.get_device_queue(family, 0) });
+        let host_memory = host_memory.then(|| {
+            let mut p = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p);
+            // SAFETY: valid physical device and query chain.
+            unsafe { instance.get_physical_device_properties2(physical, &mut p2) };
+            (ext::external_memory_host::Device::new(&instance, &device), p.min_imported_host_pointer_alignment)
+        });
         Ok(Gpu {
             _entry: entry,
             instance,
@@ -187,6 +199,7 @@ impl Gpu {
             mirror_clamp_to_edge,
             custom_border_color,
             max_anisotropy,
+            host_memory,
         })
     }
 
@@ -293,6 +306,76 @@ impl Buffer {
 }
 
 impl Drop for Buffer {
+    fn drop(&mut self) {
+        // SAFETY: the owner made sure the GPU is done with it.
+        unsafe {
+            self.gpu.device.destroy_buffer(self.buffer, None);
+            self.gpu.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// Host memory the GPU reads and writes in place (VK_EXT_external_memory_host): a buffer over
+/// memory the program owns, which must stay mapped, and not be replaced, while the buffer lives.
+pub struct HostBuffer {
+    gpu: Arc<Gpu>,
+    pub buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+}
+
+// The memory is the program's; users synchronise with the GPU themselves.
+unsafe impl Send for HostBuffer {}
+
+impl HostBuffer {
+    /// The alignment of what can be imported, if the device imports host memory at all.
+    pub fn alignment(gpu: &Gpu) -> Option<u64> {
+        gpu.host_memory.as_ref().map(|h| h.1)
+    }
+
+    /// A buffer over the `size` bytes at `ptr`, both aligned to [`Self::alignment`].
+    ///
+    /// # Safety
+    /// The memory must stay mapped, and not be replaced, until the buffer is dropped and the GPU
+    /// is done with it.
+    pub unsafe fn import(gpu: &Arc<Gpu>, ptr: *mut u8, size: u64, usage: vk::BufferUsageFlags) -> Result<HostBuffer> {
+        let Some((host, align)) = &gpu.host_memory else {
+            return Err("the device cannot import host memory".into());
+        };
+        if !(ptr as u64 | size).is_multiple_of(*align) || size == 0 {
+            return Err(format!("host memory at {ptr:?} ({size:#x} bytes) is not aligned to {align:#x}"));
+        }
+        let ty = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
+        let d = &gpu.device;
+        // SAFETY: the caller's memory; valid device and create infos.
+        unsafe {
+            let mut props = vk::MemoryHostPointerPropertiesEXT::default();
+            (host.fp().get_memory_host_pointer_properties_ext)(d.handle(), ty, ptr.cast(), &mut props)
+                .result()
+                .map_err(vkerr("vkGetMemoryHostPointerPropertiesEXT"))?;
+            let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ty);
+            let buffer = d
+                .create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).push_next(&mut external), None)
+                .map_err(vkerr("vkCreateBuffer"))?;
+            let req = d.get_buffer_memory_requirements(buffer);
+            let bits = req.memory_type_bits & props.memory_type_bits;
+            let memory = gpu.memory_type(bits, vk::MemoryPropertyFlags::empty()).and_then(|t| {
+                let mut import = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(ty).host_pointer(ptr.cast());
+                let info =
+                    vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(t).push_next(&mut import);
+                d.allocate_memory(&info, None).map_err(vkerr("vkAllocateMemory (host memory)"))
+            });
+            let memory = memory.inspect_err(|_| d.destroy_buffer(buffer, None))?;
+            if let Err(e) = d.bind_buffer_memory(buffer, memory, 0) {
+                d.destroy_buffer(buffer, None);
+                d.free_memory(memory, None);
+                return Err(vkerr("vkBindBufferMemory")(e));
+            }
+            Ok(HostBuffer { gpu: gpu.clone(), buffer, memory })
+        }
+    }
+}
+
+impl Drop for HostBuffer {
     fn drop(&mut self) {
         // SAFETY: the owner made sure the GPU is done with it.
         unsafe {

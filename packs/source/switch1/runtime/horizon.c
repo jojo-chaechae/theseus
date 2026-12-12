@@ -146,6 +146,50 @@ static Region query(uint64_t addr) {
     return (Region){gap_start, ASPACE_END - gap_start, MS_FREE, 0, 0};
 }
 
+// Host pages that were unmapped or replaced, for the GPU's imports of guest memory: entry
+// seq % CHANGES is the seq'th change. Written with mem_lock held.
+#define CHANGES 64
+static struct {
+    uint64_t addr, size;
+} changes[CHANGES];
+static uint64_t changes_seq;
+
+static void pages_changed(uint64_t addr, uint64_t size) {
+    changes[changes_seq % CHANGES].addr = addr;
+    changes[changes_seq % CHANGES].size = size;
+    __atomic_store_n(&changes_seq, changes_seq + 1, __ATOMIC_RELEASE);
+}
+
+uint64_t gpu_host_seq(void) { return __atomic_load_n(&changes_seq, __ATOMIC_ACQUIRE); }
+
+// The changes from *seq on, up to max of them, into out (address, size pairs); *seq moves past
+// them. -1 if some were overwritten before they were read.
+int gpu_host_changes(uint64_t *seq, uint64_t *out, int max) {
+    pthread_mutex_lock(&mem_lock);
+    int n = 0;
+    if (changes_seq - *seq > CHANGES) {
+        n = -1;
+        *seq = changes_seq;
+    }
+    for (; n >= 0 && n < max && *seq < changes_seq; n++, ++*seq) {
+        out[2 * n] = changes[*seq % CHANGES].addr;
+        out[2 * n + 1] = changes[*seq % CHANGES].size;
+    }
+    pthread_mutex_unlock(&mem_lock);
+    return n;
+}
+
+// The bounds of the ordinary, unlocked memory around addr; 0 if it is not such memory.
+int gpu_host_region(uint64_t addr, uint64_t *lo, uint64_t *hi) {
+    pthread_mutex_lock(&mem_lock);
+    Region r = query(addr);
+    int ok = r.state == MS_NORMAL && !(r.attr & ATTR_LOCKED);
+    *lo = r.addr;
+    *hi = r.addr + r.size;
+    pthread_mutex_unlock(&mem_lock);
+    return ok;
+}
+
 // Most vertex and constant buffers lie entirely in one live heap or physical
 // region. Keep its mapping stable through the copy. Gaps may still have pages
 // pinned by the GPU, so let the caller probe the host mapping in that case.
@@ -267,8 +311,10 @@ static void svc_set_heap_size(ThCtx *c) {
     pthread_mutex_lock(&mem_lock);
     if (size > heap_size) {
         map_fixed(HEAP_BASE + heap_size, size - heap_size);
+        pages_changed(HEAP_BASE + heap_size, size - heap_size);
     } else if (size < heap_size) {
         munmap((void *)(HEAP_BASE + size), heap_size - size);
+        pages_changed(HEAP_BASE + size, heap_size - size);
     }
     region_set(HEAP_BASE, heap_size > size ? heap_size : size, MS_FREE, 0, 0);
     heap_size = size;
@@ -292,6 +338,8 @@ static uint32_t check_map(uint64_t dst, uint64_t src, uint64_t size, int unmap) 
 }
 
 static void move_pages(uint64_t from, uint64_t to, uint64_t size) {
+    pages_changed(from, size);
+    pages_changed(to, size);
     void *p = mremap((void *)from, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)to);
     if (p == MAP_FAILED) rt_fatal("switch1: cannot move %#llx+%#llx to %#llx: %s", (unsigned long long)from,
                                   (unsigned long long)size, (unsigned long long)to, strerror(errno));
@@ -346,10 +394,14 @@ static void svc_map_physical_memory(ThCtx *c, int unmap) {
         uint64_t n = r.addr + r.size < end ? r.addr + r.size - a : end - a;
         if (!unmap && r.state == MS_FREE) {
             munmap((void *)a, n); // what an earlier unmap left to the GPU, if anything
+            pages_changed(a, n);
             map_fixed(a, n);
             region_set(a, n, MS_NORMAL, ATTR_PHYS, PERM_R | PERM_W);
         } else if (unmap && r.state != MS_FREE && (r.attr & ATTR_PHYS)) {
-            if (!keep) munmap((void *)a, n);
+            if (!keep) {
+                munmap((void *)a, n);
+                pages_changed(a, n);
+            }
             region_set(a, n, MS_FREE, 0, 0);
         }
         a += n;
@@ -452,6 +504,7 @@ static void svc_map_shared_memory(ThCtx *c, int unmap) {
         rc = RC_INVALID_CURRENT_MEMORY;
     } else if (unmap) {
         munmap((void *)addr, size);
+        pages_changed(addr, size);
         region_set(addr, size, MS_FREE, 0, 0);
     } else {
         void *p = mmap((void *)addr, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, o->memfd, 0);

@@ -20,6 +20,8 @@ pub static PASSES: AtomicU64 = AtomicU64::new(0);
 pub static BARRIERS: AtomicU64 = AtomicU64::new(0);
 pub static SHADER_NS: AtomicU64 = AtomicU64::new(0);
 /// Why the GPU was waited for: a pending readback, a compute writeback, a draw after a compute launch, a flush of a target.
+/// Writes on the GPU's behalf that waited for queued work reading the memory in place.
+pub static ZERO_COPY_WAITS: AtomicU64 = AtomicU64::new(0);
 /// Target writebacks done, and those dropped because newer targets cover their memory.
 pub static WRITEBACKS: AtomicU64 = AtomicU64::new(0);
 pub static WRITEBACKS_DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -61,7 +63,7 @@ pub fn frame() {
     let frames = g(&FRAMES);
     let draw_ms = ms(g(&DRAW_NS));
     eprintln!(
-        "[perf] t={:.0}s fps {:.1} | draws {} passes {} barriers {} dispatches {} submits {} | finish {}x {:.0}ms (readback {} writeback {} sync {} flush {}) | writebacks {} dropped {} | slot wait {:.0}ms | draw {:.0}ms shader {:.0}ms | hash {}x {}MB {:.0}ms | upload {}x {:.0}ms | {frames} frames {:.2}ms/frame draw {:.2}ms/frame",
+        "[perf] t={:.0}s fps {:.1} | draws {} passes {} barriers {} dispatches {} submits {} | finish {}x {:.0}ms (readback {} writeback {} sync {} flush {}) | writebacks {} dropped {} zero-copy waits {} | slot wait {:.0}ms | draw {:.0}ms shader {:.0}ms | hash {}x {}MB {:.0}ms | upload {}x {:.0}ms | {frames} frames {:.2}ms/frame draw {:.2}ms/frame",
         now.duration_since(start).as_secs_f64(),
         frames as f64 / dt,
         g(&DRAWS),
@@ -77,6 +79,7 @@ pub fn frame() {
         g(&WHY[3]),
         g(&WRITEBACKS),
         g(&WRITEBACKS_DROPPED),
+        g(&ZERO_COPY_WAITS),
         ms(g(&SLOT_WAITS_NS)),
         draw_ms,
         ms(g(&SHADER_NS)),
