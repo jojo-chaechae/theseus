@@ -139,7 +139,10 @@ A recorded stream, as in mkw-recomp's op log, plus the resource model needed to 
 
 - Extract at build time, key by hash of code + control data, translate to SPIR-V, compile for the target, pack.
 - Pipeline lists from play are saved per game and fed back into prewarm and into the next build.
-- Missing shader: log and skip the draw, never crash.
+- Shader or pipeline not precompiled (the user skipped the build-time step, or play reached one the bake missed):
+  translate and compile it on first use, save it to the disk cache, and log it, so the next build or prewarm
+  includes it. The draw waits for it; it is never skipped.
+- Shader that does not translate: fatal, naming the program.
 
 ## 5. Replacement levels: from lifted binary to native source
 
