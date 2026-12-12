@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` vi ticks at the host display's refresh rate instead of 60 Hz when a game pack asks
+  (`vi_follow_host_refresh`).
+
 - Game packs, format v0: `packs/game/<name>/game.pack` names a title, the builds it supports by
   module build ID, native C hooks called on entry to guest functions, and settings
   (`THESEUS_SET_<NAME>`). The builder links the pack for a title it names and refuses builds it does

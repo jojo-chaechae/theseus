@@ -229,7 +229,8 @@ AnyPS5's `TechnicalDebt.md`.
   X8B8G8R8 (pitch or block linear). Decoded frames are taken in order, whatever surface the VIC
   names. The syncpoints move at once; buffer pinning hands out 32-bit addresses that are never
   reused ([srv_nvdrv.c](../../packs/source/switch1/runtime/srv_nvdrv.c)). [partial]
-- `vi`: queued buffers are taken in order at 60 Hz without waiting on their fences; only one
+- `vi`: queued buffers are taken in order at 60 Hz (the host refresh rate when a game pack asks)
+  without waiting on their fences; the swap interval a title queues with is ignored; only one
   layer's frames are shown (a second is fatal) and only A8B8G8R8 surfaces; one display at
   1280x720; no producer listeners; closing a layer leaves it allocated
   ([srv_vi.c](../../packs/source/switch1/runtime/srv_vi.c)). [silent-stub]

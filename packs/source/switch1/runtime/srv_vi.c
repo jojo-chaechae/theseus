@@ -1,6 +1,7 @@
 // "vi:u", "vi:s", "vi:m": the display. A title draws into buffers it hands to a layer's buffer
 // queue, an Android BufferQueue spoken to through binder parcels (IHOSBinderDriver). A display
-// thread ticks at 60 Hz: it signals the vsync events and takes the oldest queued buffer of each
+// thread ticks at 60 Hz (or, when a game pack asks for it, at the host display's refresh rate;
+// see vi_follow_host_refresh): it signals the vsync events and takes the oldest queued buffer of each
 // layer as the one on screen, releasing the one before, and hands it to the display (rt/). Only
 // one layer's frames can be shown. The fence a title queues a buffer with is not waited on.
 #define _GNU_SOURCE // nanosleep
@@ -46,6 +47,17 @@ static struct {
     KObj *vsync;
     int started;
 } vi = {.lock = PTHREAD_MUTEX_INITIALIZER, .released = PTHREAD_COND_INITIALIZER};
+
+// Tick at the host display's refresh rate instead of 60 Hz.
+static int follow_host;
+
+void vi_follow_host_refresh(void) { __atomic_store_n(&follow_host, 1, __ATOMIC_RELAXED); }
+
+// The display thread's tick in ns.
+static long tick_ns(void) {
+    uint32_t mhz = __atomic_load_n(&follow_host, __ATOMIC_RELAXED) ? switch1_display_refresh_mhz() : 0;
+    return mhz ? (long)(1000000000000ull / mhz) : 16666667;
+}
 
 // Frames queued on any layer since boot (vi_frames: hid replays recorded input by it).
 static uint64_t queued_frames;
@@ -101,7 +113,7 @@ static void *display_thread(void *arg) {
         int32_t crop[4];
         uint32_t transform = 0;
         int have_frame = 0;
-        next.tv_nsec += 16666667;
+        next.tv_nsec += tick_ns();
         if (next.tv_nsec >= 1000000000) {
             next.tv_nsec -= 1000000000;
             next.tv_sec++;

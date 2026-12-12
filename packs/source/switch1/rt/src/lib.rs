@@ -86,7 +86,17 @@ fn open_screen() -> Result<Screen, String> {
     let surface = window.vulkan_surface(gpu.raw_instance())?;
     let size = window.size();
     let presenter = vulkan::Presenter::new(gpu, surface, size.0, size.1)?;
+    REFRESH_MHZ.store((window.refresh_hz() * 1000.0) as u32, Ordering::Relaxed);
     Ok(Screen { window, presenter, size })
+}
+
+/// The refresh rate of the window's display in mHz; 0 before the window opens or without one.
+static REFRESH_MHZ: AtomicU32 = AtomicU32::new(0);
+
+/// The window display's refresh rate in mHz, for vi's tick (0: unknown or no window).
+#[unsafe(no_mangle)]
+pub extern "C" fn switch1_display_refresh_mhz() -> u32 {
+    REFRESH_MHZ.load(Ordering::Relaxed)
 }
 
 /// Player 1's buttons from the keyboard (NpadButton bits) and the left stick.

@@ -237,6 +237,9 @@ extern const uint64_t switch1_user_id[2];
 uint64_t vi_layer_new(void);
 // How many frames the title has queued to vi since it started.
 uint64_t vi_frames(void);
+// For a game pack whose title paces itself by measured frame time: vi's display thread ticks
+// (signals vsync, shows a frame) at the host display's refresh rate from now on, not 60 Hz.
+void vi_follow_host_refresh(void);
 
 // The GPU (rt/src/gpu.rs): runs a submission's GPFIFO entries, with nvdrv's lock held. gpu_translate
 // (srv_nvdrv.c) is the guest memory behind a GPU address range; an unmapped one stops the program.
@@ -258,6 +261,8 @@ void switch1_display_frame(const void *mem, uint64_t size, uint32_t width, uint3
                            uint32_t layout, uint32_t block_height_log2, uint64_t format, const int32_t crop[4],
                            uint32_t transform);
 void switch1_display_poll(void);
+// The window display's refresh rate in mHz; 0 when unknown or there is no window.
+uint32_t switch1_display_refresh_mhz(void);
 uint64_t switch1_input(int32_t sticks[4]);
 
 // sm.c and the services it lists (srv_*.c)

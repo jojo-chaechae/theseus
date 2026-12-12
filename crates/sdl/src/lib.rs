@@ -45,6 +45,17 @@ struct SdlAudioStream {
     _private: [u8; 0],
 }
 
+/// SDL_DisplayMode, up to the refresh rate.
+#[repr(C)]
+struct SdlDisplayMode {
+    display: u32,
+    format: u32,
+    w: c_int,
+    h: c_int,
+    pixel_density: f32,
+    refresh_rate: f32,
+}
+
 unsafe extern "C" {
     fn SDL_Init(flags: u32) -> bool;
     fn SDL_SetHint(name: *const c_char, value: *const c_char) -> bool;
@@ -61,6 +72,8 @@ unsafe extern "C" {
     fn SDL_GetError() -> *const c_char;
     fn SDL_CreateWindow(title: *const c_char, w: c_int, h: c_int, flags: u64) -> *mut SdlWindow;
     fn SDL_Vulkan_CreateSurface(w: *mut SdlWindow, instance: *mut c_void, alloc: *const c_void, out: *mut u64) -> bool;
+    fn SDL_GetDisplayForWindow(w: *mut SdlWindow) -> u32;
+    fn SDL_GetCurrentDisplayMode(display: u32) -> *const SdlDisplayMode;
     fn SDL_GetWindowSizeInPixels(w: *mut SdlWindow, width: *mut c_int, height: *mut c_int) -> bool;
     fn SDL_PollEvent(e: *mut SdlEvent) -> bool;
     fn SDL_OpenGamepad(id: u32) -> *mut c_void;
@@ -146,6 +159,13 @@ impl Window {
         // SAFETY: valid window and out pointers.
         unsafe { SDL_GetWindowSizeInPixels(self.raw, &mut w, &mut h) };
         (w.max(0) as u32, h.max(0) as u32)
+    }
+
+    /// The refresh rate of the display the window is on, in Hz; 0 when SDL does not know it.
+    pub fn refresh_hz(&self) -> f32 {
+        // SAFETY: valid window; SDL returns a mode it owns, or null.
+        let mode = unsafe { SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(self.raw)) };
+        if mode.is_null() { 0.0 } else { unsafe { (*mode).refresh_rate } }
     }
 
     /// The events since the last call.
