@@ -789,7 +789,13 @@ impl Renderer {
                     inherit = Some(t.image.image);
                 }
             }
-            if !covered {
+            // Memory a depth buffer held all of has its contents on the host only (depth buffers
+            // are not written back), so what other targets write back there is not waited for.
+            let in_depth = stale.iter().any(|h| {
+                let t = &self.targets[h];
+                t.surface.depth && t.host <= host && host + size <= t.host + t.size
+            });
+            if !covered && !in_depth {
                 self.settle(host, size);
             }
             // Written back later, without waiting: the GPU is still using it.

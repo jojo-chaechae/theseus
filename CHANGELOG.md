@@ -4,6 +4,8 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` does not wait for the GPU when a new color target lies inside the memory of a depth
+  buffer: what the depth buffer holds is not read as color.
 - `switch1` copies a color array or cube texture whose layers are render targets of its size and
   format from those targets on the GPU, instead of waiting for them to reach guest memory. Breath
   of the Wild reads a two-layer 640x360 array and a 64x64 cube that way every frame.
