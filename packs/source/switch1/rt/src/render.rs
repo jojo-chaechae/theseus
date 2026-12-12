@@ -490,6 +490,28 @@ impl WritePages {
     }
 }
 
+/// A direct view of a whole target or guest texture. Recheck the address mapping
+/// and the original texture's hash deadline even if the pool entries match.
+#[derive(Clone, Copy)]
+struct DirectView {
+    host: usize,
+    size: usize,
+    until: u64,
+}
+
+/// A resolved ordinary texture and sampler. The guest may rewrite either pool entry
+/// without changing the handle, so compare both entries before reusing the pair.
+#[derive(Clone, Copy)]
+struct Sample {
+    header: [u32; 8],
+    sampler: [u32; 8],
+    kind: shader::TextureKind,
+    address: u64,
+    direct: DirectView,
+    generation: (u64, u64),
+    pair: (vk::ImageView, vk::Sampler),
+}
+
 pub struct Renderer {
     gpu: Arc<Gpu>,
     pool: vk::CommandPool,
@@ -515,6 +537,9 @@ pub struct Renderer {
     zero: Buffer,
     /// Textures by header, samplers by entry.
     textures: HashMap<[u32; 8], Texture>,
+    samples: Box<[Option<Sample>]>,
+    /// Invalidate resolved pairs when written() drops any direct view.
+    texture_writes: u64,
     parts: HashMap<[u32; 8], Part>,
     /// Depth copies of color textures sampled with depth comparison, by texture header.
     compare_copies: HashMap<[u32; 8], CompareCopy>,
@@ -628,6 +653,8 @@ impl Renderer {
             texture_pages: Default::default(),
             pass: None,
             zero,
+            samples: vec![None; 4096].into_boxed_slice(),
+            texture_writes: 0,
             textures: HashMap::new(),
             parts: HashMap::new(),
             compare_copies: HashMap::new(),
@@ -1486,6 +1513,7 @@ impl Renderer {
             if t.host < host + len && host < t.host + t.size {
                 t.checked = 0;
                 t.direct = None;
+                self.texture_writes += 1;
             }
         }
     }
@@ -1765,6 +1793,22 @@ impl Renderer {
         }
         let tw = read_words::<8>(va_of(r[0x55d], r[0x55e]) + ti as u64 * 32);
         let sw = read_words::<8>(va_of(r[0x557], r[0x558]) + si as u64 * 32);
+        let slot = ti as usize % self.samples.len();
+        let ordinary = !t.depth && !trace && !env_flag!("THESEUS_LIST_TEX") && !env_flag!("THESEUS_TRACE_CBUF");
+        if ordinary
+            && let Some(hit) = &self.samples[slot]
+            && hit.generation == (self.hazards, self.texture_writes)
+            && self.epoch <= hit.direct.until
+            && hit.kind == t.kind
+            && hit.header == tw
+            && hit.sampler == sw
+            && crate::gpu::translate(hit.address, 1) as usize == hit.direct.host
+            && (hit.direct.size == 1
+                || crate::gpu::translate(hit.address, hit.direct.size as u64) as usize == hit.direct.host)
+        {
+            return hit.pair;
+        }
+        let sampler_entry = sw;
         let tic = Tic::decode(&tw).unwrap_or_else(|e| fatal(format!("texture header {ti:#x}: {e}")));
         if !tic.normalized || tic.msaa != 0 {
             fatal(format!("a texture of unnormalized coordinates or multisamples ({tic:x?}) is not implemented"));
@@ -1799,7 +1843,19 @@ impl Renderer {
             k => fatal(format!("{k:?} textures are not implemented")),
         };
         let tsc = Tsc::decode(&sw);
-        (self.texture(&tw, &tic, ty, t.depth, (tsc.min_lod, tsc.max_lod)), sampler)
+        let (view, direct) = self.texture(&tw, &tic, ty, t.depth, (tsc.min_lod, tsc.max_lod));
+        if ordinary && let Some(direct) = direct {
+            self.samples[slot] = Some(Sample {
+                header: tw,
+                sampler: sampler_entry,
+                kind: t.kind,
+                address: tic.address,
+                direct,
+                generation: (self.hazards, self.texture_writes),
+                pair: (view, sampler),
+            });
+        }
+        (view, sampler)
     }
 
     /// A view of the texture of header `tw` (`tic`) of type `ty`, sampled with depth comparison
@@ -1812,7 +1868,7 @@ impl Renderer {
         ty: vk::ImageViewType,
         compare: bool,
         lods: (f32, f32),
-    ) -> vk::ImageView {
+    ) -> (vk::ImageView, Option<DirectView>) {
         use tex::Kind;
         let layers = match tic.kind {
             Kind::D2 | Kind::D2NoMipmap if tic.depth == 1 => 1,
@@ -1872,7 +1928,7 @@ impl Renderer {
             && self.epoch.wrapping_sub(t.checked) <= t.stable.min(23)
             && crate::gpu::translate(tic.address, t.size as u64) as usize == host
         {
-            return view;
+            return (view, Some(DirectView { host, size: t.size, until: t.checked + t.stable.min(23) }));
         }
         // A texture of another shape than the color target at its address reads the target's
         // memory as the GPU would (below), with what the GPU rendered written back first.
@@ -1917,9 +1973,12 @@ impl Renderer {
             }
             if compare && !s.depth {
                 let src = (image.image, image.format, image.width, image.height, image.levels, image.layers);
-                return self.compare_view(tw, src, version, &v);
+                return (self.compare_view(tw, src, version, &v), None);
             }
-            return image.view_of(&v).unwrap_or_else(|e| fatal(e));
+            // A whole target is sampled in place. A cropped or layered copy must
+            // check the versions of its sources on each use.
+            let view = image.view_of(&v).unwrap_or_else(|e| fatal(e));
+            return (view, whole.then_some(DirectView { host, size: 1, until: u64::MAX }));
         }
 
         // Guest memory.
@@ -2175,7 +2234,7 @@ impl Renderer {
             let i = &t.image;
             let src = (i.image, i.format, i.width, i.height, i.levels, i.layers);
             let version = t.version;
-            return self.compare_view(tw, src, version, &v);
+            return (self.compare_view(tw, src, version, &v), None);
         }
         let view = t.image.view_of(&v).unwrap_or_else(|e| fatal(e));
         // Pending target copies are queued only during target creation, which advances
@@ -2187,8 +2246,9 @@ impl Renderer {
             && !self.writebacks.iter().any(|w| w.host < host + size && host < w.host + w.before.len())
         {
             t.direct = Some((self.hazards, ty, view));
+            return (view, Some(DirectView { host, size, until: t.checked + t.stable.min(23) }));
         }
-        view
+        (view, None)
     }
 
     /// A view like `v` of a depth copy of color image `src` (image, format, width, height,

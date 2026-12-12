@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` reuses resolved texture views and samplers for direct reads after checking both
+  pool entries, the mapping and the texture’s next hash check.
+
 - `switch1` builds a Vulkan descriptor update template once per shader and fills its bindings
   without allocating lists of descriptor writes on every draw.
 

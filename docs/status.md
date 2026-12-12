@@ -62,9 +62,12 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   Draws build pipelines from the 3D state (vertex input, blending, depth and stencil, raster
   state, viewport and scissor 0) with constant buffers, vertices and indices copied from guest
   memory. For 16-bit and 32-bit indices the upload computes the vertex range in a single
-  fixed-width pass, except when expanding quads. Textures (2D, array, cube; the common color formats, BC1-BC7, ASTC LDR decoded on the CPU) are made from guest
+  fixed-width pass, except when expanding quads. Textures (2D, array, cube, the common color
+  formats, BC1-BC7, ASTC LDR decoded on the CPU) are made from guest
   memory or, over a render target, use its image. Ordinary views of unchanged guest textures
-  can be reused until the next hash check, a guest write or a new GPU writer. Depth comparisons on R16 and R32F reuse a depth
+  can be reused until the next hash check, a guest write or a new GPU writer. A cache indexed
+  by texture header number pairs these views and whole target views with samplers, checking
+  both pool entries and the mapping on reuse. Depth comparisons on R16 and R32F reuse a depth
   copy and its transfer buffer. Target writes, texture uploads and layer or mip copies invalidate
   the cached contents. The renderer reuses completed target images and transfer buffers,
   evicting the oldest returns first. After compute writes, batches of 300 draws share a fence
