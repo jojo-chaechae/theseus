@@ -4,6 +4,11 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: a draw whose bindings match the last draw with the same descriptor layout in the
+  same submission reuses that draw's descriptor set and skips the rebind. About 60% of
+  descriptor writes were repeats; the reference game's draw time goes from about 8.2 to about
+  7.8 ms per frame, with no measurable fps change (the guest's submit thread is the limit).
+
 - `switch1`: a GPU write is matched against the programs compared this submission by 64 KiB
   page instead of against a list of every one, which each constant-buffer write walked. The
   reference game's walk goes from about 71 to about 76 fps.

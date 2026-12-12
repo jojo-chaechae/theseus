@@ -469,7 +469,7 @@ const SETS: u32 = 256;
 
 /// The offsets in a shader's descriptor update template refer to this layout.
 /// Only the bindings the shader reads have entries.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Bindings {
     buffers: [vk::DescriptorBufferInfo; shader::CBUFS as usize],
     storage: [vk::DescriptorBufferInfo; pipeline::STORAGE as usize],
@@ -477,6 +477,16 @@ struct Bindings {
 }
 
 impl Bindings {
+    /// Whether `self` and `other` hold the same entries, byte for byte (padding that differs
+    /// only costs a set).
+    fn same(&self, other: &Bindings) -> bool {
+        let bytes = |b: &Bindings| {
+            // SAFETY: plain data, read as bytes.
+            unsafe { std::slice::from_raw_parts(std::ptr::from_ref(b).cast::<u8>(), std::mem::size_of::<Bindings>()) }
+        };
+        bytes(self) == bytes(other)
+    }
+
     fn template(gpu: &Gpu, layout: vk::DescriptorSetLayout, shader: &Shader) -> Option<vk::DescriptorUpdateTemplate> {
         use std::mem::{offset_of, size_of};
         let mut entries = vec![];
@@ -548,6 +558,8 @@ struct Compiled {
 #[derive(PartialEq)]
 struct Pass {
     pipeline: Option<vk::Pipeline>,
+    /// The descriptor sets bound for the graphics stages.
+    sets: Option<[vk::DescriptorSet; 2]>,
     stencil: Option<[u32; 16]>,
     raster: Option<[u32; 17]>,
     depth_state: Option<[u32; 11]>,
@@ -835,6 +847,9 @@ pub struct Renderer {
     /// each guest submission (the CPU may have written) and each write of the GPU's over a
     /// program compared since (`code_pages`).
     code_stamp: u64,
+    /// By descriptor update template: the entries last written with it, the set, and the
+    /// submission it was recorded in.
+    last_sets: HashMap<u64, (Box<Bindings>, vk::DescriptorSet, u64)>,
     /// The stamp each 64 KiB page (aliased every 4 GiB) last had a program compared in.
     code_pages: Box<[u64; 65536]>,
     /// Changes whenever a new target or GPU write could overlap a cached texture view.
@@ -1010,6 +1025,7 @@ impl Renderer {
             samplers: HashMap::default(),
             epoch: 1,
             code_stamp: 1,
+            last_sets: HashMap::default(),
             code_pages: vec![0; 65536].into_boxed_slice().try_into().unwrap(),
             hazards: 0,
             hazard_log: Vec::new(),
@@ -2195,7 +2211,6 @@ impl Renderer {
 
     /// The descriptor set of program `i`, with the constant buffers it reads and its textures.
     fn descriptors(&mut self, i: usize, cbufs: &[(u64, u32)], data: &mut Bindings) -> vk::DescriptorSet {
-        let set = self.descriptor_set();
         let mask = self.shaders[i].shader.cbufs;
 
         for (n, &(va, size)) in cbufs.iter().enumerate() {
@@ -2287,12 +2302,31 @@ impl Renderer {
             };
             data.storage[j] = vk::DescriptorBufferInfo { buffer, offset, range };
         }
-        if let Some(template) = self.shaders[i].template {
-            // SAFETY: the set is unused, and all entries in this shader's template
-            // point at the corresponding initialized fields of data.
-            unsafe {
-                self.gpu.device.update_descriptor_set_with_template(set, template, std::ptr::from_ref(data).cast())
-            };
+        let Some(template) = self.shaders[i].template else { return self.descriptor_set() };
+        // The set written last with this template, if it was made for the same entries in what
+        // is being recorded (sets are not changed once written).
+        let key = vk::Handle::as_raw(template);
+        if let Some((last, set, at)) = self.last_sets.get(&key)
+            && *at == self.submitted
+            && self.recording
+            && last.same(data)
+        {
+            return *set;
+        }
+        let set = self.descriptor_set();
+        // SAFETY: the set is unused, and all entries in this shader's template
+        // point at the corresponding initialized fields of data.
+        unsafe { self.gpu.device.update_descriptor_set_with_template(set, template, std::ptr::from_ref(data).cast()) };
+        let at = self.submitted;
+        match self.last_sets.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let e = e.get_mut();
+                *e.0 = *data;
+                (e.1, e.2) = (set, at);
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert((Box::new(*data), set, at));
+            }
         }
         set
     }
@@ -3610,6 +3644,7 @@ impl Renderer {
         {
             let pass = Pass {
                 pipeline: None,
+                sets: None,
                 stencil: None,
                 raster: None,
                 depth_state: None,
@@ -3712,7 +3747,11 @@ impl Renderer {
                 dev.cmd_bind_pipeline(c, vk::PipelineBindPoint::GRAPHICS, pipe);
                 pass.pipeline = Some(pipe);
             }
-            dev.cmd_bind_descriptor_sets(c, vk::PipelineBindPoint::GRAPHICS, self.pipelines.layout, 0, sets, &[]);
+            let bound = [sets[0], sets.get(1).copied().unwrap_or_default()];
+            if pass.sets != Some(bound) {
+                pass.sets = Some(bound);
+                dev.cmd_bind_descriptor_sets(c, vk::PipelineBindPoint::GRAPHICS, self.pipelines.layout, 0, sets, &[]);
+            }
             if !buffers.is_empty() {
                 dev.cmd_bind_vertex_buffers2(c, 0, buffers, offsets, None, Some(strides));
             }
