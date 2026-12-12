@@ -540,6 +540,8 @@ struct Compiled {
     code: Vec<u8>,
     module: vk::ShaderModule,
     shader: Shader,
+    /// The [`Renderer::code_stamp`] it was last found unchanged in guest memory at.
+    checked: u64,
 }
 
 /// The attachments of an open dynamic rendering: color views, depth view, render area.
@@ -823,6 +825,11 @@ pub struct Renderer {
     samplers: HashMap<[u32; 8], vk::Sampler>,
     /// Submissions so far.
     epoch: u64,
+    /// Programs found unchanged at the same stamp need no second comparison: it moves on with
+    /// each guest submission (the CPU may have written) and each write of the GPU's over a
+    /// program compared since (`code_checked`, host ranges).
+    code_stamp: u64,
+    code_checked: Vec<(usize, usize)>,
     /// Changes whenever a new target or GPU write could overlap a cached texture view.
     hazards: u64,
     /// The host ranges of the latest changes of `hazards` (its value after, start, end), oldest
@@ -995,6 +1002,8 @@ impl Renderer {
             spare: vec![],
             samplers: HashMap::default(),
             epoch: 1,
+            code_stamp: 1,
+            code_checked: vec![],
             hazards: 0,
             hazard_log: Vec::new(),
             draws: 0,
@@ -1220,6 +1229,8 @@ impl Renderer {
     /// settle or flush makes one of those in the middle of a guest's).
     pub fn end_guest_submission(&mut self) {
         self.epoch += 1;
+        self.code_stamp += 1;
+        self.code_checked.clear();
         self.submit();
     }
 
@@ -2015,6 +2026,10 @@ impl Renderer {
     /// The GPU wrote `len` bytes of guest memory at host address `host`: copies of it are stale.
     pub fn written(&mut self, host: usize, len: usize) {
         self.uploads.invalidate(host, len);
+        if self.code_checked.iter().any(|&(a, b)| a < host + len && host < b) {
+            self.code_stamp += 1;
+            self.code_checked.clear();
+        }
         if len == 0 || !(host >> 16..=(host + len - 1) >> 16).any(|p| self.texture_pages.contains(&p)) {
             return;
         }
@@ -2059,11 +2074,20 @@ impl Renderer {
         if let Some(known) = self.programs.get(&va) {
             for &i in known {
                 let sh = &self.shaders[i];
+                if sh.opts != *opts {
+                    continue;
+                }
+                if sh.checked == self.code_stamp {
+                    return Some(i);
+                }
                 let len = (sh.code.len() - skip) as u64;
-                if sh.opts == *opts && crate::gpu::mapped(va, len) == len {
+                if crate::gpu::mapped(va, len) == len {
+                    let host = crate::gpu::translate(va, len);
                     // SAFETY: mapped guest memory.
-                    let now = unsafe { std::slice::from_raw_parts(crate::gpu::translate(va, len), len as usize) };
+                    let now = unsafe { std::slice::from_raw_parts(host, len as usize) };
                     if now == &sh.code[skip..] {
+                        self.shaders[i].checked = self.code_stamp;
+                        self.code_checked.push((host as usize, host as usize + len as usize));
                         perf::since(&perf::SHADER_NS, t0);
                         return Some(i);
                     }
@@ -2116,7 +2140,7 @@ impl Renderer {
         );
         known.push(self.shaders.len());
         let template = Bindings::template(&self.gpu, self.pipelines.set_layout, &shader);
-        self.shaders.push(Compiled { template, opts: opts.clone(), code, module, shader });
+        self.shaders.push(Compiled { template, opts: opts.clone(), code, module, shader, checked: 0 });
         Some(self.shaders.len() - 1)
     }
 

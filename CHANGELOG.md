@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: a program found unchanged in guest memory is not compared again until the next
+  guest submission or a GPU write over it (about 4% of the render thread).
+
 - `switch1`: macro calls collect their parameters in one reused buffer instead of a new one
   each (about 3% of the render thread in allocation).
 
