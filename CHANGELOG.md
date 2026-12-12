@@ -4,6 +4,12 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- Runtime platform layer (PAL, [pal.h](runtime/include/theseus/pal.h)): page size, fixed
+  mappings, address-keyed waiting, the fault pc and a per-thread pointer, with a POSIX (Linux)
+  implementation. The core runtime uses it instead of Linux calls and no longer uses `__thread`,
+  which the PS4's ELF loader does not set up. No change in speed on the reference game (about 92
+  fps either way, three interleaved runs each).
+
 - `switch1`: the render thread keeps the GPU mappings it found last (by 64 KiB block, until the
   page table changes) and finds constant buffers, vertex buffers and texture handles through
   them, not through nvdrv; the page table generation is a shared counter, not a call. The

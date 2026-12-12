@@ -1,13 +1,13 @@
 // Source platform pack "a64-linux-test": static AArch64 Linux programs that use a handful of
 // syscalls. It exists to test the CPU front end against qemu-aarch64 before a real console
 // platform; it is the smallest possible OS layer.
+#include "theseus/pal.h"
 #include "theseus/rt.h"
 
 #include <errno.h>
-#include <linux/futex.h>
 #include <sched.h>
+#include <stdint.h>
 #include <stdlib.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 // Per guest thread. Thread ids are our own, not the host's: the parent needs the child's id before
@@ -24,6 +24,12 @@ static LinuxThread *me(void) {
     LinuxThread *t = rt_thread_data();
     return t ? t : &main_thread;
 }
+
+enum {
+    L_FUTEX_WAIT = 0,
+    L_FUTEX_WAKE = 1,
+    L_FUTEX_PRIVATE_FLAG = 128,
+};
 
 enum {
     L_CLONE_VM = 0x100,
@@ -70,7 +76,7 @@ static _Noreturn void thread_exit(int code) {
     if (!t) _exit(code); // the main thread: see docs/dev/debt.md
     if (t->clear_ctid) {
         __atomic_store_n((int32_t *)t->clear_ctid, 0, __ATOMIC_SEQ_CST);
-        syscall(SYS_futex, (int32_t *)t->clear_ctid, FUTEX_WAKE, 1, NULL, NULL, 0);
+        pal_wake((uint32_t *)t->clear_ctid, 1);
     }
     free(t);
     rt_thread_exit();
@@ -102,12 +108,21 @@ void plat_svc(ThCtx *c, uint32_t imm) {
         me()->clear_ctid = c->x[0];
         c->x[0] = (uint64_t)me()->tid;
         return;
-    case 98: { // futex: guest addresses are host addresses, and the timespec layout is the same
-        int cmd = (int)c->x[1] & ~(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
-        if (cmd != FUTEX_WAIT && cmd != FUTEX_WAKE && cmd != FUTEX_WAIT_BITSET && cmd != FUTEX_WAKE_BITSET)
-            rt_fatal("a64-linux-test: futex op %#llx", (unsigned long long)c->x[1]);
-        c->x[0] = ret(syscall(SYS_futex, c->x[0], c->x[1], c->x[2], c->x[3], c->x[4], c->x[5]));
-        return;
+    case 98: { // futex: guest addresses are host addresses. WAIT with a relative timeout and WAKE.
+        int cmd = (int)c->x[1] & ~L_FUTEX_PRIVATE_FLAG;
+        if (cmd == L_FUTEX_WAIT) {
+            const int64_t *ts = (const int64_t *)c->x[3]; // tv_sec, tv_nsec: the same on both sides
+            int e = pal_wait((uint32_t *)c->x[0], (uint32_t)c->x[2], ts ? ts[0] * 1000000000 + ts[1] : -1);
+            c->x[0] = e ? (uint64_t)(int64_t)-e : 0;
+            return;
+        }
+        if (cmd == L_FUTEX_WAKE) {
+            // Linux returns how many woke; the PAL does not know, so this says none did.
+            pal_wake((uint32_t *)c->x[0], (int32_t)c->x[2]);
+            c->x[0] = 0;
+            return;
+        }
+        rt_fatal("a64-linux-test: futex op %#llx", (unsigned long long)c->x[1]);
     }
     case 124: // sched_yield
         c->x[0] = ret(sched_yield());

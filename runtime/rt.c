@@ -1,6 +1,6 @@
 // Core runtime: guest image mapping, function lookup, traps, and the process entry.
-#define _GNU_SOURCE
 #include <xmmintrin.h>
+#include "theseus/pal.h"
 #include "theseus/rt.h"
 
 #include <errno.h>
@@ -32,12 +32,15 @@ extern const uint32_t theseus_abi_version;
 extern const char theseus_miss_log[];
 
 _Noreturn void rt_fatal(const char *fmt, ...) {
+    char msg[1024] = "theseus: ";
+    size_t n = strlen(msg);
     va_list ap;
     va_start(ap, fmt);
-    fputs("theseus: ", stderr);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
+    int m = vsnprintf(msg + n, sizeof msg - n - 1, fmt, ap);
     va_end(ap);
+    n = m < 0 ? n : n + (size_t)m < sizeof msg - 1 ? n + (size_t)m : sizeof msg - 2;
+    msg[n++] = '\n';
+    write(2, msg, n);
     _exit(70);
 }
 
@@ -49,7 +52,27 @@ typedef struct {
     uint64_t addr;
     ThGuestFn fn;
 } LookupSlot;
-static __thread LookupSlot lookup_cache[LOOKUP_CACHE];
+
+typedef struct ThThread ThThread;
+
+// The core's state for one host thread (pal_tls), made on the thread's first need.
+typedef struct {
+    LookupSlot cache[LOOKUP_CACHE];
+    uint32_t gen; // replaced_gen when the cache was last emptied
+    ThThread *self; // NULL on threads rt_thread_spawn did not start
+} RtLocal;
+
+static RtLocal *local_new(void) {
+    RtLocal *l = calloc(1, sizeof *l);
+    if (!l) rt_fatal("out of memory for a thread's runtime state");
+    pal_set_tls(l);
+    return l;
+}
+
+static inline RtLocal *local(void) {
+    RtLocal *l = pal_tls();
+    return __builtin_expect(l != NULL, 1) ? l : local_new();
+}
 
 // Native functions standing in for guest functions (rt_replace): an open-addressed table that
 // only grows. A slot's address is claimed first and its function stored after, so a reader can
@@ -62,7 +85,6 @@ static struct {
 static _Atomic uint32_t replaced_count;
 // Bumped by every rt_replace; a thread whose cache is older empties it.
 static _Atomic uint32_t replaced_gen;
-static __thread uint32_t lookup_gen;
 
 void rt_replace(uint64_t addr, ThGuestFn fn) {
     if (!addr) rt_fatal("rt_replace: address 0");
@@ -102,12 +124,13 @@ ThGuestFn rt_lookup_guest(ThCtx *c, uint64_t addr) {
 }
 
 ThGuestFn rt_lookup(ThCtx *c, uint64_t addr) {
+    RtLocal *l = local();
     uint32_t gen = atomic_load_explicit(&replaced_gen, memory_order_acquire);
-    if (__builtin_expect(gen != lookup_gen, 0)) {
-        memset(lookup_cache, 0, sizeof lookup_cache);
-        lookup_gen = gen;
+    if (__builtin_expect(gen != l->gen, 0)) {
+        memset(l->cache, 0, sizeof l->cache);
+        l->gen = gen;
     }
-    LookupSlot *slot = &lookup_cache[(addr >> 2) & (LOOKUP_CACHE - 1)];
+    LookupSlot *slot = &l->cache[(addr >> 2) & (LOOKUP_CACHE - 1)];
     if (slot->addr == addr && slot->fn) return slot->fn;
     ThGuestFn fn = atomic_load_explicit(&replaced_count, memory_order_relaxed) ? replacement(addr) : NULL;
     if (!fn) fn = rt_lookup_guest(c, addr);
@@ -189,17 +212,15 @@ _Noreturn void rt_trap(ThCtx *c, uint64_t pc, const char *why) {
 
 // ---- threads -----------------------------------------------------------------------------
 
-typedef struct {
+struct ThThread {
     ThCtx ctx;
     void *data;
     jmp_buf exit;
-} ThThread;
-
-static __thread ThThread *th_self;
+};
 
 static void *thread_main(void *arg) {
     ThThread *t = arg;
-    th_self = t;
+    local()->self = t;
     if (setjmp(t->exit) == 0) {
         // A return the host stack has no frame for (the guest returned or jumped above its
         // entry) lands here with pc saying where to go on; 0 is the entry's own return.
@@ -211,6 +232,8 @@ static void *thread_main(void *arg) {
         }
     }
     free(t);
+    free(pal_tls());
+    pal_set_tls(NULL);
     return NULL;
 }
 
@@ -231,13 +254,18 @@ void rt_thread_spawn(const ThCtx *init, void *data) {
     if (e) rt_fatal("cannot start a host thread: %s", strerror(e));
 }
 
-void *rt_thread_data(void) { return th_self ? th_self->data : NULL; }
+static ThThread *self(void) {
+    RtLocal *l = pal_tls();
+    return l ? l->self : NULL;
+}
+
+void *rt_thread_data(void) { return self() ? self()->data : NULL; }
 
 _Noreturn void rt_thread_exit(void) {
-    if (!th_self) rt_fatal("rt_thread_exit on the main guest thread");
+    if (!self()) rt_fatal("rt_thread_exit on the main guest thread");
     // Skips the lifted and interpreted frames of this thread; none of them own anything that
     // must be released except the interpreter's (see docs/dev/debt.md).
-    longjmp(th_self->exit, 1);
+    longjmp(self()->exit, 1);
 }
 
 // ---- guest image -------------------------------------------------------------------------
@@ -249,11 +277,10 @@ static void rd(const uint8_t *b, size_t len, size_t off, void *out, size_t n) {
 }
 
 static void map_range(uint64_t start, uint64_t end) {
-    void *p = mmap((void *)start, end - start, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    if (p == MAP_FAILED || (uint64_t)p != start)
+    int e = pal_map_fixed(start, end - start);
+    if (e)
         rt_fatal("image: cannot map guest range %#llx-%#llx: %s", (unsigned long long)start,
-                 (unsigned long long)end, strerror(errno));
+                 (unsigned long long)end, strerror(e));
 }
 
 static struct {
@@ -284,7 +311,8 @@ static void load_image(const char *path) {
     rd(b, len, 0x20, &phoff, 8);
     rd(b, len, 0x36, &phentsize, 2);
     rd(b, len, 0x38, &phnum, 2);
-    uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+    // Segments that share a host page share its mapping (read-write: see docs/dev/debt.md).
+    uint64_t page = pal_page_size();
 
     // Page ranges of all segments, merged, then mapped once each.
     uint64_t rs[64][2];
@@ -367,12 +395,7 @@ const char *th_game_setting(const char *name) {
 
 static void on_fault(int sig, siginfo_t *si, void *uc) {
     char msg[256];
-    unsigned long long host_pc = 0;
-#if defined(__linux__) && defined(__x86_64__)
-    host_pc = (unsigned long long)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
-#else
-    (void)uc;
-#endif
+    unsigned long long host_pc = pal_fault_pc(uc);
     uint64_t fn = rt_interp_current();
     int n = snprintf(msg, sizeof msg, "theseus: %s at address %#llx (host pc %#llx)%s", sig == SIGBUS ? "bus error" : "memory fault",
                      (unsigned long long)(uintptr_t)si->si_addr, host_pc, fn ? "" : "\n");

@@ -559,6 +559,7 @@ fn build(args: &[String]) -> Result<(), String> {
     let mut cmd = cc_command(&a);
     cmd.arg("-I").arg(rt.join("include")).args(&objs);
     cmd.args(c_sources(&rt)?);
+    cmd.arg("-DTHESEUS_PAL_POSIX").arg(rt.join("pal/posix.c"));
     cmd.args(c_sources(&plat)?);
     let settings = work.join("game_settings.c");
     let text = game.as_ref().map_or_else(gamepack::no_settings_c, |g| g.settings_c());
