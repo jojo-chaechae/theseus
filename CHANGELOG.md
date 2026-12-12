@@ -4,6 +4,8 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` reuses the transfer buffer for depth comparisons on color textures and skips the
+  copy when the source is unchanged.
 - `switch1` samples an R16 or R32F texture with depth comparison through a D16 or D32F copy of it.
   The hardware compares against those color formats as against depth; Vulkan compares only with
   depth formats and this GPU has no comparison for R16_UNORM, so the lookup was undefined. Breath

@@ -232,7 +232,7 @@ struct Target {
     version: u64,
 }
 
-/// A number that changes with each write to a target.
+/// A unique version for each target write, texture upload or level copy.
 fn write_count() -> u64 {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -262,6 +262,8 @@ struct Part {
 /// A texture made from guest memory: its image, the guest memory (host address and size) and
 /// that memory's hash when it was copied, and the submission it was last checked in.
 struct Texture {
+    /// Changes on guest uploads and on each level copied from a target.
+    version: u64,
     image: Image,
     host: usize,
     size: usize,
@@ -272,6 +274,15 @@ struct Texture {
     /// Levels (and layers, as indexes into the level list) holding a copy of a target: its host
     /// address and version.
     copied: HashMap<usize, (usize, u64)>,
+}
+
+/// A depth copy and the transfer buffer used to refresh it on the same queue.
+struct CompareCopy {
+    image: Image,
+    buffer: Buffer,
+    version: u64,
+    color: Vec<vk::BufferImageCopy>,
+    depth: Vec<vk::BufferImageCopy>,
 }
 
 /// A command buffer, its fence, and what it uses that has to live until it is done: buffers and
@@ -387,7 +398,7 @@ pub struct Renderer {
     textures: HashMap<[u32; 8], Texture>,
     parts: HashMap<[u32; 8], Part>,
     /// Depth copies of color textures sampled with depth comparison, by texture header.
-    compare_copies: HashMap<[u32; 8], Image>,
+    compare_copies: HashMap<[u32; 8], CompareCopy>,
     /// Buffers and target images to reuse: allocating is slow.
     stage_pool: Vec<Buffer>,
     read_pool: Vec<Buffer>,
@@ -1576,6 +1587,8 @@ impl Renderer {
             if !shaped(&s) {
                 fatal(format!("a texture ({tic:x?}) of a depth buffer ({s:x?}) of another shape"));
             }
+            // A color target can only supply a single layer here, even for a cropped view.
+            let version = target.version;
             let image =
                 if whole { &mut self.targets.get_mut(&host).unwrap().image } else { self.part(tw, host, tic, layers) };
             let (format, aspect, swizzle) = if s.depth {
@@ -1599,7 +1612,7 @@ impl Renderer {
             }
             if compare && !s.depth {
                 let src = (image.image, image.format, image.width, image.height, image.levels, image.layers);
-                return self.compare_view(tw, src, &v);
+                return self.compare_view(tw, src, version, &v);
             }
             return image.view_of(&v).unwrap_or_else(|e| fatal(e));
         }
@@ -1728,8 +1741,10 @@ impl Renderer {
             )
             .unwrap_or_else(|e| fatal(e));
             self.texture_pages.extend((host >> 16)..=((host + size.max(1) - 1) >> 16));
-            self.textures
-                .insert(*tw, Texture { image, host, size, hash: 0, checked: 0, stable: 0, copied: HashMap::new() });
+            self.textures.insert(
+                *tw,
+                Texture { image, host, size, version: 0, hash: 0, checked: 0, stable: 0, copied: HashMap::new() },
+            );
         }
         let t = &self.textures[tw];
         // A texture that has not changed for a while is checked every few submissions instead of at
@@ -1749,6 +1764,7 @@ impl Renderer {
             }
             let t = self.textures.get_mut(tw).unwrap();
             if fresh || h != t.hash {
+                t.version = write_count();
                 t.copied.clear();
                 t.stable = 0;
             } else {
@@ -1796,6 +1812,7 @@ impl Renderer {
                 )
                 .extent(vk::Extent3D { width: w, height: hh, depth: 1 });
             let t = self.textures.get_mut(tw).unwrap();
+            t.version = write_count();
             if drawn {
                 t.copied.remove(&i);
             } else {
@@ -1825,20 +1842,20 @@ impl Renderer {
         if compare && !f.z24s8 {
             let i = &t.image;
             let src = (i.image, i.format, i.width, i.height, i.levels, i.layers);
-            return self.compare_view(tw, src, &v);
+            let version = t.version;
+            return self.compare_view(tw, src, version, &v);
         }
         t.image.view_of(&v).unwrap_or_else(|e| fatal(e))
     }
 
     /// A view like `v` of a depth copy of color image `src` (image, format, width, height,
     /// levels, layers), for sampling with depth comparison: the hardware compares against an R16
-    /// or R32F texture as it would against D16 or D32F (Breath of the Wild's volumetric light
-    /// marches a half-size R16 copy of its shadow cascades that way), and Vulkan compares only
-    /// with depth formats. The copy is made again at each use, through a buffer.
+    /// or R32F texture as it would against D16 or D32F. Vulkan compares only with depth formats.
     fn compare_view(
         &mut self,
         tw: &[u32; 8],
         src: (vk::Image, vk::Format, u32, u32, u32, u32),
+        version: u64,
         v: &View,
     ) -> vk::ImageView {
         let (image, format, width, height, levels, layers) = src;
@@ -1847,10 +1864,22 @@ impl Renderer {
             vk::Format::R32_SFLOAT => (vk::Format::D32_SFLOAT, 4),
             f => fatal(format!("depth comparison with a {f:?} texture is not implemented")),
         };
-        let current = self.compare_copies.get(tw).is_some_and(|d| {
+        let view = View {
+            format: depth,
+            aspect: vk::ImageAspectFlags::DEPTH,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            ..*v
+        };
+        if let Some(copy) = self.compare_copies.get_mut(tw)
+            && copy.version == version
+        {
+            return copy.image.view_of(&view).unwrap_or_else(|e| fatal(e));
+        }
+        let compatible = self.compare_copies.get(tw).is_some_and(|copy| {
+            let d = &copy.image;
             (d.format, d.width, d.height, d.levels, d.layers) == (depth, width, height, levels, layers)
         });
-        if !current {
+        if !compatible {
             let d = Image::with(
                 &self.gpu,
                 &ImageInfo {
@@ -1868,72 +1897,76 @@ impl Renderer {
             .unwrap_or_else(|e| fatal(e));
             let c = self.cmd();
             self.to_general(c, &d);
-            if let Some(old) = self.compare_copies.insert(*tw, d) {
-                self.slots[self.current].images.push(old);
+            let mut regions = vec![];
+            let mut at = 0;
+            for layer in 0..layers {
+                for level in 0..levels {
+                    let (w, h) = ((width >> level).max(1), (height >> level).max(1));
+                    regions.push((at, level, layer, w, h));
+                    at += (w as u64 * h as u64 * bpp).next_multiple_of(16);
+                }
+            }
+            let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+            let buf = Buffer::new(&self.gpu, at, usage).unwrap_or_else(|e| fatal(e));
+            let copies = |aspect| {
+                regions
+                    .iter()
+                    .map(|&(at, level, layer, w, h)| {
+                        vk::BufferImageCopy::default()
+                            .buffer_offset(at)
+                            .image_subresource(
+                                vk::ImageSubresourceLayers::default()
+                                    .aspect_mask(aspect)
+                                    .mip_level(level)
+                                    .base_array_layer(layer)
+                                    .layer_count(1),
+                            )
+                            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let copy = CompareCopy {
+                image: d,
+                buffer: buf,
+                version,
+                color: copies(vk::ImageAspectFlags::COLOR),
+                depth: copies(vk::ImageAspectFlags::DEPTH),
+            };
+            if let Some(old) = self.compare_copies.insert(*tw, copy) {
+                self.slots[self.current].images.push(old.image);
+                self.slots[self.current].keep.push(old.buffer);
             }
         }
-        let mut regions = vec![];
-        let mut at = 0;
-        for layer in 0..layers {
-            for level in 0..levels {
-                let (w, h) = ((width >> level).max(1), (height >> level).max(1));
-                regions.push((at, level, layer, w, h));
-                at += (w as u64 * h as u64 * bpp).next_multiple_of(16);
-            }
-        }
-        let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
-        let buf = Buffer::new(&self.gpu, at, usage).unwrap_or_else(|e| fatal(e));
-        let copies = |aspect| {
-            regions
-                .iter()
-                .map(|&(at, level, layer, w, h)| {
-                    vk::BufferImageCopy::default()
-                        .buffer_offset(at)
-                        .image_subresource(
-                            vk::ImageSubresourceLayers::default()
-                                .aspect_mask(aspect)
-                                .mip_level(level)
-                                .base_array_layer(layer)
-                                .layer_count(1),
-                        )
-                        .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })
-                })
-                .collect::<Vec<_>>()
-        };
+        // Order the previous buffer read and depth samples before reusing either resource.
         self.barrier();
         let c = self.cmd();
-        let dst = self.compare_copies[tw].image;
-        // SAFETY: recording, outside rendering; both images are in GENERAL and the buffer is
-        // kept until the submission is done.
+        let copy = &self.compare_copies[tw];
+        // SAFETY: recording outside rendering, both images in GENERAL. Replaced resources
+        // live until the slot completes.
         unsafe {
             self.gpu.device.cmd_copy_image_to_buffer(
                 c,
                 image,
                 vk::ImageLayout::GENERAL,
-                buf.buffer,
-                &copies(vk::ImageAspectFlags::COLOR),
+                copy.buffer.buffer,
+                &copy.color,
             )
         };
         self.barrier();
         let c = self.cmd();
-        // SAFETY: as above.
+        let copy = self.compare_copies.get_mut(tw).unwrap();
+        // SAFETY: as above, with the transfer write visible to the transfer read.
         unsafe {
             self.gpu.device.cmd_copy_buffer_to_image(
                 c,
-                buf.buffer,
-                dst,
+                copy.buffer.buffer,
+                copy.image.image,
                 vk::ImageLayout::GENERAL,
-                &copies(vk::ImageAspectFlags::DEPTH),
+                &copy.depth,
             )
         };
-        self.slots[self.current].keep.push(buf);
-        let view = View {
-            format: depth,
-            aspect: vk::ImageAspectFlags::DEPTH,
-            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
-            ..*v
-        };
-        self.compare_copies.get_mut(tw).unwrap().view_of(&view).unwrap_or_else(|e| fatal(e))
+        copy.version = version;
+        copy.image.view_of(&view).unwrap_or_else(|e| fatal(e))
     }
 
     /// The image of the top left of the target at `host` that texture header `tw` (`tic`)
@@ -2237,7 +2270,6 @@ impl Renderer {
                     let (_, _, kind) = color_format(s.format).unwrap();
                     let t = self.target(s);
                     t.newer = true;
-                    t.version = write_count();
                     area = (area.0.min(t.image.width), area.1.min(t.image.height));
                     let out = (t.image.view, t.image.format, kind);
                     let host = t.host;
@@ -2615,6 +2647,13 @@ impl Renderer {
                     dev.cmd_draw_indexed(c, count, d.instances, 0, vertex_offset, 0);
                 }
                 None => dev.cmd_draw(c, count, d.instances, 0, 0),
+            }
+        }
+        // A comparison or cropped view sampled by this draw holds the pre-draw pixels.
+        // Publish the new color versions only after recording the draw.
+        for host in &self.drawing {
+            if let Some(target) = self.targets.get_mut(host) {
+                target.version = write_count();
             }
         }
         if d.trace {

@@ -62,7 +62,9 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   Draws build pipelines from the 3D state (vertex input, blending, depth and stencil, raster
   state, viewport and scissor 0) with constant buffers, vertices and indices copied from guest
   memory. Textures (2D, array, cube; the common color formats, BC1-BC7, ASTC LDR decoded on the CPU) are made from guest
-  memory or, over a render target, use its image; global memory reads (LDG) go through storage
+  memory or, over a render target, use its image. Depth comparisons on R16 and R32F reuse a depth
+  copy and its transfer buffer. Target writes, texture uploads and layer or mip copies invalidate
+  the cached contents. Global memory reads (LDG) go through storage
   buffers; the 2D engine's blits run on the GPU. The reference game's title logo and its text
   render, as do the file select and difficulty screens, and the name entry (a software keyboard
   applet that answers at once); frames are shown with the buffer transform the title queues

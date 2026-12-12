@@ -252,3 +252,13 @@ pitch, 3 block linear), pitch in bytes (28), nvmap handle (29), offset in it (30
 block height log2 in GOBs (32), size in bytes (37). The reference title presents 1920x1080 frames
 in handheld mode too, two of them in one nvmap allocation at offsets 0 and 0x870000, the height
 padded to whole blocks (1152 rows).
+
+### Depth comparison regression check
+
+Replay a recording that repeatedly samples an R16 array with depth comparison while rendering
+new shadow maps into its layers. Set `THESEUS_HEADLESS=1`, `THESEUS_TRACE_PERF=1` and
+`THESEUS_SCREENSHOT` to a directory outside the checkout. Compare the same scene before and
+after the change, including a moving shadow and a surface in shadow. Check that the shadow
+updates and light stays behind the occluder. In a Vulkan call trace, repeated samples of the
+same version should issue no further image-to-buffer copies. Updating one layer should issue
+a fresh copy using the same buffer, with no new allocation.
