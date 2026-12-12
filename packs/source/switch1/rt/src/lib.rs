@@ -28,6 +28,7 @@ mod perf;
 mod pipeline;
 mod png;
 mod render;
+mod replay;
 mod textures;
 
 unsafe extern "C" {

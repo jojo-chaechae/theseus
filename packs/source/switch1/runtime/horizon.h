@@ -256,8 +256,8 @@ uint64_t vi_frames(void);
 void vi_follow_host_refresh(void);
 
 // The GPU (rt/src/gpu.rs): gpu_queue copies a submission's GPFIFO entries and returns; the GPU
-// thread runs submissions in order and reaches `inc` increments of syncpoint `id`
-// (nvdrv_syncpt_reach) once the work of this one is done. gpu_queued counts the submissions
+// thread decodes them in order and the render thread runs them, reaching `inc` increments of syncpoint `id`
+// (nvdrv_syncpt_reach) once their work is done. gpu_queued counts the submissions
 // queued since boot; gpu_wait_run waits until the first n have run (their work is recorded for
 // the host GPU). gpu_translate (srv_nvdrv.c) is the guest memory behind a GPU address range; an
 // unmapped one stops the program. gpu_mapped is how much of a range, up to size, one mapping

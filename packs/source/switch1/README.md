@@ -78,13 +78,15 @@ data, without a host GPU: surface layouts, the macro engine and shader translati
 
 GPU work goes through `nvdrv`: nvmap handles, the GPU address space (`nvhost-as-gpu`, with a page
 table from GPU addresses to guest memory), syncpoints and channels. A channel submission is queued
-and the ioctl returns; the GPU thread in `rt/src/gpu.rs` runs submissions in order, holding the
-page table still for each (maps wait for it): its command lists bind engines to subchannels and set their registers,
+and the ioctl returns; the GPU thread in `rt/src/gpu.rs` decodes submissions in order and sends
+the work they describe, with the register changes it reads, to a render thread
+(`rt/src/replay.rs`), which runs it in order. Each holds the page table still while it reads it
+(maps wait for it). The command lists bind engines to subchannels and set their registers,
 3D macros run (NVN draws through them), and what touches memory the CPU reads is done (semaphore
 releases and reports, inline uploads, pitch-linear copies), and clears and draws run on the host
-GPU. vi shows a queued buffer once the GPU thread has run the submissions queued before it. What
+GPU. vi shows a queued buffer once the render thread has run the submissions queued before it. What
 the guest sees of the GPU's progress (semaphore releases, reports, the submission's syncpoint
-increments) happens once the GPU thread has run it, unless compute results are still on their way to guest
+increments) happens once the render thread has run it, unless compute results are still on their way to guest
 memory; then it is queued behind the host GPU's work, and a completion thread runs the queue as
 each Vulkan submission finishes (a timeline semaphore), after writing those results. Firmware call 4
 (3D method 0x8c4), which macros wait on, sets scratch register 0 (0xd00) to 1 when done. The video engines (`nvhost-nvdec`, `nvhost-vic`) are host1x

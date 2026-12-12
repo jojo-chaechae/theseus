@@ -4,6 +4,11 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: the GPU thread only decodes; a render thread runs the draws, compute launches,
+  clears, copies, memory writes and releases it sends, with its own copy of the registers kept
+  current by the stream. Only a semaphore acquire waits for the render thread. The reference
+  game's walk goes from about 76 to about 87 fps (render thread about 79% busy, decoder 23%).
+
 - `switch1`: GPU submissions run on a GPU thread of their own. The guest's submit ioctl queues
   the entries and returns instead of decoding and rendering them before it does (about 21 ms a
   frame the guest's render thread waited). Fences are reached once the GPU thread has run the

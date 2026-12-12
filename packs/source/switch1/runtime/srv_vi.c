@@ -3,7 +3,7 @@
 // thread ticks at 60 Hz (or, when a game pack asks for it, at the host display's refresh rate;
 // see vi_follow_host_refresh): it signals the vsync events and takes the oldest queued buffer of each
 // layer as the one on screen, releasing the one before, and hands it to the display (rt/). Only
-// one layer's frames can be shown. A queued buffer is shown once the GPU thread has run the
+// one layer's frames can be shown. A queued buffer is shown once the render thread has run the
 // submissions queued before it (its rendering is then recorded for the host GPU, ahead of the
 // display's copy); the fence a title queues it with is not waited on. A
 // shown buffer is released as soon as the display has copied it, not at the next frame.
