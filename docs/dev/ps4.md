@@ -14,6 +14,32 @@ console's address and ports are in `local.toml` (`[consoles.ps4]`, see `local.ex
 - Results: files under the work directory, read back over FTP (passive mode; EPSV hangs). The
   kernel log stream (port 3232) carries crash reports: signal, fault address, registers, modules.
 
+## The `ps4` target
+
+`theseus build --target ps4` makes such a payload. It needs the OpenOrbis PS4 toolchain (v0.5.4,
+`OO_PS4_TOOLCHAIN` pointing at its `PS4Toolchain` directory) for its headers and the stub
+libraries it links against, and the runtime's Rust half built for the console first:
+`tools/ps4-rtlib.sh` (nightly with `rust-src`; the standard library is rebuilt for
+[x86_64-theseus-ps4.json](../../tools/ps4/x86_64-theseus-ps4.json)). `switch1` does not build for
+`ps4` yet.
+
+- The loader binds imports by symbol name, through the module names in `DT_NEEDED`:
+  `libkernel_sys.sprx` (system calls, pthreads) and `libSceLibcInternal.sprx` (the C library)
+  resolve; `libkernel.sprx` and `libkernel.so` do not. The builder links against the OpenOrbis
+  stubs under those names.
+- It runs no initializers and sets up no ELF TLS (`PT_TLS` is ignored), so the runtime keeps its
+  per-thread state in a pthread key and the Rust standard library is built without
+  `#[thread_local]`.
+- The OpenOrbis headers are musl's, with Linux constants and structures, while the system
+  libraries are FreeBSD's. The Orbis PAL ([orbis.c](../../runtime/pal/orbis.c)) includes none of
+  them and declares the FreeBSD calls and values it uses.
+- The payload's stdout and stderr, merged, come back on the TCP connection it was sent on; the
+  exit code does not, so the PAL writes it last, as a line `\x1etheseus-exit N` on stderr.
+- The guest image is embedded in the payload; `THESEUS_IMAGE` cannot be set. The miss log goes to
+  `/data/theseus/<exe>.misses` (over FTP).
+- Starting a payload takes about 10 to 16 seconds, whatever its size; builds strip debug info to
+  keep sending fast (the test programs are about 670 KB).
+
 ## Memory
 
 Measured in an ELF-loader process. An installed application (fpkg) has a larger budget, about

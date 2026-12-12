@@ -13,8 +13,9 @@ theseus: static recompilation framework
 usage:
   theseus disasm <image> [--func <hex addr>]   decoded instructions per function
   theseus lift   <image> [--gir] [-o <file>] [--roots <file>]   GIR (--gir) or LLVM IR
-  theseus build  <image> -o <exe> [--work <dir>] [--cc <clang>] [--opt <level>]
-                 [--roots <file>] [--interp-only] [--full-sync]
+  theseus build  <image> -o <exe> [--target <target>] [--work <dir>] [--cc <clang>]
+                 [--opt <level>] [--roots <file>] [--miss-log <path>] [--interp-only]
+                 [--full-sync]
   theseus title  <nsp> [--update <nsp>]       a Switch title's program ID and modules
   theseus dump   <image> -o <dir>              each segment's bytes (<vaddr>.bin) and the symbols,
                                                for reading with other tools; nothing is lifted
@@ -22,6 +23,11 @@ usage:
   theseus --version
 
 build options:
+  --target <name>  linux-x64 (the default) or ps4: an ELF-loader payload that carries its guest
+                   image, built with the OpenOrbis toolchain (OO_PS4_TOOLCHAIN) and the runtime
+                   library tools/ps4-rtlib.sh builds
+  --miss-log <path> where the built program logs code it had to interpret (default: <exe>.misses;
+                   for ps4, /data/theseus/<exe name>.misses on the console)
   --roots <file>   extra function starts, one hex address per line ('#' starts a comment);
                    the <exe>.misses log a built program writes is in this format
   --keys <file>    console keys for Switch titles (default: ~/.switch/prod.keys)
@@ -32,6 +38,7 @@ build options:
                    for code that does not follow the source ABI (AAPCS64)
 
 environment:
+  OO_PS4_TOOLCHAIN  the OpenOrbis PS4 toolchain, for --target ps4
   THESEUS_RUNTIME   runtime source folder (default: the repository's runtime/)
   THESEUS_RTLIB     the runtime's Rust half, libtheseus_rt.a or a platform pack's
                     (libtheseus_switch1_rt.a; default: next to this executable)
@@ -213,14 +220,60 @@ fn switch1_fonts(a: &Args, work: &Path) -> Result<(), String> {
     std::fs::write(&stamp_path, stamp).map_err(|e| format!("{}: {e}", stamp_path.display()))
 }
 
+/// What a build runs on.
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    /// The build host, Linux on x86-64.
+    LinuxX64,
+    /// A PS4 payload for the console's ELF loader (docs/dev/ps4.md).
+    Ps4,
+}
+
+impl Target {
+    fn of(a: &Args) -> Result<Target, String> {
+        match a.value("--target").unwrap_or("linux-x64") {
+            "linux-x64" => Ok(Target::LinuxX64),
+            "ps4" => Ok(Target::Ps4),
+            t => Err(format!("unknown target {t} (linux-x64 or ps4)")),
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Target::LinuxX64 => "linux-x64",
+            Target::Ps4 => "ps4",
+        }
+    }
+}
+
+/// The OpenOrbis PS4 toolchain: its headers and the stubs of the console's system libraries.
+fn openorbis() -> Result<PathBuf, String> {
+    let p = PathBuf::from(
+        std::env::var_os("OO_PS4_TOOLCHAIN")
+            .ok_or("--target ps4 needs OO_PS4_TOOLCHAIN set to the OpenOrbis PS4 toolchain")?,
+    );
+    if !p.join("lib/libkernel.so").is_file() {
+        return Err(format!("OO_PS4_TOOLCHAIN={}: no lib/libkernel.so there", p.display()));
+    }
+    Ok(p)
+}
+
 /// The compiler with the flags every compile of a build shares.
-fn cc_command(a: &Args) -> Command {
+fn cc_command(a: &Args, t: Target) -> Command {
     let mut cmd = Command::new(a.value("--cc").unwrap_or("clang"));
     cmd.arg(format!("-{}", a.value("--opt").unwrap_or("O2"))).arg("-g").arg("-Wno-override-module");
-    // 16-byte compare-and-exchange (CASP, STXP) inline instead of a libatomic call. The target is
-    // the build host for now. FMA likewise: without it every FMLA/FMADD is a libm `fmaf` call.
-    if cfg!(target_arch = "x86_64") {
-        cmd.arg("-mcx16").arg("-mfma");
+    match t {
+        // 16-byte compare-and-exchange (CASP, STXP) inline instead of a libatomic call. FMA
+        // likewise: without it every FMLA/FMADD is a libm `fmaf` call.
+        Target::LinuxX64 => {
+            if cfg!(target_arch = "x86_64") {
+                cmd.arg("-mcx16").arg("-mfma");
+            }
+        }
+        // Jaguar (btver2): AVX and CMPXCHG16B, no AVX2 or FMA. Position-independent, as the ELF loader
+        // places the program; FreeBSD's ABI, which the console's libraries follow.
+        Target::Ps4 => {
+            cmd.args(["--target=x86_64-pc-freebsd12-elf", "-march=btver2", "-fPIC", "-fno-stack-protector"]);
+        }
     }
     cmd
 }
@@ -235,13 +288,15 @@ fn shard_count(funcs: usize) -> usize {
 /// parallel; a shard whose text and flags did not change keeps its object. Returns the objects.
 fn compile_lifted(
     a: &Args,
+    t: Target,
     funcs: &[gir::Function],
     meta: &llvm::ModuleMeta,
     work: &Path,
 ) -> Result<Vec<PathBuf>, String> {
     let dir = work.join("lifted");
     let n = shard_count(funcs.len());
-    let stamp = format!("{} {} {n} fma\n", a.value("--cc").unwrap_or("clang"), a.value("--opt").unwrap_or("O2"));
+    let stamp =
+        format!("{} {} {n} fma {}\n", a.value("--cc").unwrap_or("clang"), a.value("--opt").unwrap_or("O2"), t.name());
     let stamp_path = dir.join("flags");
     if std::fs::read_to_string(&stamp_path).ok().as_deref() != Some(stamp.as_str()) {
         let _ = std::fs::remove_dir_all(&dir);
@@ -292,7 +347,7 @@ fn compile_lifted(
             s.spawn(|| {
                 loop {
                     let Some((ll, obj)) = queue.lock().unwrap().pop() else { break };
-                    let mut cmd = cc_command(a);
+                    let mut cmd = cc_command(a, t);
                     cmd.arg("-c").arg(&ll).arg("-o").arg(&obj);
                     match cmd.status() {
                         Ok(st) if st.success() => {}
@@ -459,22 +514,63 @@ fn runtime_dir() -> PathBuf {
 
 /// The runtime's Rust half, built by cargo next to the `theseus` executable: crates/rt, or a
 /// platform pack's own library that contains it, with the system libraries that library needs.
-fn rtlib(pack: &str) -> Result<(PathBuf, &'static [&'static str]), String> {
-    let (name, libs): (_, &[&str]) = match pack {
-        "switch1" => ("libtheseus_switch1_rt.a", &["-lSDL3"]),
-        _ => ("libtheseus_rt.a", &[]),
+/// For ps4, crates/rt built for the console by tools/ps4-rtlib.sh, in the same target folder.
+fn rtlib(pack: &str, t: Target) -> Result<(PathBuf, &'static [&'static str]), String> {
+    let (name, libs): (_, &[&str]) = match (pack, t) {
+        ("switch1", Target::LinuxX64) => ("libtheseus_switch1_rt.a", &["-lSDL3"]),
+        (_, Target::LinuxX64) => ("libtheseus_rt.a", &[]),
+        ("switch1", Target::Ps4) => return Err("the switch1 platform pack does not run on ps4 yet".into()),
+        (_, Target::Ps4) => ("x86_64-theseus-ps4/release/libtheseus_rt.a", &[]),
     };
     let p = match std::env::var_os("THESEUS_RTLIB") {
         Some(p) => PathBuf::from(p),
         None => {
             let exe = std::env::current_exe().map_err(|e| format!("locating the theseus executable: {e}"))?;
-            exe.with_file_name(name)
+            let dir = exe.parent().ok_or("locating the theseus executable")?;
+            match t {
+                Target::LinuxX64 => dir.join(name),
+                Target::Ps4 => dir.join("..").join(name),
+            }
         }
     };
     if !p.is_file() {
-        return Err(format!("runtime library {} not found (build the workspace, or set THESEUS_RTLIB)", p.display()));
+        let how = match t {
+            Target::LinuxX64 => "build the workspace",
+            Target::Ps4 => "run tools/ps4-rtlib.sh",
+        };
+        return Err(format!("runtime library {} not found ({how}, or set THESEUS_RTLIB)", p.display()));
     }
     Ok((p, libs))
+}
+
+/// The ps4 link: a position-independent executable with 16 KiB segment alignment (the console's
+/// page size), whose imports the ELF loader binds by name in the console's libkernel and C library.
+/// The loader finds those by their module names, so the OpenOrbis stubs are linked under them.
+fn ps4_link_args(cmd: &mut Command, work: &Path, image: &Path) -> Result<(), String> {
+    let tc = openorbis()?;
+    let stubs = work.join("ps4-stubs");
+    std::fs::create_dir_all(&stubs).map_err(|e| format!("{}: {e}", stubs.display()))?;
+    for (module, stub) in [("libkernel_sys.sprx", "libkernel.so"), ("libSceLibcInternal.sprx", "libSceLibcInternal.so")]
+    {
+        let link = stubs.join(module);
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(tc.join("lib").join(stub), &link).map_err(|e| format!("{}: {e}", link.display()))?;
+    }
+    // The guest image, carried in the program: the payload runs without the build's files.
+    let asm = work.join("image.S");
+    let text = format!(
+        ".section .rodata.theseus_image,\"a\"\n.globl theseus_image_data\n.balign 16\ntheseus_image_data:\n\
+         .incbin \"{}\"\n.Lend:\n.globl theseus_image_size\n.balign 8\ntheseus_image_size:\n\
+         .quad .Lend - theseus_image_data\n",
+        image.display()
+    );
+    std::fs::write(&asm, text).map_err(|e| format!("{}: {e}", asm.display()))?;
+    cmd.arg(&asm).arg("-isystem").arg(tc.join("include")).arg(format!("--sysroot={}", tc.display()));
+    cmd.args(["-nostdlib", "-fuse-ld=lld", "-Wl,-pie,--no-dynamic-linker,-e,_start,--gc-sections"]);
+    cmd.args(["-Wl,-z,max-page-size=0x4000,-z,separate-code"]);
+    cmd.arg("-L").arg(&stubs).args(["-l:libkernel_sys.sprx", "-l:libSceLibcInternal.sprx"]);
+    cmd.arg(tc.join("lib/libclang_rt.builtins-x86_64.a"));
+    Ok(())
 }
 
 /// The source platform pack's runtime half for this image. Only one exists so far.
@@ -493,7 +589,22 @@ fn c_sources(dir: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn build(args: &[String]) -> Result<(), String> {
-    let a = Args::parse(args, &["-o", "--work", "--cc", "--opt", "--roots", "--firmware", LOAD_OPTS[0], LOAD_OPTS[1]]);
+    let a = Args::parse(
+        args,
+        &[
+            "-o",
+            "--target",
+            "--work",
+            "--cc",
+            "--opt",
+            "--roots",
+            "--miss-log",
+            "--firmware",
+            LOAD_OPTS[0],
+            LOAD_OPTS[1],
+        ],
+    );
+    let t = Target::of(&a)?;
     let Guest { path, img, run, pack, config, title } = load_guest(&a)?;
     let game = match &title {
         Some((program, modules)) => gamepack::select(&gamepack::packs_dir(), *program, modules)?,
@@ -542,7 +653,13 @@ fn build(args: &[String]) -> Result<(), String> {
     let meta = llvm::ModuleMeta {
         entry: img.entry,
         image_path: image_path.display().to_string(),
-        miss_log: format!("{}.misses", out_abs.display()),
+        miss_log: match (a.value("--miss-log"), t) {
+            (Some(m), _) => m.to_string(),
+            (None, Target::LinuxX64) => format!("{}.misses", out_abs.display()),
+            (None, Target::Ps4) => {
+                format!("/data/theseus/{}.misses", out.file_name().map_or("".into(), |n| n.to_string_lossy()))
+            }
+        },
         sync: sync_policy(&a),
         platform_config: config,
         hooks: game.as_ref().map(|g| g.hooks.clone()).unwrap_or_default(),
@@ -552,14 +669,17 @@ fn build(args: &[String]) -> Result<(), String> {
             return Err(format!("game pack hook {f}: no lifted function at {addr:#x}"));
         }
     }
-    let objs = compile_lifted(&a, &funcs, &meta, &work)?;
+    let objs = compile_lifted(&a, t, &funcs, &meta, &work)?;
 
     let rt = runtime_dir();
     let plat = platform_runtime(pack);
-    let mut cmd = cc_command(&a);
+    let mut cmd = cc_command(&a, t);
     cmd.arg("-I").arg(rt.join("include")).args(&objs);
     cmd.args(c_sources(&rt)?);
-    cmd.arg("-DTHESEUS_PAL_POSIX").arg(rt.join("pal/posix.c"));
+    match t {
+        Target::LinuxX64 => cmd.arg("-DTHESEUS_PAL_POSIX").arg(rt.join("pal/posix.c")),
+        Target::Ps4 => cmd.arg("-DTHESEUS_PAL_ORBIS").arg(rt.join("pal/orbis.c")),
+    };
     cmd.args(c_sources(&plat)?);
     let settings = work.join("game_settings.c");
     let text = game.as_ref().map_or_else(gamepack::no_settings_c, |g| g.settings_c());
@@ -569,14 +689,37 @@ fn build(args: &[String]) -> Result<(), String> {
         // A game pack's C sees its source platform pack's runtime headers.
         cmd.arg("-I").arg(&plat).args(g.sources()?);
     }
-    let (lib, libs) = rtlib(pack)?;
+    let (lib, libs) = rtlib(pack, t)?;
     cmd.arg(lib).args(libs);
-    // What the Rust standard library in the runtime library needs (rustc --print native-static-libs).
-    cmd.args(["-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl"]);
-    cmd.arg("-o").arg(&out);
+    match t {
+        // What the Rust standard library in the runtime library needs (rustc --print
+        // native-static-libs).
+        Target::LinuxX64 => {
+            cmd.args(["-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl"]);
+        }
+        Target::Ps4 => ps4_link_args(&mut cmd, &work, &image_path)?,
+    }
+    // A ps4 payload goes over the network and into the console through the loader's debugger
+    // interface, both slow: it is sent without debug information, which stays in the work folder.
+    let linked = match t {
+        Target::LinuxX64 => out.clone(),
+        Target::Ps4 => work.join("payload.debug.elf"),
+    };
+    cmd.arg("-o").arg(&linked);
     let st = cmd.status().map_err(|e| format!("running the compiler: {e}"))?;
     if !st.success() {
         return Err(format!("compiler failed ({st})"));
+    }
+    if t == Target::Ps4 {
+        let st = Command::new("llvm-objcopy")
+            .arg("--strip-debug")
+            .arg(&linked)
+            .arg(&out)
+            .status()
+            .map_err(|e| format!("running llvm-objcopy: {e}"))?;
+        if !st.success() {
+            return Err(format!("llvm-objcopy failed ({st})"));
+        }
     }
     Ok(())
 }

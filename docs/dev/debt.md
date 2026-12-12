@@ -83,8 +83,15 @@ AnyPS5's `TechnicalDebt.md`.
 
 ## Runtime
 
-- POSIX only (`mmap`, `MAP_FIXED_NOREPLACE`, `clock_gettime`): no Windows platform layer yet
-  ([rt.c](../../runtime/rt.c)). [portability]
+- Platform layers for Linux and the PS4 only ([runtime/pal](../../runtime/pal)): no Windows,
+  macOS or Android yet. [portability]
+- On the PS4 the Orbis PAL's `dl_iterate_phdr` lists no objects, so a Rust panic's backtrace has
+  no symbols ([orbis.c](../../runtime/pal/orbis.c)). [silent-stub]
+- On the PS4 the exit code reaches the sender only as a last stderr line from the PAL, and stdout
+  and stderr arrive merged: a program whose own stderr output matters cannot be told apart
+  ([orbis.c](../../runtime/pal/orbis.c)). [correctness]
+- On the PS4 the guest image is embedded in the payload: the runtime cannot load another image,
+  and every image change means a new build. [builder]
 - Guest thread exit longjmps to the thread's start, skipping the lifted and interpreted frames:
   the interpreter's per-call allocations on that stack leak, and skipping Rust frames is formally
   undefined behaviour ([rt.c](../../runtime/rt.c) `rt_thread_exit`). [correctness]
@@ -381,6 +388,11 @@ AnyPS5's `TechnicalDebt.md`.
   installed tool ([main.rs](../../crates/cli/src/main.rs)). [builder]
 - The native libraries the Rust runtime needs are a fixed Linux list in the builder, not taken from
   the target ([main.rs](../../crates/cli/src/main.rs)). [builder] [portability]
+- `switch1` does not build for `ps4`: its runtime uses `__thread` and Linux calls outside the
+  PAL ([main.rs](../../crates/cli/src/main.rs) `rtlib`). [portability]
+- `ps4` builds depend on the OpenOrbis toolchain (v0.5.4) for headers and stubs, and on a
+  nightly Rust (unpinned) for the runtime's Rust half ([ps4-rtlib.sh](../../tools/ps4-rtlib.sh)).
+  [builder]
 - The miss log path is the absolute `<exe>.misses` at build time; a moved executable writes to the
   old place, or warns and logs nothing if it cannot (`THESEUS_MISS_LOG` overrides). [builder]
 - Discovery traverses every function to a fixed point, then the lift traverses each again, and

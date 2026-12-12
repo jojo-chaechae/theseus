@@ -4,11 +4,19 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `ps4` target for the CPU core: `theseus build --target ps4` makes a payload for the console's
+  ELF loader (nexHEN, port 9021), with the OpenOrbis toolchain's headers and stubs and the
+  console's own libkernel and C library, no Sony SDK. An Orbis platform layer
+  ([orbis.c](runtime/pal/orbis.c)) declares the FreeBSD calls it uses itself, since the OpenOrbis
+  headers carry Linux values; the runtime's Rust half is built with a rebuilt standard library
+  ([ps4-rtlib.sh](tools/ps4-rtlib.sh)). The guest image is embedded in the payload. Notes:
+  [docs/dev/ps4.md](docs/dev/ps4.md).
+
 - Runtime platform layer (PAL, [pal.h](runtime/include/theseus/pal.h)): page size, fixed
   mappings, file mappings, the clock, address-keyed waiting, fault reports and a per-thread
   pointer, with a POSIX (Linux) implementation. Outside it the runtime's C uses only calls that
-  mean the same on every host, and no `__thread`, which the PS4's ELF loader does not set up. No change in speed on the reference game (about 92
-  fps either way, three interleaved runs each).
+  mean the same on every host, and no `__thread`, which the PS4's ELF loader does not set up. No
+  change in speed on the reference game (about 92 fps either way, three interleaved runs each).
 
 - `switch1`: the render thread keeps the GPU mappings it found last (by 64 KiB block, until the
   page table changes) and finds constant buffers, vertex buffers and texture handles through
