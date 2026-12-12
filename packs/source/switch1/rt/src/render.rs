@@ -468,6 +468,8 @@ struct Compiled {
 struct Pass {
     pipeline: Option<vk::Pipeline>,
     stencil: Option<[u32; 16]>,
+    raster: Option<[u32; 17]>,
+    depth_state: Option<[u32; 11]>,
     colors: Vec<vk::ImageView>,
     depth: Option<(vk::ImageView, vk::ImageAspectFlags)>,
     area: (u32, u32),
@@ -3100,7 +3102,15 @@ impl Renderer {
             .as_ref()
             .is_some_and(|p| p.area == area && p.depth == depth_view && views.clone().eq(p.colors.iter().copied()))
         {
-            let pass = Pass { pipeline: None, stencil: None, colors: views.collect(), depth: depth_view, area };
+            let pass = Pass {
+                pipeline: None,
+                stencil: None,
+                raster: None,
+                depth_state: None,
+                colors: views.collect(),
+                depth: depth_view,
+                area,
+            };
             self.barrier();
             let c = self.cmd();
             let att = |view| {
@@ -3200,32 +3210,71 @@ impl Renderer {
             if !buffers.is_empty() {
                 dev.cmd_bind_vertex_buffers2(c, 0, buffers, offsets, None, Some(strides));
             }
-            dev.cmd_set_viewport(c, 0, &[viewport]);
-            dev.cmd_set_scissor(c, 0, &[scissor]);
-            dev.cmd_set_line_width(c, 1.0);
-            dev.cmd_set_primitive_topology(c, topology);
-            dev.cmd_set_primitive_restart_enable(c, restart);
-            dev.cmd_set_cull_mode(c, pipeline::cull_mode(r[0x646], r[0x648]));
-            dev.cmd_set_front_face(c, pipeline::front_face(r[0x647], r[0x4eb]));
+            // Compare the original bits so signed zero in viewport and bias inputs survives.
+            let raster = [
+                r[0x280],
+                r[0x281],
+                r[0x282],
+                r[0x283],
+                r[0x284],
+                r[0x285],
+                r[0x35f],
+                r[0x3fe],
+                r[0x4eb],
+                r[0x380],
+                r[0x381],
+                r[0x382],
+                topology.as_raw() as u32,
+                restart as u32,
+                r[0x646],
+                r[0x647],
+                r[0x648],
+            ];
+            if pass.raster != Some(raster) {
+                pass.raster = Some(raster);
+                dev.cmd_set_viewport(c, 0, &[viewport]);
+                dev.cmd_set_scissor(c, 0, &[scissor]);
+                dev.cmd_set_line_width(c, 1.0);
+                dev.cmd_set_primitive_topology(c, topology);
+                dev.cmd_set_primitive_restart_enable(c, restart);
+                dev.cmd_set_cull_mode(c, pipeline::cull_mode(r[0x646], r[0x648]));
+                dev.cmd_set_front_face(c, pipeline::front_face(r[0x647], r[0x4eb]));
+            }
             // With the test off the hardware writes depth only from a program that exports it (a
             // full-screen pass that reads the depth it renders over would flatten it otherwise);
             // Vulkan writes only with the test on, which then always passes.
             let exports = fi.is_some_and(|f| self.shaders[f].shader.depth);
             let depth_write = has(vk::ImageAspectFlags::DEPTH) && r[0x4ba] & 1 != 0 && (depth_test || exports);
-            dev.cmd_set_depth_test_enable(c, depth_test || depth_write);
-            dev.cmd_set_depth_write_enable(c, depth_write);
-            dev.cmd_set_depth_compare_op(
-                c,
-                if depth_test { pipeline::compare(r[0x4c3]) } else { vk::CompareOp::ALWAYS },
-            );
-            dev.cmd_set_depth_bias_enable(c, bias_enable);
-            dev.cmd_set_depth_bias(
-                c,
-                f(0x56f) / 2.0,
-                if self.gpu.features.depth_bias_clamp != 0 { bias_clamp } else { 0.0 },
-                f(0x55b),
-            );
-            dev.cmd_set_blend_constants(c, &[f(0x4c7), f(0x4c8), f(0x4c9), f(0x4ca)]);
+            let depth_state = [
+                depth_test as u32,
+                depth_write as u32,
+                r[0x4c3],
+                bias_enable as u32,
+                r[0x56f],
+                r[0x61f],
+                r[0x55b],
+                r[0x4c7],
+                r[0x4c8],
+                r[0x4c9],
+                r[0x4ca],
+            ];
+            if pass.depth_state != Some(depth_state) {
+                pass.depth_state = Some(depth_state);
+                dev.cmd_set_depth_test_enable(c, depth_test || depth_write);
+                dev.cmd_set_depth_write_enable(c, depth_write);
+                dev.cmd_set_depth_compare_op(
+                    c,
+                    if depth_test { pipeline::compare(r[0x4c3]) } else { vk::CompareOp::ALWAYS },
+                );
+                dev.cmd_set_depth_bias_enable(c, bias_enable);
+                dev.cmd_set_depth_bias(
+                    c,
+                    f(0x56f) / 2.0,
+                    if self.gpu.features.depth_bias_clamp != 0 { bias_clamp } else { 0.0 },
+                    f(0x55b),
+                );
+                dev.cmd_set_blend_constants(c, &[f(0x4c7), f(0x4c8), f(0x4c9), f(0x4ca)]);
+            }
             // All graphics pipelines use dynamic stencil state. A new pass starts
             // with no remembered state, even after splitting a command buffer.
             let stencil = [

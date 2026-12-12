@@ -4,6 +4,8 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` skips repeated raster, depth and blend constant commands within a pass.
+
 - `switch1` looks up stream uploads by address and size and checks page write stamps.
 
 - `switch1` skips unchanged pipeline and stencil commands within a render pass.
