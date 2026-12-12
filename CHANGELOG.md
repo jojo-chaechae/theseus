@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` sends work to the GPU every 300 draws even after a compute launch. Later draws
+  can still read the launch's results because the command buffers share a fence.
+
 - `switch1` submits recorded work every 300 draws (not after a compute launch in the same
   submission), so the GPU runs while the rest is recorded, and keeps six command buffers in flight
   instead of three. Breath of the Wild's gameplay runs at 12 fps instead of 11.

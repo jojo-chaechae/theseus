@@ -197,7 +197,7 @@ macro_rules! env_flag {
 /// readbacks a frame (each at least 64 KiB), so a limit by count freed and remade most of them.
 const BUFFER_POOL: u64 = 256 << 20;
 const IMAGE_POOL: usize = 96;
-/// Draws recorded before they are submitted, when nothing keeps them in one submission.
+/// Draws recorded before sending a command buffer to the queue.
 const SPLIT: u32 = 300;
 
 /// Keep the most recently returned resources. Otherwise unused sizes from loading can
@@ -309,11 +309,14 @@ struct CompareCopy {
     depth: Vec<vk::BufferImageCopy>,
 }
 
-/// A command buffer, its fence, and what it uses that has to live until it is done: buffers and
+/// Command buffers, their shared fence, and what must live until it signals: buffers and
 /// images, stream buffers (filled up to `cursor`, chunk and offset) and descriptor pools (the
 /// one sets come from next).
 struct Slot {
     cmd: vk::CommandBuffer,
+    /// Earlier command buffers in the same slot, all covered by its final fence.
+    sent: Vec<vk::CommandBuffer>,
+    ready: Vec<vk::CommandBuffer>,
     fence: vk::Fence,
     keep: Vec<Buffer>,
     /// Pooled staging buffers and dropped targets' images in use until the slot is done.
@@ -495,6 +498,8 @@ impl Renderer {
                 .into_iter()
                 .map(|cmd| Slot {
                     cmd,
+                    sent: vec![],
+                    ready: vec![],
                     fence: check(
                         d.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None),
                         "vkCreateFence",
@@ -581,6 +586,7 @@ impl Renderer {
         if !self.recording {
             // SAFETY: the slot's last submission was waited for above.
             unsafe {
+                s.ready.append(&mut s.sent);
                 s.keep.clear();
                 self.stage_pool.append(&mut s.stage);
                 trim_buffers(&mut self.stage_pool, BUFFER_POOL);
@@ -727,14 +733,51 @@ impl Renderer {
         if !self.recording {
             return;
         }
-        self.end_pass();
-        let s = &self.slots[self.current];
-        // SAFETY: the buffer is recording; the fence was reset when it began.
-        unsafe { check(self.gpu.device.end_command_buffer(s.cmd), "vkEndCommandBuffer") };
-        let cmds = [s.cmd];
-        self.gpu.submit(&[vk::SubmitInfo::default().command_buffers(&cmds)], s.fence).unwrap_or_else(|e| fatal(e));
+        self.send(self.slots[self.current].fence);
         self.recording = false;
         self.current = (self.current + 1) % self.slots.len();
+    }
+
+    fn send(&mut self, fence: vk::Fence) {
+        self.end_pass();
+        let cmd = self.slots[self.current].cmd;
+        // SAFETY: the buffer is recording. Only the last send signals the slot's fence.
+        unsafe { check(self.gpu.device.end_command_buffer(cmd), "vkEndCommandBuffer") };
+        self.gpu.submit(&[vk::SubmitInfo::default().command_buffers(&[cmd])], fence).unwrap_or_else(|e| fatal(e));
+    }
+
+    /// Start GPU work without recycling the stream buffers later draws read compute results from.
+    /// The final fence covers all earlier submissions on the same queue.
+    fn split(&mut self) {
+        if !self.recording || !self.writebacks.iter().any(|w| w.slot == self.current) {
+            self.submit();
+            return;
+        }
+        self.send(vk::Fence::null());
+        perf::add(&perf::SUBMITS, 1);
+        self.since_submit = 0;
+        let s = &mut self.slots[self.current];
+        s.sent.push(s.cmd);
+        let d = &self.gpu.device;
+        // SAFETY: ready buffers were returned after the slot's fence signalled. The pool
+        // permits individual resets, including the implicit reset at begin.
+        unsafe {
+            s.cmd = s.ready.pop().unwrap_or_else(|| {
+                check(
+                    d.allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1),
+                    ),
+                    "vkAllocateCommandBuffers",
+                )[0]
+            });
+            check(
+                d.begin_command_buffer(
+                    s.cmd,
+                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                ),
+                "vkBeginCommandBuffer",
+            );
+        }
     }
 
     /// Submits what was recorded and waits for all of it.
@@ -2439,10 +2482,8 @@ impl Renderer {
         let t = std::time::Instant::now();
         self.draw_inner(d);
         self.since_submit += 1;
-        // Work is handed to the GPU as it is recorded, so the GPU runs while the CPU records the
-        // rest; not after a compute launch, whose writes later work of its submission reads.
-        if self.since_submit >= SPLIT && !self.writebacks.iter().any(|w| w.slot == self.current) {
-            self.submit();
+        if self.since_submit >= SPLIT {
+            self.split();
         }
         perf::add(&perf::DRAWS, 1);
         perf::since(&perf::DRAW_NS, t);

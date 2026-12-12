@@ -291,16 +291,10 @@ AnyPS5's `TechnicalDebt.md`.
 - The spare target pool keeps up to 96 images and each transfer buffer pool keeps up to 256 MiB
   of buffers. The image limit counts images, so the memory it retains depends on the sizes used
   recently ([render.rs](../../packs/source/switch1/rt/src/render.rs) `trim_pool`). [perf]
-- Rendering is serialized with the GPU: guest reads of memory the GPU wrote (compute outputs read
-  as constant buffers or storage by later launches, targets read as textures or written back
-  when their memory is reused) wait for all recorded work (`settle`, `finish`), so the CPU's
-  recording and the GPU's execution do not overlap. Breath of the Wild's opening cutscene runs
-  at about 8 fps (40k draws/s: 400 ms/s recording, 400 ms/s waiting); skipping compute
-  launches or raising the GPU clock does not change that. Compute writes are now read on the GPU
-  within a submission, and textures over targets of before wait only for the levels the sampler
-  reaches, and recorded work is submitted every 300 draws. One target readback per frame still
-  waits (a 320x180 R11G11B10F texture over memory several targets wrote back), and this GPU stays
-  at its idle clock. [perf]
+- When compute results must be visible to the guest or a texture needs a pending target
+  readback, `finish` waits for all slots. Batches after compute writes share a fence, so their
+  command buffers and stream allocations stay live until the last batch completes. Each slot
+  keeps enough command buffers for the largest such group it has recorded. [perf]
 - Breath of the Wild: the lit-scene passes of the Shrine of Resurrection draw full-screen triangles
   with an EQUAL depth test against a D16 "id" depth the previous draw wrote from a G-buffer
   channel; drawing them with ALWAYS lights the landscape, so those tests may reject pixels that
