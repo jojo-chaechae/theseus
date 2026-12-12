@@ -1705,10 +1705,13 @@ impl Renderer {
         // memory as the GPU would (below), with what the GPU rendered written back first.
         // (A depth buffer of the texture's size is its first layer and level: the rest is not
         // rendered to, see `part`.)
+        // (An array or cube of color targets, one per layer, is copied together the same way.)
+        let layered = layers > 1 && tic.levels == 1 && self.layered(host, tic, layers);
         let shaped = |s: &Surface| {
             (s.depth && ((s.width, s.height) == (tic.width, tic.height) || inside(s, s.bpp(), tic)))
                 || ((tic.levels, layers) == (1, 1)
                     && ((s.width, s.height) == (tic.width, tic.height) || inside(s, s.bpp(), tic)))
+                || layered
         };
         if let Some(target) = self.targets.get(&host).filter(|t| t.surface.depth || shaped(&t.surface)) {
             let s = target.surface;
@@ -2114,6 +2117,23 @@ impl Renderer {
         copy.image.view_of(&view).unwrap_or_else(|e| fatal(e))
     }
 
+    /// Whether each of the `layers` layers of texture `tic` at `host` (of one level) is a color
+    /// target of the texture's size, all of the same format.
+    fn layered(&self, host: usize, tic: &Tic, layers: u32) -> bool {
+        let Some(first) = self.targets.get(&host) else { return false };
+        let s = first.surface;
+        if s.depth || (s.width, s.height) != (tic.width, tic.height) {
+            return false;
+        }
+        let Ok((list, _)) = tex::levels(tic, s.bpp(), (1, 1), layers) else { return false };
+        (1..layers).all(|n| {
+            list.get(n as usize).and_then(|l| self.targets.get(&(host + l.offset))).is_some_and(|o| {
+                (o.surface.width, o.surface.height, o.surface.depth) == (s.width, s.height, false)
+                    && o.image.format == first.image.format
+            })
+        })
+    }
+
     /// The image of the top left of the target at `host` that texture header `tw` (`tic`)
     /// describes, copied again if the GPU wrote the target since. Each further layer of an array
     /// is the target where that layer lies in memory, when there is one of the same shape (the
@@ -2144,6 +2164,11 @@ impl Renderer {
         }
         if !current {
             let color = aspect == vk::ImageAspectFlags::COLOR;
+            let cube = matches!(tic.kind, tex::Kind::Cube | tex::Kind::CubeArray);
+            let mut flags = if color { vk::ImageCreateFlags::MUTABLE_FORMAT } else { vk::ImageCreateFlags::empty() };
+            if cube {
+                flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+            }
             let image = Image::with(
                 &self.gpu,
                 &ImageInfo {
@@ -2157,7 +2182,7 @@ impl Renderer {
                     usage: vk::ImageUsageFlags::SAMPLED
                         | vk::ImageUsageFlags::TRANSFER_DST
                         | vk::ImageUsageFlags::TRANSFER_SRC,
-                    flags: if color { vk::ImageCreateFlags::MUTABLE_FORMAT } else { vk::ImageCreateFlags::empty() },
+                    flags,
                 },
             )
             .unwrap_or_else(|e| fatal(e));

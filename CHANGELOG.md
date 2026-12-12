@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` copies a color array or cube texture whose layers are render targets of its size and
+  format from those targets on the GPU, instead of waiting for them to reach guest memory. Breath
+  of the Wild reads a two-layer 640x360 array and a 64x64 cube that way every frame.
 - `switch1` waits for the GPU only for the levels of a texture its sampler's LOD range reaches;
   the other levels are read again once the GPU's writes reach memory. Breath of the Wild's bloom
   chain reads one level while it renders the next, and waited for the whole chain each time.
