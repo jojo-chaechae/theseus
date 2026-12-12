@@ -681,24 +681,44 @@ impl WritePages {
 struct Spans {
     starts: Vec<usize>,
     ends: Vec<usize>,
+    /// Each range's own end and its index in the list it was built from.
+    own: Vec<(usize, usize)>,
 }
 
 impl Spans {
-    fn build(&mut self, mut v: Vec<(usize, usize)>) {
+    /// From (start, end) ranges in list order.
+    fn build(&mut self, v: impl Iterator<Item = (usize, usize)>) {
+        let mut v: Vec<_> = v.enumerate().map(|(i, (s, e))| (s, e, i)).collect();
         v.sort_unstable();
         self.starts.clear();
         self.ends.clear();
+        self.own.clear();
         let mut end = 0;
-        for (s, e) in v {
+        for (s, e, i) in v {
             end = end.max(e);
             self.starts.push(s);
             self.ends.push(end);
+            self.own.push((e, i));
         }
     }
 
     fn overlaps(&self, host: usize, len: usize) -> bool {
         let k = self.starts.partition_point(|&s| s < host + len);
         k > 0 && self.ends[k - 1] > host
+    }
+
+    /// The greatest list index of a range overlapping `len` bytes at `host`.
+    fn last(&self, host: usize, len: usize) -> Option<usize> {
+        let mut k = self.starts.partition_point(|&s| s < host + len);
+        let mut last = None;
+        while k > 0 && self.ends[k - 1] > host {
+            k -= 1;
+            let (end, i) = self.own[k];
+            if end > host {
+                last = last.max(Some(i));
+            }
+        }
+        last
     }
 }
 
@@ -1928,10 +1948,10 @@ impl Renderer {
     }
 
     fn forward_index(&self, host: usize, len: usize) -> Option<usize> {
-        if !self.recording || !self.spans().writebacks.overlaps(host, len) {
+        if !self.recording {
             return None;
         }
-        let k = self.writebacks.iter().rposition(|w| w.host < host + len && host < w.host + w.before.len())?;
+        let k = self.spans().writebacks.last(host, len)?;
         let w = &self.writebacks[k];
         let inside = w.host <= host && host + len <= w.host + w.before.len();
         (w.slot == self.current && inside && ((host - w.host.min(host)) as u64).is_multiple_of(ALIGN)).then_some(k)
@@ -1953,10 +1973,10 @@ impl Renderer {
         if self.spans.borrow().key != key {
             let mut s = self.spans.borrow_mut();
             s.key = key;
-            s.pending.build(self.pending.iter().map(|p| (p.host, p.host + p.size)).collect());
-            s.writebacks.build(self.writebacks.iter().map(|w| (w.host, w.host + w.before.len())).collect());
+            s.pending.build(self.pending.iter().map(|p| (p.host, p.host + p.size)));
+            s.writebacks.build(self.writebacks.iter().map(|w| (w.host, w.host + w.before.len())));
             let earlier = self.writebacks.iter().filter(|w| w.slot != self.current);
-            s.earlier.build(earlier.map(|w| (w.host, w.host + w.before.len())).collect());
+            s.earlier.build(earlier.map(|w| (w.host, w.host + w.before.len())));
         }
         self.spans.borrow()
     }

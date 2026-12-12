@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: finding the compute write a read forwards from uses the same sorted ranges.
+  The reference game's walk goes from about 58 to about 60 fps.
+
 - `switch1`: the renderer reads the clock for its per-second counters only with
   `THESEUS_TRACE_PERF=1` (about 2% of the render thread otherwise).
 
