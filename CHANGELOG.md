@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` submits recorded work every 300 draws (not after a compute launch in the same
+  submission), so the GPU runs while the rest is recorded, and keeps six command buffers in flight
+  instead of three. Breath of the Wild's gameplay runs at 12 fps instead of 11.
 - `switch1` does not wait for the GPU when a new color target lies inside memory several depth
   buffers held together. Breath of the Wild puts a 640x360 target across two 736x720 depth
   buffers each frame.

@@ -197,6 +197,8 @@ macro_rules! env_flag {
 /// readbacks a frame (each at least 64 KiB), so a limit by count freed and remade most of them.
 const BUFFER_POOL: u64 = 256 << 20;
 const IMAGE_POOL: usize = 96;
+/// Draws recorded before they are submitted, when nothing keeps them in one submission.
+const SPLIT: u32 = 300;
 
 /// Keep the most recently returned resources. Otherwise unused sizes from loading can
 /// occupy the whole pool and every resource returned during gameplay gets dropped.
@@ -437,6 +439,8 @@ pub struct Renderer {
     /// Draws so far, and the draws whose color targets are written out after them
     /// (`THESEUS_DUMP_DRAWS`).
     draws: u64,
+    /// Draws recorded since the last submission.
+    since_submit: u32,
     dump: Option<(std::path::PathBuf, std::ops::Range<u64>)>,
     /// `THESEUS_DUMP_SECS=<first>-<last>` writes the draws of those seconds after start instead.
     dump_secs: Option<std::ops::Range<u64>>,
@@ -483,7 +487,7 @@ impl Renderer {
             );
             let cmds = check(
                 d.allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(3),
+                    &vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(6),
                 ),
                 "vkAllocateCommandBuffers",
             );
@@ -536,6 +540,7 @@ impl Renderer {
             samplers: HashMap::new(),
             epoch: 1,
             draws: 0,
+            since_submit: 0,
             dump: dump_draws(),
             drawing: vec![],
             dump_secs: std::env::var("THESEUS_DUMP_SECS").ok().and_then(|v| {
@@ -718,6 +723,7 @@ impl Renderer {
         perf::add(&perf::SUBMITS, 1);
         self.uploads.clear();
         self.upload_longest = 0;
+        self.since_submit = 0;
         if !self.recording {
             return;
         }
@@ -2432,6 +2438,12 @@ impl Renderer {
         }
         let t = std::time::Instant::now();
         self.draw_inner(d);
+        self.since_submit += 1;
+        // Work is handed to the GPU as it is recorded, so the GPU runs while the CPU records the
+        // rest; not after a compute launch, whose writes later work of its submission reads.
+        if self.since_submit >= SPLIT && !self.writebacks.iter().any(|w| w.slot == self.current) {
+            self.submit();
+        }
         perf::add(&perf::DRAWS, 1);
         perf::since(&perf::DRAW_NS, t);
     }

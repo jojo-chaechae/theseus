@@ -298,8 +298,9 @@ AnyPS5's `TechnicalDebt.md`.
   at about 8 fps (40k draws/s: 400 ms/s recording, 400 ms/s waiting); skipping compute
   launches or raising the GPU clock does not change that. Compute writes are now read on the GPU
   within a submission, and textures over targets of before wait only for the levels the sampler
-  reaches; about two target readbacks per frame still wait, and the wait absorbs all queued GPU
-  work, which this GPU runs at its idle clock because CPU and GPU work in turn. [perf]
+  reaches, and recorded work is submitted every 300 draws. One target readback per frame still
+  waits (a 320x180 R11G11B10F texture over memory several targets wrote back), and this GPU stays
+  at its idle clock. [perf]
 - Breath of the Wild: the lit-scene passes of the Shrine of Resurrection draw full-screen triangles
   with an EQUAL depth test against a D16 "id" depth the previous draw wrote from a G-buffer
   channel; drawing them with ALWAYS lights the landscape, so those tests may reject pixels that
