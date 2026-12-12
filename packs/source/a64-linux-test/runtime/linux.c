@@ -80,7 +80,7 @@ static uint64_t sys_clone(ThCtx *c) {
 
 static _Noreturn void thread_exit(int code) {
     LinuxThread *t = rt_thread_data();
-    if (!t) _exit(code); // the main thread: see docs/dev/debt.md
+    if (!t) pal_exit(code); // the main thread: see docs/dev/debt.md
     if (t->clear_ctid) {
         __atomic_store_n((int32_t *)t->clear_ctid, 0, __ATOMIC_SEQ_CST);
         pal_wake((uint32_t *)t->clear_ctid, 1);
@@ -109,7 +109,7 @@ void plat_svc(ThCtx *c, uint32_t imm) {
     case 93: // exit
         thread_exit((int)c->x[0]);
     case 94: // exit_group
-        _exit((int)c->x[0]);
+        pal_exit((int)c->x[0]);
     case 96: // set_tid_address
         me()->clear_ctid = c->x[0];
         c->x[0] = (uint64_t)me()->tid;

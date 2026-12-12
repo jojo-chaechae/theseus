@@ -85,6 +85,8 @@ int pal_wait(uint32_t *addr, uint32_t expected, int64_t timeout_ns) {
 
 void pal_wake(uint32_t *addr, int32_t n) { syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0); }
 
+_Noreturn void pal_exit(int code) { _exit(code); }
+
 static void (*fault_report)(uint64_t addr, uint64_t pc, int bus);
 
 static void on_fault(int sig, siginfo_t *si, void *uc) {

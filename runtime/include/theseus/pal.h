@@ -5,7 +5,7 @@
 //   orbis  PS4, as a payload of the console's ELF loader
 //
 // Outside the PAL, runtime C uses only what means the same on every host: the C library's string,
-// memory, formatting and environment functions, write and _exit, setjmp, and POSIX threads. Every
+// memory, formatting and environment functions, write, setjmp, and POSIX threads. Every
 // call whose constants or structures differ between hosts (mappings, files, clocks, signals, error
 // numbers) goes through here. The ps4 target compiles with the OpenOrbis headers, which carry
 // Linux values, against the console's FreeBSD-based system libraries.
@@ -48,6 +48,10 @@ void pal_wake(uint32_t *addr, int32_t n);
 // action runs (a crash report, under a debugger a stop). report may only use async-signal-safe
 // calls.
 void pal_on_fault(void (*report)(uint64_t addr, uint64_t pc, int bus));
+
+// Ends the process with this exit code. Where the code does not reach whoever started the program
+// (the PS4's ELF loader), the PAL first reports it on stderr.
+_Noreturn void pal_exit(int code);
 
 // One pointer per host thread for the core runtime's own state. The core does not use ELF TLS
 // (__thread): the PS4's ELF loader does not set it up for the payload.

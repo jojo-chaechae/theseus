@@ -40,7 +40,7 @@ _Noreturn void rt_fatal(const char *fmt, ...) {
     n = m < 0 ? n : n + (size_t)m < sizeof msg - 1 ? n + (size_t)m : sizeof msg - 2;
     msg[n++] = '\n';
     write(2, msg, n);
-    _exit(70);
+    pal_exit(70);
 }
 
 // Indirect calls (virtual calls, returns through function pointers) land here
