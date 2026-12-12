@@ -17,6 +17,12 @@ switch1 = ""
 switch1 = ""
 
 [consoles.ps4]
-# A jailbroken PS4 on the local network (GoldHEN), for running ps4 builds and their tests.
-host = ""            # IP address or host name
-payload_port = 9090  # GoldHEN's payload loader
+# A jailbroken PS4 on the local network (GoldHEN or nexHEN), for running ps4 builds and their
+# tests. See docs/dev/ps4.md.
+host = ""                         # IP address or host name
+payload_port = 9090               # BIN payload loader
+elf_port = 9021                   # ELF loader: raw ELF bytes over TCP, run as a new process
+ftp_port = 2121                   # FTP, for results and files (EPSV does not work: use PASV)
+klog_port = 3232                  # kernel log stream, including crash reports
+payload_dir = "/data/nexHEN/payloads"
+work_dir = "/data/theseus"        # where test payloads write their results
