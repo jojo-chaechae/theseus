@@ -105,6 +105,24 @@ static void append(Out *o, Req *r) {
     pthread_mutex_unlock(&o->lock);
 }
 
+// Releases every appended buffer, with o->lock held; returns whether there was any. Frames
+// already in the sink still play.
+static int release_all(Out *o) {
+    int any = o->npending > 0;
+    for (int i = 0; i < o->npending; i++) {
+        if (o->nreleased == MAX_BUFFERS) rt_fatal("switch1: audout: more than %d released buffers", MAX_BUFFERS);
+        o->released[o->nreleased++] = o->pending[i].tag;
+    }
+    o->npending = 0;
+    return any;
+}
+
+static void signal_released(Out *o) {
+    pthread_mutex_lock(&klock);
+    event_signal(o->event);
+    pthread_mutex_unlock(&klock);
+}
+
 static void out_handle(SObj *self, Req *r) {
     Out *o = self->state;
     switch (r->cmd) {
@@ -112,10 +130,16 @@ static void out_handle(SObj *self, Req *r) {
         out_u32(r, o->started ? 0 : 1);
         return;
     case 1: // Start
-    case 2: // Stop
         pthread_mutex_lock(&o->lock);
-        o->started = r->cmd == 1;
+        o->started = 1;
         pthread_mutex_unlock(&o->lock);
+        return;
+    case 2: // Stop: what is still appended is released, played or not
+        pthread_mutex_lock(&o->lock);
+        o->started = 0;
+        int any = release_all(o);
+        pthread_mutex_unlock(&o->lock);
+        if (any) signal_released(o);
         return;
     case 3: // AppendAudioOutBuffer(tag) A buffer
     case 7: // AppendAudioOutBufferAuto
@@ -160,18 +184,9 @@ static void out_handle(SObj *self, Req *r) {
         return;
     case 11: { // FlushAudioOutBuffers -> whether any was pending: all are released at once
         pthread_mutex_lock(&o->lock);
-        int any = o->npending > 0;
-        for (int i = 0; i < o->npending; i++) {
-            if (o->nreleased == MAX_BUFFERS) rt_fatal("switch1: audout: more than %d released buffers", MAX_BUFFERS);
-            o->released[o->nreleased++] = o->pending[i].tag;
-        }
-        o->npending = 0;
+        int any = release_all(o);
         pthread_mutex_unlock(&o->lock);
-        if (any) {
-            pthread_mutex_lock(&klock);
-            event_signal(o->event);
-            pthread_mutex_unlock(&klock);
-        }
+        if (any) signal_released(o);
         out_u32(r, (uint32_t)any);
         return;
     }

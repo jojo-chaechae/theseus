@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` `audout:u`: Stop releases the buffers still appended, as Horizon does. A Unity title
+  waited for them forever when it stopped its output.
+
 - `switch1`: `THESEUS_TRACE_NVN=1` counts and times every NVN function the title calls through
   the addresses `nvnBootstrapLoader` and `nvnDeviceGetProcAddress` hand out, and prints the
   counts every 10 seconds. The title settings (version 2) carry `nvnBootstrapLoader`'s address.
