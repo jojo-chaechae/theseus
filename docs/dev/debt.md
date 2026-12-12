@@ -294,8 +294,8 @@ AnyPS5's `TechnicalDebt.md`.
   drain. False positives cost a range scan. [perf]
 - Index uploads still scan every index for the vertex range on each draw. Quads and 8-bit
   indices use the general conversion loop. [perf]
-- Each slot retains descriptor sets in groups of 256 up to its peak usage. Every draw still
-  updates the descriptors its shaders use. [perf]
+- Each slot retains descriptor sets in groups of 256 up to its peak usage. Draws still update
+  every active binding through the template even if the previous draw used the same values. [perf]
 - The spare target pool keeps up to 96 images and each transfer buffer pool keeps up to 256 MiB
   of buffers. The image limit counts images, so the memory it retains depends on the sizes used
   recently ([render.rs](../../packs/source/switch1/rt/src/render.rs) `trim_pool`). [perf]

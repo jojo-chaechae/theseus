@@ -339,8 +339,75 @@ const ALIGN: u64 = 256;
 /// Descriptor sets per pool.
 const SETS: u32 = 256;
 
+/// The offsets in a shader's descriptor update template refer to this layout.
+/// Only the bindings the shader reads have entries.
+#[derive(Default)]
+struct Bindings {
+    buffers: [vk::DescriptorBufferInfo; shader::CBUFS as usize],
+    storage: [vk::DescriptorBufferInfo; pipeline::STORAGE as usize],
+    images: [vk::DescriptorImageInfo; pipeline::TEXTURES as usize],
+}
+
+impl Bindings {
+    fn template(gpu: &Gpu, layout: vk::DescriptorSetLayout, shader: &Shader) -> Option<vk::DescriptorUpdateTemplate> {
+        use std::mem::{offset_of, size_of};
+        let mut entries = vec![];
+        let mut add = |binding, ty, offset| {
+            entries.push(
+                vk::DescriptorUpdateTemplateEntry::default()
+                    .dst_binding(binding)
+                    .descriptor_count(1)
+                    .descriptor_type(ty)
+                    .offset(offset),
+            );
+        };
+        for n in 0..shader::CBUFS {
+            if shader.cbufs >> n & 1 != 0 {
+                add(
+                    n,
+                    vk::DescriptorType::STORAGE_BUFFER,
+                    offset_of!(Self, buffers) + n as usize * size_of::<vk::DescriptorBufferInfo>(),
+                );
+            }
+        }
+        if shader.textures.len() > pipeline::TEXTURES as usize {
+            fatal(format!("a program samples {} textures", shader.textures.len()));
+        }
+        for n in 0..shader.textures.len() {
+            add(
+                shader::CBUFS + n as u32,
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                offset_of!(Self, images) + n * size_of::<vk::DescriptorImageInfo>(),
+            );
+        }
+        for n in 0..shader.storage.len() {
+            add(
+                shader::CBUFS + pipeline::TEXTURES + n as u32,
+                vk::DescriptorType::STORAGE_BUFFER,
+                offset_of!(Self, storage) + n * size_of::<vk::DescriptorBufferInfo>(),
+            );
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        let info = vk::DescriptorUpdateTemplateCreateInfo::default()
+            .descriptor_set_layout(layout)
+            .descriptor_update_entries(&entries);
+        // SAFETY: each entry describes one binding in the shared layout.
+        Some(check(
+            unsafe { gpu.device.create_descriptor_update_template(&info, None) },
+            "vkCreateDescriptorUpdateTemplate",
+        ))
+    }
+
+    fn image(&mut self, n: usize, (image_view, sampler): (vk::ImageView, vk::Sampler)) {
+        self.images[n] = vk::DescriptorImageInfo { sampler, image_view, image_layout: vk::ImageLayout::GENERAL };
+    }
+}
+
 /// A translated program and what it was made from.
 struct Compiled {
+    template: Option<vk::DescriptorUpdateTemplate>,
     opts: Options,
     code: Vec<u8>,
     module: vk::ShaderModule,
@@ -1494,7 +1561,8 @@ impl Renderer {
             "vkCreateShaderModule",
         );
         known.push(self.shaders.len());
-        self.shaders.push(Compiled { opts: opts.clone(), code, module, shader });
+        let template = Bindings::template(&self.gpu, self.pipelines.set_layout, &shader);
+        self.shaders.push(Compiled { template, opts: opts.clone(), code, module, shader });
         Some(self.shaders.len() - 1)
     }
 
@@ -1540,15 +1608,10 @@ impl Renderer {
     }
 
     /// The descriptor set of program `i`, with the constant buffers it reads and its textures.
-    fn descriptors(
-        &mut self,
-        i: usize,
-        cbufs: &[(u64, u32)],
-        textures: &[(vk::ImageView, vk::Sampler)],
-    ) -> vk::DescriptorSet {
+    fn descriptors(&mut self, i: usize, cbufs: &[(u64, u32)], data: &mut Bindings) -> vk::DescriptorSet {
         let set = self.descriptor_set();
         let mask = self.shaders[i].shader.cbufs;
-        let mut infos = vec![];
+
         for (n, &(va, size)) in cbufs.iter().enumerate() {
             if mask >> n & 1 == 0 {
                 continue;
@@ -1569,16 +1632,16 @@ impl Renderer {
                     .map(|w| f32::from_le_bytes(w.try_into().unwrap()));
                 eprintln!("[gpu]   cbuf {n} at {va:#x}: {:?}", words.collect::<Vec<_>>());
             }
-            infos.push((n as u32, [vk::DescriptorBufferInfo { buffer, offset, range: size as u64 }]));
+            data.buffers[n] = vk::DescriptorBufferInfo { buffer, offset, range: size as u64 };
         }
         // Global memory: the storage buffers whose descriptors (address, size) the program finds
         // in constant buffer 0. One not set (or not mapped) is bound as a zeroed word, which the
         // program's address checks never select. A program that writes gets copies of its own,
         // whose changes are written to guest memory once it is done.
         let writes = self.shaders[i].shader.writes;
-        let storage = self.shaders[i].shader.storage.clone();
         let mut own: HashMap<(usize, usize), (vk::Buffer, u64)> = HashMap::new();
-        for (j, &off) in storage.iter().enumerate() {
+        for j in 0..self.shaders[i].shader.storage.len() {
+            let off = self.shaders[i].shader.storage[j];
             let (buffer, offset, range) = match Self::storage_range(cbufs[0].0, off) {
                 None => {
                     let (buffer, offset, dst) = self.stream(4);
@@ -1634,38 +1697,15 @@ impl Renderer {
                     (buffer, offset, len as u64)
                 }
             };
-            infos.push((
-                shader::CBUFS + pipeline::TEXTURES + j as u32,
-                [vk::DescriptorBufferInfo { buffer, offset, range }],
-            ));
+            data.storage[j] = vk::DescriptorBufferInfo { buffer, offset, range };
         }
-        let images: Vec<_> = textures
-            .iter()
-            .map(|&(image_view, sampler)| {
-                [vk::DescriptorImageInfo { sampler, image_view, image_layout: vk::ImageLayout::GENERAL }]
-            })
-            .collect();
-        let mut writes: Vec<_> = infos
-            .iter()
-            .map(|(n, info)| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(*n)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(info)
-            })
-            .collect();
-        for (n, info) in images.iter().enumerate() {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(shader::CBUFS + n as u32)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(info),
-            );
+        if let Some(template) = self.shaders[i].template {
+            // SAFETY: the set is unused, and all entries in this shader's template
+            // point at the corresponding initialized fields of data.
+            unsafe {
+                self.gpu.device.update_descriptor_set_with_template(set, template, std::ptr::from_ref(data).cast())
+            };
         }
-        // SAFETY: a set not in use yet; valid buffers.
-        unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
         set
     }
 
@@ -2500,12 +2540,12 @@ impl Renderer {
                 }
             }
         }
-        let list = self.shaders[i].shader.textures.clone();
-        if list.len() > pipeline::TEXTURES as usize {
-            fatal(format!("a compute program samples {} textures", list.len()));
+        let mut data = Bindings::default();
+        for n in 0..self.shaders[i].shader.textures.len() {
+            let t = self.shaders[i].shader.textures[n];
+            data.image(n, self.sample(d.regs, &d.cbufs, d.linked, d.trace, 0, &t));
         }
-        let sampled: Vec<_> = list.iter().map(|t| self.sample(d.regs, &d.cbufs, d.linked, d.trace, 0, t)).collect();
-        let set = self.descriptors(i, &d.cbufs, &sampled);
+        let set = self.descriptors(i, &d.cbufs, &mut data);
         let c = self.cmd();
         let pipe = self.pipelines.compute(&self.gpu, self.shaders[i].module);
         // SAFETY: recording outside a rendering; the set and what it binds live until the slot is
@@ -2638,14 +2678,12 @@ impl Renderer {
 
         // Textures, after the attachments (a draw may sample its depth buffer) and before what is
         // copied into the stream (finding one may submit what was recorded).
-        let programs: Vec<_> = [Some((vi, 0)), fi.map(|f| (f, 1))].into_iter().flatten().collect();
-        let mut sampled = vec![];
-        for &(i, stage) in &programs {
-            let list = self.shaders[i].shader.textures.clone();
-            if list.len() > pipeline::TEXTURES as usize {
-                fatal(format!("a program samples {} textures", list.len()));
+        let mut data = [Bindings::default(), Bindings::default()];
+        for (stage, i) in [Some(vi), fi].into_iter().flatten().enumerate() {
+            for n in 0..self.shaders[i].shader.textures.len() {
+                let t = self.shaders[i].shader.textures[n];
+                data[stage].image(n, self.sampled(d, stage, &t));
             }
-            sampled.push(list.iter().map(|t| self.sampled(d, stage, t)).collect::<Vec<_>>());
         }
 
         // Indices: copied, u8 widened to u16, the restart index made all ones; their range.
@@ -2797,8 +2835,11 @@ impl Renderer {
             strides.push(stride);
         }
 
-        let sets: Vec<_> =
-            programs.iter().zip(&sampled).map(|(&(i, stage), t)| self.descriptors(i, &d.cbufs[stage], t)).collect();
+        let mut sets = [vk::DescriptorSet::null(); 2];
+        for (stage, i) in [Some(vi), fi].into_iter().flatten().enumerate() {
+            sets[stage] = self.descriptors(i, &d.cbufs[stage], &mut data[stage]);
+        }
+        let sets = &sets[..1 + usize::from(fi.is_some())];
 
         // The pipeline.
         let mut key = Key {
@@ -2928,7 +2969,7 @@ impl Renderer {
         // the draw reads lives until the slot is done.
         unsafe {
             dev.cmd_bind_pipeline(c, vk::PipelineBindPoint::GRAPHICS, pipe);
-            dev.cmd_bind_descriptor_sets(c, vk::PipelineBindPoint::GRAPHICS, self.pipelines.layout, 0, &sets, &[]);
+            dev.cmd_bind_descriptor_sets(c, vk::PipelineBindPoint::GRAPHICS, self.pipelines.layout, 0, sets, &[]);
             if !buffers.is_empty() {
                 dev.cmd_bind_vertex_buffers2(c, 0, &buffers, &offsets, None, Some(&strides));
             }
@@ -3498,6 +3539,9 @@ impl Drop for Renderer {
                 g.device.destroy_sampler(s, None);
             }
             for c in self.shaders.drain(..) {
+                if let Some(template) = c.template {
+                    g.device.destroy_descriptor_update_template(template, None);
+                }
                 g.device.destroy_shader_module(c.module, None);
             }
             for s in self.slots.drain(..) {

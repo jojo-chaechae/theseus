@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` builds a Vulkan descriptor update template once per shader and fills its bindings
+  without allocating lists of descriptor writes on every draw.
+
 - `switch1` skips searches through queued GPU writes when no marked page overlaps an upload
   or a guest memory read.
 
