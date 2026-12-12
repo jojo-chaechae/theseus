@@ -288,9 +288,7 @@ AnyPS5's `TechnicalDebt.md`.
   the draw (copied in from the target); a draw that reads back what it writes itself (texel
   feedback) does not see its own output, and a drawn level of a layered, 3D, ASTC or Z24S8
   texture is not copied in, so the draw reads it as last uploaded or copied. [correctness]
-- Creating any target or queuing any compute write invalidates the shortcut for all guest
-  texture views, even those over unrelated memory. A write to a tracked texture also invalidates
-  all 4096 cached view and sampler pairs. They are checked again on use. [perf]
+- Texture views older than the retained range log (up to 256 changes) need a full check. [perf]
 - The GPU write bitmap aliases pages 4 GiB apart and keeps bits until both write queues
   drain. False positives cost a range scan. [perf]
 - Target writeback still rearranges rows on the CPU. Odd heights and partial 64-byte row

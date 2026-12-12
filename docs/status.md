@@ -68,7 +68,7 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   fixed-width pass, except when expanding quads. Textures (2D, array, cube, the common color
   formats, BC1-BC7, ASTC LDR decoded on the CPU) are made from guest
   memory or, over a render target, use its image. Ordinary views of unchanged guest textures
-  can be reused until the next hash check, a guest write or a new GPU writer. A cache indexed
+  can be reused until the next hash check, an overlapping guest write or GPU writer. A cache indexed
   by texture header number pairs these views and whole target views with samplers, checking
   both pool entries and the mapping on reuse. Depth comparisons on R16 and R32F reuse a depth
   copy and its transfer buffer. Target writes, texture uploads and layer or mip copies invalidate

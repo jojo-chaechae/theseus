@@ -4,6 +4,8 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` keeps texture views across writes to unrelated host ranges.
+
 - `switch1` checks the last GPU mapping first on repeated address translations.
 
 - `switch1` reuses uploads across 300-draw batches sharing a fence.

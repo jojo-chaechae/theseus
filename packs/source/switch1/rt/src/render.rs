@@ -557,7 +557,7 @@ struct Sample {
     kind: shader::TextureKind,
     address: u64,
     direct: DirectView,
-    generation: (u64, u64),
+    generation: u64,
     pair: (vk::ImageView, vk::Sampler),
 }
 
@@ -602,8 +602,6 @@ pub struct Renderer {
     /// Textures by header, samplers by entry.
     textures: HashMap<[u32; 8], Texture>,
     samples: Box<[Option<Sample>]>,
-    /// Invalidate resolved pairs when written() drops any direct view.
-    texture_writes: u64,
     parts: HashMap<[u32; 8], Part>,
     /// Depth copies of color textures sampled with depth comparison, by texture header.
     compare_copies: HashMap<[u32; 8], CompareCopy>,
@@ -619,8 +617,11 @@ pub struct Renderer {
     samplers: HashMap<[u32; 8], vk::Sampler>,
     /// Submissions so far.
     epoch: u64,
-    /// Changes whenever a new target or GPU write could overlap a cached guest texture.
+    /// Changes whenever a new target or GPU write could overlap a cached texture view.
     hazards: u64,
+    /// The host ranges of the latest changes of `hazards` (its value after, start, end), oldest
+    /// first: a cached view none of them overlap is still good.
+    hazard_log: Vec<(u64, usize, usize)>,
     /// Draws so far, and the draws whose color targets are written out after them
     /// (`THESEUS_DUMP_DRAWS`).
     draws: u64,
@@ -719,7 +720,6 @@ impl Renderer {
             pass: None,
             zero,
             samples: vec![None; 4096].into_boxed_slice(),
-            texture_writes: 0,
             textures: HashMap::default(),
             parts: HashMap::default(),
             compare_copies: HashMap::default(),
@@ -732,6 +732,7 @@ impl Renderer {
             samplers: HashMap::default(),
             epoch: 1,
             hazards: 0,
+            hazard_log: Vec::new(),
             draws: 0,
             since_submit: 0,
             dump: dump_draws(),
@@ -1007,6 +1008,9 @@ impl Renderer {
         let stale: Vec<usize> =
             self.targets.values().filter(|t| t.host < host + size && host < t.host + t.size).map(|t| t.host).collect();
         let (mut covered, mut inherit) = (false, None);
+        // Views of the targets it replaces are stale too.
+        let lo = stale.iter().fold(host, |lo, h| lo.min(*h));
+        let hi = stale.iter().fold(host + size, |hi, h| hi.max(h + self.targets[h].size));
         if !stale.is_empty() {
             if env_flag!("THESEUS_TRACE_FLUSH")
                 || (env_flag!("THESEUS_TRACE_RETARGET")
@@ -1166,7 +1170,7 @@ impl Renderer {
                 self.slots[self.current].stage.push(staging);
             }
         }
-        self.hazards += 1;
+        self.hazard(lo, hi);
         self.targets.insert(host, Target { surface: s, host, size, image, newer, version: write_count() });
         self.targets.get_mut(&host).unwrap()
     }
@@ -1573,13 +1577,38 @@ impl Renderer {
         if len == 0 || !(host >> 16..=(host + len - 1) >> 16).any(|p| self.texture_pages.contains(&p)) {
             return;
         }
+        let mut hit = false;
         for t in self.textures.values_mut() {
             if t.host < host + len && host < t.host + t.size {
                 t.checked = 0;
                 t.direct = None;
-                self.texture_writes += 1;
+                hit = true;
             }
         }
+        if hit {
+            self.hazard(host, host + len);
+        }
+    }
+
+    /// Host memory from `lo` to `hi` changed in a way cached texture views over it must see.
+    fn hazard(&mut self, lo: usize, hi: usize) {
+        self.hazards += 1;
+        if self.hazard_log.len() == 256 {
+            self.hazard_log.drain(..128);
+        }
+        self.hazard_log.push((self.hazards, lo, hi));
+    }
+
+    /// Whether no change since `hazards` was `generation` overlaps `size` bytes at `host`.
+    fn unchanged(&self, generation: u64, host: usize, size: usize) -> bool {
+        if generation == self.hazards {
+            return true;
+        }
+        if self.hazard_log.first().is_none_or(|&(g, ..)| g > generation + 1) {
+            return false;
+        }
+        let end = host + size.max(1);
+        self.hazard_log.iter().rev().take_while(|&&(g, ..)| g > generation).all(|&(_, lo, hi)| hi <= host || end <= lo)
     }
 
     /// The program at `va`, translated for `stage` with `opts` if it was not.
@@ -1769,7 +1798,7 @@ impl Renderer {
                                 self.compose(host, len, (buffer, offset));
                             }
                             let slot = self.current;
-                            self.hazards += 1;
+                            self.hazard(host, host + len);
                             self.write_pages.insert(host, len);
                             self.writebacks.push(Writeback {
                                 slot,
@@ -1863,7 +1892,7 @@ impl Renderer {
         let ordinary = !t.depth && !trace && !env_flag!("THESEUS_LIST_TEX") && !env_flag!("THESEUS_TRACE_CBUF");
         if ordinary
             && let Some(hit) = &self.samples[slot]
-            && hit.generation == (self.hazards, self.texture_writes)
+            && self.unchanged(hit.generation, hit.direct.host, hit.direct.size)
             && self.epoch <= hit.direct.until
             && hit.kind == t.kind
             && hit.header == tw
@@ -1872,7 +1901,9 @@ impl Renderer {
             && (hit.direct.size == 1
                 || crate::gpu::translate(hit.address, hit.direct.size as u64) as usize == hit.direct.host)
         {
-            return hit.pair;
+            let pair = hit.pair;
+            self.samples[slot].as_mut().unwrap().generation = self.hazards;
+            return pair;
         }
         let sampler_entry = sw;
         let tic = Tic::decode(&tw).unwrap_or_else(|e| fatal(format!("texture header {ti:#x}: {e}")));
@@ -1917,7 +1948,7 @@ impl Renderer {
                 kind: t.kind,
                 address: tic.address,
                 direct,
-                generation: (self.hazards, self.texture_writes),
+                generation: self.hazards,
                 pair: (view, sampler),
             });
         }
@@ -1988,13 +2019,15 @@ impl Renderer {
         if !compare
             && let Some(t) = self.textures.get(tw)
             && let Some((generation, kind, view)) = t.direct
-            && generation == self.hazards
             && ty == kind
             && t.host == host
             && self.epoch.wrapping_sub(t.checked) <= t.stable.min(23)
+            && self.unchanged(generation, host, t.size)
             && crate::gpu::translate(tic.address, t.size as u64) as usize == host
         {
-            return (view, Some(DirectView { host, size: t.size, until: t.checked + t.stable.min(23) }));
+            let direct = DirectView { host, size: t.size, until: t.checked + t.stable.min(23) };
+            self.textures.get_mut(tw).unwrap().direct = Some((self.hazards, ty, view));
+            return (view, Some(direct));
         }
         // A texture of another shape than the color target at its address reads the target's
         // memory as the GPU would (below), with what the GPU rendered written back first.
