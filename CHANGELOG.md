@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: GPU address lookups remember the last mapping per 64 KiB block. With the macro
+  change the reference game's walk goes from about 40 to about 44 fps.
+
 - `switch1`: macro calls no longer allocate and clear a copy of macro memory each (about 8%
   of the render thread).
 
