@@ -448,14 +448,19 @@ static void gmmu_map(uint64_t va, uint64_t cpu, uint64_t size) {
     ranges_insert(&as.gmmu, &as.ngmmu, &as.cgmmu, i, (GpuMap){va, cpu, size});
 }
 
-// The mapping that holds va or comes after it.
+// The mapping that holds va or comes after it. Draws look up a few mappings many times in a
+// row, so the last one found is tried first (with nv_lock held, as every caller has it).
+static int gmmu_last;
 static int gmmu_find(uint64_t va) {
+    int l = gmmu_last;
+    if (l < as.ngmmu && as.gmmu[l].va <= va && va < as.gmmu[l].va + as.gmmu[l].size) return l;
     int lo = 0, hi = as.ngmmu;
     while (lo < hi) {
         int mid = (lo + hi) / 2;
         if (as.gmmu[mid].va + as.gmmu[mid].size <= va) lo = mid + 1;
         else hi = mid;
     }
+    gmmu_last = lo;
     return lo;
 }
 

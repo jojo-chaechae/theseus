@@ -295,6 +295,7 @@ AnyPS5's `TechnicalDebt.md`.
   drain. False positives cost a range scan. [perf]
 - Target writeback still rearranges rows on the CPU. Odd heights and partial 64-byte row
   segments use the general loop. [perf]
+- Alternating GPU mappings still need a binary search at each translation. [perf]
 - Uploads crossing guest regions or finding the memory map locked still call `mincore`
   to check the host pages. [perf]
 - Draws reuse scratch space but still decode the vertex layout and hash the pipeline key with the standard hasher
