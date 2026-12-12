@@ -777,7 +777,8 @@ struct DrawScratch {
 }
 
 pub struct Renderer {
-    scratch: DrawScratch,
+    /// Taken for the length of a draw (a placeholder would be built and dropped each time).
+    scratch: Option<Box<DrawScratch>>,
     gpu: Arc<Gpu>,
     pool: vk::CommandPool,
     slots: Vec<Slot>,
@@ -972,7 +973,7 @@ impl Renderer {
             timeline,
             submitted: 0,
             completion,
-            scratch: DrawScratch::default(),
+            scratch: None,
             pipelines: Pipelines::new(&gpu),
             gpu,
             pool,
@@ -3290,9 +3291,9 @@ impl Renderer {
             return;
         }
         let t = perf::start();
-        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut scratch = self.scratch.take().unwrap_or_default();
         self.draw_inner(d, &mut scratch);
-        self.scratch = scratch;
+        self.scratch = Some(scratch);
         self.since_submit += 1;
         if self.since_submit >= SPLIT {
             self.split();

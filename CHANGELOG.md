@@ -4,6 +4,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: a draw takes the renderer's scratch instead of swapping in a new one, which
+  allocated and zeroed the descriptor scratch each draw (about 4% of the render thread). The
+  reference game's walk goes from about 64 to about 67 fps.
+
 - `switch1`: draws reuse their descriptor scratch instead of clearing two new ones each.
   With the two changes before, the reference game's walk goes from about 62 to about 64 fps.
 
