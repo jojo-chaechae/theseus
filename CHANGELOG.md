@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` waits for the GPU only for the levels of a texture its sampler's LOD range reaches;
+  the other levels are read again once the GPU's writes reach memory. Breath of the Wild's bloom
+  chain reads one level while it renders the next, and waited for the whole chain each time.
 - `switch1` reads what a compute launch wrote from the GPU when a later launch or draw of the same
   submission reads it (as storage, a constant buffer or index data) instead of waiting for the GPU
   to finish and copying it back. Breath of the Wild's gameplay waited about 70 times a second.

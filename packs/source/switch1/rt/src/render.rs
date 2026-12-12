@@ -601,6 +601,8 @@ impl Renderer {
         for mut p in now {
             let rows = p.surface.width as usize * p.surface.bpp() as usize * p.surface.height as usize;
             p.surface.write(&p.buf.bytes()[..rows], Self::mem(p.host, p.size));
+            // A texture read before over memory a draw could not need yet is read again.
+            self.written(p.host, p.size);
             self.read_pool.push(p.buf);
             trim_pool(&mut self.read_pool, BUFFER_POOL);
         }
@@ -1636,12 +1638,21 @@ impl Renderer {
             shader::TextureKind::D3 => vk::ImageViewType::TYPE_3D,
             k => fatal(format!("{k:?} textures are not implemented")),
         };
-        (self.texture(&tw, &tic, ty, t.depth), sampler)
+        let tsc = Tsc::decode(&sw);
+        (self.texture(&tw, &tic, ty, t.depth, (tsc.min_lod, tsc.max_lod)), sampler)
     }
 
     /// A view of the texture of header `tw` (`tic`) of type `ty`, sampled with depth comparison
     /// if `compare`.
-    fn texture(&mut self, tw: &[u32; 8], tic: &Tic, ty: vk::ImageViewType, compare: bool) -> vk::ImageView {
+    /// `lods` is the sampler's level of detail range, which picks the levels that can be read.
+    fn texture(
+        &mut self,
+        tw: &[u32; 8],
+        tic: &Tic,
+        ty: vk::ImageViewType,
+        compare: bool,
+        lods: (f32, f32),
+    ) -> vk::ImageView {
         use tex::Kind;
         let layers = match tic.kind {
             Kind::D2 | Kind::D2NoMipmap if tic.depth == 1 => 1,
@@ -1831,7 +1842,23 @@ impl Renderer {
                 }
             }
         }
-        self.settle(host, size);
+        // Only the levels the sampler can reach have to hold what the GPU wrote there (a bloom
+        // chain reads one level while it renders the next, over memory of targets of before); the
+        // others are read again once the writes reach memory (`apply`).
+        let first = tic.min_level + lods.0.max(0.0).floor() as u32;
+        let last = (tic.min_level + lods.1.max(0.0).ceil() as u32).min(tic.max_level).min(tic.levels - 1);
+        if first == 0 && last + 1 >= tic.levels {
+            self.settle(host, size);
+        } else {
+            for (k, l) in list.iter().enumerate() {
+                let level = k as u32 % tic.levels;
+                if level < first || level > last {
+                    continue;
+                }
+                let end = list.get(k + 1).map_or(size, |n| n.offset);
+                self.settle(host + l.offset, end.saturating_sub(l.offset));
+            }
+        }
         let mem = Self::mem(host, size);
         let epoch = self.epoch;
         let fresh = !self.textures.contains_key(tw);
