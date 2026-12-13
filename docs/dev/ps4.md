@@ -49,10 +49,47 @@ services and threads and presents its first frame, then runs out of memory (see 
 - Starting a payload takes about 10 to 16 seconds, whatever its size; builds strip debug info to
   keep sending fast (the test programs are about 670 KB).
 
+## Installed applications (fpkg)
+
+An installed application has far more memory than a loader payload (see Memory).
+`tools/ps4-pkg.py <pkg>` installs one and runs it: it sends the package over FTP, ends the
+running application and uninstalls the title with [ctl.c](../../tools/ps4/ctl.c) (a loader
+payload), installs through the installer service (`installer_port`, nexHEN's), opens
+`psgm:play?id=<title>` with ctl, then connects to the application's `log_port` and prints what it
+writes. The theseus runtime does not build as an application yet; a probe package proved the
+steps.
+
+- Packages are built with the OpenOrbis toolchain: the program linked with its `crt1.o` and
+  `link.x`, signed by `create-fself` (`--paid 0x3800000000000011`), and packed by `create-gp4`
+  and `PkgTool.Core` with `param.sfo` (category `gd`), `sce_sys/about/right.sprx`,
+  `sce_sys/icon0.png` and `sce_module/libc.prx` and `libSceFios2.prx`.
+- The installer service refuses a package whose title is installed ("Conflicts with installed
+  title"), so the old copy is uninstalled first (`sceAppInstUtilAppUnInstall`, 0 also when the
+  title is not installed). Installing with `sceAppInstUtilAppInstallPkg` from a payload succeeds,
+  but the application then fails to start (its game data does not mount, 0x8002000c); a package
+  under `/data` is refused there (0x80020012), `/user/data` is the same folder and works.
+- From a loader payload, `sceKernelLoadStartModule` hangs on the system libraries;
+  `sceSysmoduleLoadModuleInternal` (from `libSceSysmodule.sprx`) starts them, SystemService
+  (0x80000010) and UserService (0x80000011) before AppInstUtil (0x80000014). Their symbols are
+  found by trying `sceKernelDlsym` on module handles below 0x200.
+- `sceSystemServiceLaunchApp` from a payload starts the application as user -1, whatever the
+  parameter's layout: the shell then crashes and the application is ended.
+  `sceShellUIUtilLaunchByUri` (`libSceShellUIUtil.sprx`, which `sceKernelLoadStartModule` does
+  start) with the foreground user from `sceUserServiceGetForegroundUser` starts it properly.
+  `sceSystemServiceKillApp` on `sceSystemServiceGetAppIdOfBigApp` ends it, about 6 s later.
+- In an application, `printf` reaches neither the kernel log nor anywhere else;
+  `sceKernelDebugOutText` reaches the kernel log. musl's `socket` and `connect` from the
+  OpenOrbis `libc.a` do not work; `libSceNet` does (`sceNetSocket`, `sceNetBind`, `sceNetListen`,
+  `sceNetAccept`).
+- The application listens and the PC connects, as the PC's firewall commonly refuses connections
+  from the console.
+
 ## Memory
 
-Measured in an ELF-loader process. An installed application (fpkg) has a larger budget, about
-5 GB, mostly direct memory; that is still to measure.
+Measured in an ELF-loader process, unless said otherwise. In an installed application, direct
+memory is 4608 MiB, of which 4544 MiB maps (in 64 MiB pieces), and flexible memory is 440 MiB; a
+fixed flexible mapping at 0x1000000000 works there too. A loader process has 768 MiB of direct
+memory, of which 96 MiB maps, and 755 MiB of flexible memory.
 
 - Pages are 16 KiB (`hw.pagesize`).
 - Fixed mappings work at the addresses the `switch1` layout uses (0x8000000, 0x1000000000,

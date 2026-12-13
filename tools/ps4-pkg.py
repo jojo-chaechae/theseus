@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Installs a fake package (fpkg) on the PS4 in local.toml, starts it, and prints its output.
+
+An installed application has far more memory than an ELF-loader payload (docs/dev/ps4.md). The
+steps, each of which stops the run when it fails:
+
+1. The package goes over FTP to <work_dir>/ on the console.
+2. tools/ps4/ctl.c, run through the ELF loader, ends the running application and uninstalls the
+   title: the installer refuses a package whose title is installed.
+3. The installer service (installer_port) installs the package and is polled until it is done.
+4. ctl asks the shell to open psgm:play?id=<title>, which starts it as the foreground user.
+5. The application's output comes from its log port (log_port): it listens there, and this
+   connects, since the PC's firewall may refuse connections the other way. What arrives is
+   printed until the exit code line the runtime's PAL writes, the connection closes, or --timeout
+   seconds pass.
+
+The title ID is read from the package's content ID.
+
+usage: tools/ps4-pkg.py <pkg> [--timeout SECONDS] [--no-upload] [--no-install]
+"""
+
+import argparse
+import io
+import json
+import os
+import pathlib
+import socket
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.request
+
+sys.dont_write_bytecode = True
+TOOLS = pathlib.Path(__file__).resolve().parent
+ROOT = TOOLS.parent
+sys.path.insert(0, str(TOOLS))
+from difftest import Ps4  # noqa: E402
+
+
+def die(msg):
+    sys.exit(f"ps4-pkg: {msg}")
+
+
+def say(msg):
+    print(f"ps4-pkg: {msg}", file=sys.stderr, flush=True)
+
+
+def config():
+    with open(ROOT / "local.toml", "rb") as f:
+        cfg = tomllib.load(f)["consoles"]["ps4"]
+    missing = [k for k in ("installer_port", "log_port") if k not in cfg]
+    if missing:
+        die(f"local.toml: [consoles.ps4] needs {', '.join(missing)} (see local.example.toml)")
+    return cfg
+
+
+def title_id(pkg):
+    """The title in a package's content ID (UP0000-TITLE0000_00-LABEL...), at offset 0x40."""
+    with pkg.open("rb") as f:
+        head = f.read(0x64)
+    if head[:4] != b"\x7fCNT":
+        die(f"{pkg}: not a PS4 package")
+    content_id = head[0x40:0x64].decode("ascii", errors="replace")
+    return content_id[7:16]
+
+
+def ctl_payload(work_dir):
+    """tools/ps4/ctl.c built for the ELF loader, again when it or the PAL changed."""
+    tc = os.environ.get("OO_PS4_TOOLCHAIN")
+    if not tc:
+        die("OO_PS4_TOOLCHAIN is not set (the OpenOrbis PS4 toolchain)")
+    tc = pathlib.Path(tc)
+    out = ROOT / "target" / "ps4-tools"
+    elf = out / "ctl.elf"
+    srcs = [TOOLS / "ps4" / "ctl.c", ROOT / "runtime" / "pal" / "orbis.c"]
+    ctl_file = f"{work_dir}/ctl.txt"
+    stamp = out / "ctl.file"
+    if elf.exists() and stamp.exists() and stamp.read_text() == ctl_file:
+        if all(s.stat().st_mtime <= elf.stat().st_mtime for s in srcs):
+            return elf
+    stubs = out / "stubs"
+    stubs.mkdir(parents=True, exist_ok=True)
+    for module, stub in [("libkernel_sys.sprx", "libkernel.so"), ("libSceLibcInternal.sprx", "libSceLibcInternal.so")]:
+        link = stubs / module
+        link.unlink(missing_ok=True)
+        link.symlink_to(tc / "lib" / stub)
+    cmd = ["clang", "--target=x86_64-pc-freebsd12-elf", "-O2", "-fPIC", "-fno-stack-protector", "-ffreestanding"]
+    cmd += ["-DTHESEUS_PAL_ORBIS", f'-DCTL_FILE="{ctl_file}"', f"-I{ROOT / 'runtime' / 'include'}"]
+    cmd += ["-isystem", str(tc / "include"), f"--sysroot={tc}", "-nostdlib", "-fuse-ld=lld"]
+    cmd += ["-Wl,-pie,--no-dynamic-linker,-e,_start,--gc-sections", "-Wl,-z,max-page-size=0x4000,-z,separate-code"]
+    cmd += [str(s) for s in srcs] + ["-L", str(stubs), "-l:libkernel_sys.sprx", "-l:libSceLibcInternal.sprx"]
+    cmd += [str(tc / "lib" / "libclang_rt.builtins-x86_64.a"), "-s", "-o", str(elf)]
+    if subprocess.run(cmd).returncode:
+        die("building tools/ps4/ctl.c failed")
+    stamp.write_text(ctl_file)
+    return elf
+
+
+def ctl(ps4, elf, *commands):
+    text = "".join(c + "\n" for c in commands)
+    ps4.ftp(lambda f: f.storbinary(f"STOR {ps4.work_dir}/ctl.txt", io.BytesIO(text.encode())))
+    r = ps4.run(elf)
+    sys.stderr.write(r.stdout)
+    if r.returncode:
+        die(f"ctl failed ({r.stderr or f'exit {r.returncode}'})")
+
+
+def upload(ps4, pkg):
+    def op(f):
+        f.voidcmd("TYPE I")
+        size, sent, start = pkg.stat().st_size, 0, time.monotonic()
+        say(f"sending {pkg.name} ({size >> 20} MiB)")
+
+        def progress(block):
+            nonlocal sent
+            sent += len(block)
+            if sent % (64 << 20) < len(block):
+                rate = sent / max(time.monotonic() - start, 1e-3) / (1 << 20)
+                say(f"  {sent >> 20} MiB, {rate:.1f} MiB/s")
+
+        with pkg.open("rb") as fh:
+            f.storbinary(f"STOR {ps4.work_dir}/{pkg.name}", fh, blocksize=1 << 20, callback=progress)
+
+    ps4.ftp(op)
+
+
+def install(ps4, port, path):
+    """Through the installer service: POST /add with the package's path, then GET /state until the
+    item is done or has failed. It installs from /user/data, which /data is a link to."""
+    base = f"http://{ps4.host}:{port}"
+
+    def call(what, body=None):
+        req = urllib.request.Request(base + what, data=body, method="POST" if body is not None else "GET")
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+
+    if path.startswith("/data/"):
+        path = "/user" + path
+    item = call("/add", path.encode())["items"][-1]["id"]
+    last = None
+    while True:
+        time.sleep(1)
+        st = next(i for i in call("/state")["items"] if i["id"] == item)
+        if st["state"] != last:
+            say(f"install: {st['state']} {st.get('msg', '')}".rstrip())
+            last = st["state"]
+        if st["state"] in ("done", "error"):
+            break
+    call("/clear", b"")
+    if st["state"] != "done":
+        die(f"the installer failed: {st.get('msg')}")
+
+
+def output(ps4, port, timeout):
+    """The application's output from its log port; exits with its exit code."""
+    end = time.monotonic() + 60
+    while True:
+        try:
+            s = socket.create_connection((ps4.host, port), timeout=3)
+            break
+        except OSError:
+            if time.monotonic() > end:
+                die(f"nothing listens on port {port} a minute after the start (the kernel log may say why)")
+            time.sleep(0.5)
+    deadline = time.monotonic() + timeout if timeout else None
+    tail = b""
+    with s:
+        s.settimeout(1)
+        while deadline is None or time.monotonic() < deadline:
+            try:
+                d = s.recv(65536)
+            except TimeoutError:
+                continue
+            if not d:
+                say("the connection closed without an exit code (the console's kernel log has the report)")
+                sys.exit(1)
+            sys.stdout.buffer.write(d)
+            sys.stdout.flush()
+            tail = (tail + d)[-256:]
+            at = tail.rfind(Ps4.EXIT)
+            if at >= 0 and b"\n" in tail[at:]:
+                sys.exit(int(tail[at + len(Ps4.EXIT):].split()[0]))
+    say(f"stopped reading after {timeout:g} s")
+    sys.exit(124)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("pkg", type=pathlib.Path)
+    ap.add_argument("--timeout", type=float, default=0, help="stop reading after this many seconds (0: never)")
+    ap.add_argument("--no-upload", action="store_true", help="install the package already on the console")
+    ap.add_argument("--no-install", action="store_true", help="start the installed title again")
+    a = ap.parse_args()
+    cfg = config()
+    ps4 = Ps4(1)
+    tid = title_id(a.pkg)
+    elf = ctl_payload(ps4.work_dir)
+    if not a.no_install:
+        if not a.no_upload:
+            upload(ps4, a.pkg)
+        ctl(ps4, elf, "kill", f"uninstall {tid}")
+        install(ps4, cfg["installer_port"], f"{ps4.work_dir}/{a.pkg.name}")
+        ctl(ps4, elf, f"uri psgm:play?id={tid}")
+    else:
+        ctl(ps4, elf, "kill", f"uri psgm:play?id={tid}")
+    output(ps4, cfg["log_port"], a.timeout)
+
+
+if __name__ == "__main__":
+    main()

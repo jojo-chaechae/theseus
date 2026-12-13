@@ -163,4 +163,5 @@ the front end on real code.
 0.4.0, the `switch1` OS layer on `linux-x64` and `ps4` ([roadmap.md](roadmap.md#milestones)). On
 `ps4` the `switch1` runtime builds and the reference game reaches its first frame headless in an
 ELF-loader payload, where it runs out of memory; it needs an installed application's budget
-([dev/ps4.md](dev/ps4.md#memory)).
+(4.4 GiB of direct memory, measured; `tools/ps4-pkg.py` installs and runs a package, and the
+runtime does not build as one yet; [dev/ps4.md](dev/ps4.md#memory)).

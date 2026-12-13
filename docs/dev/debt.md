@@ -398,8 +398,9 @@ AnyPS5's `TechnicalDebt.md`.
   the target ([main.rs](../../crates/cli/src/main.rs)). [builder] [portability]
 - `switch1` on `ps4` runs as an ELF-loader payload only, whose process has about 1.47 GB in all:
   the reference game presents its first frame and then fails to map physical memory (it maps
-  about 1.5 GB in its first 40 s on Linux). An installed application (fpkg) has more; the builder
-  does not make one ([dev/ps4.md](ps4.md)). [portability]
+  about 1.5 GB in its first 40 s on Linux). An installed application (fpkg) has 4.4 GiB of direct
+  memory and [ps4-pkg.py](../../tools/ps4-pkg.py) installs and runs one; the builder does not make
+  one yet ([dev/ps4.md](ps4.md)). [portability]
 - `ps4`: the files a Switch title's build writes beside the image are read from
   `/data/theseus/<exe name>/` on the console, a fixed path, and get there through
   [ps4-run.py](../../tools/ps4-run.py) ([main.rs](../../crates/cli/src/main.rs)). [builder]
@@ -414,6 +415,10 @@ AnyPS5's `TechnicalDebt.md`.
   rendering: draws, compute launches, clears and 2D blits are skipped, frames are not shown, no
   input is read and no audio is played. Semaphores, syncpoints, inline uploads and copies still run
   ([null.rs](../../packs/source/switch1/rt/src/null.rs)). [graphics] [portability]
+- [ps4-pkg.py](../../tools/ps4-pkg.py) depends on nexHEN's package installer service (port
+  12800) and on undocumented system calls in [ctl.c](../../tools/ps4/ctl.c) (the module handle
+  scan, `sceSysmoduleLoadModuleInternal`, opening `psgm:play` through ShellUIUtil); it waits a
+  fixed 6 s after ending an application. [builder]
 - `ps4` builds depend on the OpenOrbis toolchain (v0.5.4) for headers and stubs, and on a
   nightly Rust (unpinned) for the runtime's Rust half ([ps4-rtlib.sh](../../tools/ps4-rtlib.sh)).
   [builder]

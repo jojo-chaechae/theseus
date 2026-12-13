@@ -4,6 +4,11 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `ps4`: `tools/ps4-pkg.py` installs a fake package on the console, starts it and prints its
+  output from a TCP port it listens on, through nexHEN's installer service and a control payload
+  ([tools/ps4/ctl.c](tools/ps4/ctl.c)). An installed application has 4.4 GiB of mappable direct
+  memory, against 96 MiB for a loader payload ([docs/dev/ps4.md](docs/dev/ps4.md)).
+
 - `ps4`: Switch titles build with `--target ps4` (the `switch1` runtime without its host GPU,
   display and audio), and `tools/ps4-run.py` uploads the RomFS and fonts, sends the payload and
   prints its output. On the console the reference game starts its services and threads and
