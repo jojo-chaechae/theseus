@@ -393,6 +393,10 @@ AnyPS5's `TechnicalDebt.md`.
   the target ([main.rs](../../crates/cli/src/main.rs)). [builder] [portability]
 - `switch1` does not build for `ps4`: its runtime uses `__thread` and Linux calls outside the
   PAL ([main.rs](../../crates/cli/src/main.rs) `rtlib`). [portability]
+- The switch1 runtime without its `host` feature (for `ps4` until there is a GNM back end) does no
+  rendering: draws, compute launches, clears and 2D blits are skipped, frames are not shown, no
+  input is read and no audio is played. Semaphores, syncpoints, inline uploads and copies still run
+  ([null.rs](../../packs/source/switch1/rt/src/null.rs)). [graphics] [portability]
 - `ps4` builds depend on the OpenOrbis toolchain (v0.5.4) for headers and stubs, and on a
   nightly Rust (unpinned) for the runtime's Rust half ([ps4-rtlib.sh](../../tools/ps4-rtlib.sh)).
   [builder]

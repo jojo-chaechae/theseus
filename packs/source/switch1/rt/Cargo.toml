@@ -16,6 +16,15 @@ doctest = false
 [dependencies]
 theseus-rt.workspace = true
 theseus-switch1-gpu.workspace = true
-theseus-sdl.workspace = true
-theseus-vulkan.workspace = true
-astc-decode = "0.3.1"
+theseus-sdl = { workspace = true, optional = true }
+theseus-vulkan = { workspace = true, optional = true }
+astc-decode = { version = "0.3.1", optional = true }
+# Only Vulkan's types, for what the command processor hands the renderer; no loader.
+ash = { version = "0.38", default-features = false, features = ["std"] }
+
+[features]
+# The window, input and audio through SDL and rendering through Vulkan. Without it (the ps4
+# target until 0.6.0) frames are not shown, draws are not done and no audio is played; the GPU's
+# command processor still runs, with its semaphores, syncpoints and copies.
+default = ["host"]
+host = ["dep:theseus-sdl", "dep:theseus-vulkan", "dep:astc-decode"]

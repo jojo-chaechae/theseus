@@ -15,6 +15,8 @@ cargo fmt --all --check
 
 step "clippy"
 cargo clippy --release --all-targets --quiet -- -D warnings
+# The switch1 runtime without SDL and Vulkan, as for ps4.
+cargo clippy --release --quiet -p theseus-switch1-rt --no-default-features -- -D warnings
 
 step "unit tests"
 cargo test --release --quiet

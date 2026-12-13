@@ -40,6 +40,14 @@ pub(crate) fn fatal(m: String) -> ! {
 /// The renderer, made on first use. Taken after [`STATE`] when both are.
 static RENDER: Mutex<Option<Renderer>> = Mutex::new(None);
 
+#[cfg(not(feature = "host"))]
+pub(crate) fn renderer() -> std::sync::MutexGuard<'static, Option<Renderer>> {
+    let mut r = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    r.get_or_insert(Renderer);
+    r
+}
+
+#[cfg(feature = "host")]
 pub(crate) fn renderer() -> std::sync::MutexGuard<'static, Option<Renderer>> {
     let mut r = RENDER.lock().unwrap_or_else(|e| e.into_inner());
     if r.is_none() {
@@ -70,6 +78,7 @@ pub fn flush(host: usize, size: usize) {
     }
 }
 
+#[cfg(feature = "host")]
 /// Runs `f` with the image (see [`Renderer::frame`]) holding `area` of the frame at host address
 /// `host`, if the GPU has it and memory does not. The image lives until `f` returns.
 pub fn with_frame<R>(host: usize, area: [u32; 4], f: impl FnOnce(vulkan::ash::vk::Image) -> R) -> Option<R> {
@@ -106,11 +115,18 @@ pub(crate) fn settle(host: *mut u8, size: usize) {
     }
 }
 
+#[cfg(feature = "host")]
+use crate::host::read_in_flight;
+#[cfg(not(feature = "host"))]
+fn read_in_flight(_host: usize, _size: usize) -> bool {
+    false
+}
+
 /// Waits for queued work that reads the `size` bytes at `host` in place before the GPU's work
 /// being decoded changes them.
 pub(crate) fn before_write(host: *mut u8, size: usize) {
     if size != 0
-        && crate::host::read_in_flight(host as usize, size)
+        && read_in_flight(host as usize, size)
         && let Some(r) = RENDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
     {
         r.before_write(host as usize, size);

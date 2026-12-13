@@ -169,6 +169,7 @@ version = "0.1.0"
 name = "theseus-switch1-rt"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "astc-decode",
  "theseus-rt",
  "theseus-sdl",
