@@ -1,6 +1,5 @@
 // "time:u" / "time:a" / "time:s": clocks and time zones. The clocks follow the host's real time;
 // the only time zone is UTC (see docs/dev/debt.md).
-#define _GNU_SOURCE // timegm
 #include "horizon.h"
 
 #include <string.h>
@@ -57,16 +56,37 @@ static void time_init(void) {
 
 // ---- calendar (UTC) ------------------------------------------------------------------------
 
+// Days since 1970-01-01 of a date in the proleptic Gregorian calendar (month 1-12), and back
+// (H. Hinnant's algorithms); computed here as not every host's C library has timegm and gmtime_r.
+static int64_t days_from_civil(int64_t y, int64_t m, int64_t d) {
+    y -= m <= 2;
+    int64_t era = (y >= 0 ? y : y - 399) / 400, yoe = y - era * 400;
+    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+}
+
+static void civil_from_days(int64_t z, int64_t *y, int64_t *m, int64_t *d) {
+    z += 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097, doe = z - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp = (5 * doy + 2) / 153;
+    *d = doy - (153 * mp + 2) / 5 + 1;
+    *m = mp < 10 ? mp + 3 : mp - 9;
+    *y = yoe + era * 400 + (*m <= 2);
+}
+
+static int64_t floor_div(int64_t a, int64_t b) { return a / b - (a % b < 0); }
+
 // A calendar time (8 bytes) and its additional info (0x18 bytes) for `t`, in UTC.
 static void fill_calendar(uint8_t *ct, uint8_t *ai, int64_t t) {
-    time_t tt = (time_t)t;
-    struct tm g;
-    gmtime_r(&tt, &g);
-    int16_t year = (int16_t)(g.tm_year + 1900); // year (s16), month, day, hour, minute, second
+    int64_t days = floor_div(t, 86400), secs = t - days * 86400, y, m, d;
+    civil_from_days(days, &y, &m, &d);
+    int16_t year = (int16_t)y; // year (s16), month, day, hour, minute, second
     memcpy(ct, &year, 2);
-    ct[2] = (uint8_t)(g.tm_mon + 1), ct[3] = (uint8_t)g.tm_mday, ct[4] = (uint8_t)g.tm_hour;
-    ct[5] = (uint8_t)g.tm_min, ct[6] = (uint8_t)g.tm_sec;
-    int32_t wd = g.tm_wday, yd = g.tm_yday; // day of week, day of year, zone name, dst, utc offset
+    ct[2] = (uint8_t)m, ct[3] = (uint8_t)d, ct[4] = (uint8_t)(secs / 3600);
+    ct[5] = (uint8_t)(secs / 60 % 60), ct[6] = (uint8_t)(secs % 60);
+    // day of week (0: Sunday; 1970-01-01 was a Thursday), day of year, zone name, dst, utc offset
+    int32_t wd = (int32_t)(days + 4 - floor_div(days + 4, 7) * 7), yd = (int32_t)(days - days_from_civil(y, 1, 1));
     memcpy(ai, &wd, 4);
     memcpy(ai + 4, &yd, 4);
     memcpy(ai + 8, "UTC", 3);
@@ -98,9 +118,9 @@ static void fill_snapshot(uint8_t *b, const ClockContext *user, const ClockConte
 static int64_t calendar_to_posix(const uint8_t *ct) {
     int16_t year;
     memcpy(&year, ct, 2);
-    struct tm g = {.tm_year = year - 1900, .tm_mon = ct[2] - 1, .tm_mday = ct[3],
-                   .tm_hour = ct[4], .tm_min = ct[5], .tm_sec = ct[6]};
-    return (int64_t)timegm(&g);
+    // As timegm: a month out of 1-12 moves the year; days, hours, minutes and seconds count on.
+    int64_t m0 = (int64_t)ct[2] - 1, y = year + floor_div(m0, 12), m = m0 - floor_div(m0, 12) * 12 + 1;
+    return (days_from_civil(y, m, 1) + ct[3] - 1) * 86400 + ct[4] * 3600 + ct[5] * 60 + ct[6];
 }
 
 static void zone_handle(SObj *self, Req *r) {
