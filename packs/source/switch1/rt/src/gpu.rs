@@ -199,9 +199,12 @@ pub(crate) fn read_code(va: u64, header: usize) -> Vec<u8> {
         // SAFETY: mapped guest memory (an unmapped page stops the program).
         let block = unsafe { std::slice::from_raw_parts(translate(va + out.len() as u64, 0x100), 0x100) };
         let at = out.len();
-        let end = block.chunks_exact(8).enumerate().position(|(i, w)| {
-            at + i * 8 + 8 > header && SELF_BRANCH.contains(&u64::from_le_bytes(w.try_into().unwrap()))
-        });
+        let end = block
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .enumerate()
+            .position(|(i, w)| at + i * 8 + 8 > header && SELF_BRANCH.contains(&u64::from_le_bytes(*w)));
         match end {
             Some(i) => {
                 out.extend_from_slice(&block[..i * 8 + 8]);

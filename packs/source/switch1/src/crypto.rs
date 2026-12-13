@@ -7,7 +7,7 @@ use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArr
 
 pub fn ecb_decrypt(key: &[u8; 16], data: &mut [u8]) {
     let c = Aes128::new(GenericArray::from_slice(key));
-    for b in data.chunks_exact_mut(16) {
+    for b in data.as_chunks_mut::<16>().0 {
         c.decrypt_block(GenericArray::from_mut_slice(b));
     }
 }
@@ -19,7 +19,7 @@ pub fn xts_decrypt(key: &[u8; 32], data: &mut [u8], sector_size: usize, first: u
     for (i, sector) in data.chunks_mut(sector_size).enumerate() {
         let mut t = GenericArray::from(((first + i as u64) as u128).to_be_bytes());
         k2.encrypt_block(&mut t);
-        for b in sector.chunks_exact_mut(16) {
+        for b in sector.as_chunks_mut::<16>().0 {
             for j in 0..16 {
                 b[j] ^= t[j];
             }

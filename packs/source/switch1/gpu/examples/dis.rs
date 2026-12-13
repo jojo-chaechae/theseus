@@ -6,8 +6,8 @@ fn main() {
     let path = std::env::args().nth(1).expect("usage: dis <program>");
     let program = std::fs::read(path).unwrap();
     let code = &program[0x50..];
-    for (i, w) in code.chunks_exact(8).enumerate() {
-        let insn = u64::from_le_bytes(w.try_into().unwrap());
+    for (i, w) in code.as_chunks::<8>().0.iter().enumerate() {
+        let insn = u64::from_le_bytes(*w);
         if i % 4 == 0 {
             continue; // scheduling word
         }

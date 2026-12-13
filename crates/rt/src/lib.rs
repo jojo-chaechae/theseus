@@ -300,7 +300,7 @@ pub unsafe extern "C" fn rt_interp_enter(c: *mut Ctx) {
             Exit::Unwind => break None,
             Exit::Tail(a) => {
                 let next = unsafe { rt_lookup(c, a) };
-                if next as usize == rt_interp_enter as usize {
+                if next as usize == rt_interp_enter as *const () as usize {
                     target = unsafe { (*c).pc };
                 } else {
                     break Some(next);

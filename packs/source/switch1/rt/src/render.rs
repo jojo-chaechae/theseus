@@ -46,11 +46,10 @@ impl Fx {
 impl std::hash::Hasher for Fx {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut c = bytes.chunks_exact(8);
-        for w in &mut c {
-            self.add(u64::from_le_bytes(w.try_into().unwrap()));
+        let (c, r) = bytes.as_chunks::<8>();
+        for w in c {
+            self.add(u64::from_le_bytes(*w));
         }
-        let r = c.remainder();
         if !r.is_empty() {
             let mut w = [0u8; 8];
             w[..r.len()].copy_from_slice(r);
@@ -4171,9 +4170,9 @@ impl Renderer {
         self.barrier();
         self.finish();
         let d: Vec<f32> = if bpp == 4 {
-            buf.bytes().chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+            buf.bytes().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
         } else {
-            buf.bytes().chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]) as f32 / 65535.0).collect()
+            buf.bytes().as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b) as f32 / 65535.0).collect()
         };
         let mut rgba = Vec::with_capacity(d.len() * 4);
         for v in d {
@@ -4230,8 +4229,8 @@ impl Renderer {
                 let (mut sum, mut max, mut zero) = ([0f64; 3], [0f32; 3], [0u64; 3]);
                 let n = buf.bytes().len() / 4;
                 let mut inf = (u32::MAX, 0u32, u32::MAX, 0u32, 0u64);
-                for (k, p) in buf.bytes().chunks_exact(4).enumerate() {
-                    let v = u32::from_le_bytes(p.try_into().unwrap());
+                for (k, p) in buf.bytes().as_chunks::<4>().0.iter().enumerate() {
+                    let v = u32::from_le_bytes(*p);
                     let c = [f(v & 0x7ff, 6), f(v >> 11 & 0x7ff, 6), f(v >> 22, 5)];
                     if c.iter().any(|x| x.is_infinite()) {
                         let (x, y) = (k as u32 % w, k as u32 / w);
@@ -4265,13 +4264,13 @@ impl Renderer {
             }
             let raw: Option<Vec<f32>> = match format {
                 vk::Format::R32_SFLOAT => {
-                    Some(buf.bytes().chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
+                    Some(buf.bytes().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
                 }
-                vk::Format::R16G16B16A16_SFLOAT => {
-                    Some(buf.bytes().chunks_exact(8).map(|b| half(u16::from_le_bytes([b[0], b[1]]))).collect())
-                }
+                vk::Format::R16G16B16A16_SFLOAT => Some(
+                    buf.bytes().as_chunks::<8>().0.iter().map(|b| half(u16::from_le_bytes([b[0], b[1]]))).collect(),
+                ),
                 vk::Format::R16_SFLOAT => {
-                    Some(buf.bytes().chunks_exact(2).map(|b| half(u16::from_le_bytes([b[0], b[1]]))).collect())
+                    Some(buf.bytes().as_chunks::<2>().0.iter().map(|b| half(u16::from_le_bytes(*b))).collect())
                 }
                 _ => None,
             };
@@ -4301,7 +4300,7 @@ impl Renderer {
             let n = (rgba.len() / 4) as f64;
             let mut mean = [0f64; 3];
             let mut sat = 0u64;
-            for p in rgba.chunks_exact(4) {
+            for p in rgba.as_chunks::<4>().0 {
                 for k in 0..3 {
                     mean[k] += p[k] as f64 / n;
                 }

@@ -32,8 +32,8 @@ fn decrypt(bfttf: &[u8]) -> Result<Vec<u8>> {
         return err("shared font is not a BFTTF");
     }
     let mut v = Vec::with_capacity(bfttf.len() - 8);
-    for w in bfttf[8..].chunks_exact(4) {
-        v.extend_from_slice(&(u32::from_le_bytes(w.try_into().unwrap()) ^ KEY).to_le_bytes());
+    for w in bfttf[8..].as_chunks::<4>().0 {
+        v.extend_from_slice(&(u32::from_le_bytes(*w) ^ KEY).to_le_bytes());
     }
     Ok(v)
 }

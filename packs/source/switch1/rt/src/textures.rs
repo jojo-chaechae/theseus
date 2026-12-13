@@ -125,8 +125,8 @@ pub fn is_z24s8(t: &Tic) -> bool {
 
 /// Z24S8 texels to their depth as floats, in place.
 pub fn z24s8_to_float(texels: &mut [u8]) {
-    for t in texels.chunks_exact_mut(4) {
-        let v = u32::from_le_bytes(t.try_into().unwrap());
+    for t in texels.as_chunks_mut::<4>().0 {
+        let v = u32::from_le_bytes(*t);
         t.copy_from_slice(&((v >> 8) as f32 / 0xff_ffff as f32).to_le_bytes());
     }
 }
