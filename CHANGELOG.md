@@ -4,6 +4,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: block-linear frames are read in memory order, a GOB at a time, into a buffer kept
+  between frames. On the PS4 a 1080p frame took 18.4 ms to read and now takes 5.7 ms. The
+  reference game went from 13.9 to 25.1 frames per second.
+
 - `ps4-pkg`: the log reports the frame rate and the time spent reading and showing each
   frame, each audio stream's underruns every 10 seconds, and the first controller button
   changes. The audio renderer logs its frame rate and cost.

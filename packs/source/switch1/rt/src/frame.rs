@@ -69,13 +69,14 @@ pub unsafe extern "C" fn switch1_display_frame(
         gpu::flush(mem as usize, need);
         // SAFETY: the caller's memory, `size` >= `need` bytes.
         let src = unsafe { std::slice::from_raw_parts(mem, need) };
-        let wide;
+        // Kept between frames: a new one each frame costs the console a page fault per 4 KiB.
+        static WIDE: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+        let mut wide = WIDE.lock().unwrap_or_else(|e| e.into_inner());
         let rows = match layout {
             LAYOUT_PITCH => src,
             _ => {
-                let mut w = vec![0u8; pitch as usize * h];
-                surface::deswizzle(src, pitch as usize, h, block_height_log2, &mut w);
-                wide = w;
+                wide.resize(pitch as usize * h, 0);
+                surface::deswizzle(src, pitch as usize, h, block_height_log2, &mut wide);
                 &wide[..]
             }
         };
