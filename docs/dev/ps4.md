@@ -21,7 +21,8 @@ console's address and ports are in `local.toml` (`[consoles.ps4]`, see `local.ex
 libraries it links against, and the runtime's Rust half built for the console first:
 `tools/ps4-rtlib.sh` (nightly with `rust-src`; the standard library is rebuilt for
 [x86_64-theseus-ps4.json](../../tools/ps4/x86_64-theseus-ps4.json)). `switch1` does not build for
-`ps4` yet.
+`ps4` yet. `tools/difftest.py --target ps4` runs the test programs on the console;
+`--build-only` builds them without one, as CI does.
 
 - The loader binds imports by symbol name, through the module names in `DT_NEEDED`:
   `libkernel_sys.sprx` (system calls, pthreads) and `libSceLibcInternal.sprx` (the C library)

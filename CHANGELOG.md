@@ -10,7 +10,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   ([orbis.c](runtime/pal/orbis.c)) declares the FreeBSD calls it uses itself, since the OpenOrbis
   headers carry Linux values; the runtime's Rust half is built with a rebuilt standard library
   ([ps4-rtlib.sh](tools/ps4-rtlib.sh)). The guest image is embedded in the payload. Notes:
-  [docs/dev/ps4.md](docs/dev/ps4.md).
+  [docs/dev/ps4.md](docs/dev/ps4.md). `tools/difftest.py --target ps4` runs the test programs on
+  the console (`local.toml`); all 195 pass on a PS4 on firmware 14.02, as on `linux-x64`.
+  `--build-only` builds them without a console, which CI does for `ps4`.
 
 - Runtime platform layer (PAL, [pal.h](runtime/include/theseus/pal.h)): page size, fixed
   mappings, file mappings, the clock, address-keyed waiting, fault reports and a per-thread
