@@ -4,6 +4,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `ps4-pkg`: `tools/ps4-vulkan.sh` builds an experimental linked Vulkan renderer with
+  precompiled shader modules and platform input, audio and display. The runner replaces
+  cached binaries on the console when the PC compiler changes.
+
 - `ps4`: a standalone Vulkan test draws 600 frames with precompiled shaders, vertex buffers,
   fragment storage buffers, and a four-color texture on PS4 hardware.
   `theseus package` packages a standalone PS4 application ELF for tests like this.

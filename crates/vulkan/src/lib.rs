@@ -203,6 +203,58 @@ impl Gpu {
         })
     }
 
+    /// Open a linked driver with a graphics queue and core rendering commands.
+    /// The caller supplies the driver and handles presentation separately.
+    pub fn headless(entry: ash::Entry) -> Result<Gpu> {
+        let app = vk::ApplicationInfo::default().application_name(c"theseus");
+        let info = vk::InstanceCreateInfo::default().application_info(&app);
+        // SAFETY: create infos borrow live data, and the entry outlives the device.
+        let instance = unsafe { entry.create_instance(&info, None) }.map_err(vkerr("vkCreateInstance"))?;
+        let open = || {
+            // SAFETY: a live instance and physical devices enumerated from it.
+            let physical = unsafe { instance.enumerate_physical_devices() }
+                .map_err(vkerr("vkEnumeratePhysicalDevices"))?
+                .into_iter()
+                .next()
+                .ok_or("no Vulkan device")?;
+            let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
+            let family = families
+                .iter()
+                .position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+                .ok_or("no Vulkan graphics queue")? as u32;
+            let props = unsafe { instance.get_physical_device_properties(physical) };
+            let features = unsafe { instance.get_physical_device_features(physical) };
+            let name = props.device_name_as_c_str().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+            let q = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0])];
+            let info = vk::DeviceCreateInfo::default().queue_create_infos(&q).enabled_features(&features);
+            // SAFETY: the selected family supports graphics and the queried features.
+            let device = unsafe { instance.create_device(physical, &info, None) }.map_err(vkerr("vkCreateDevice"))?;
+            Ok::<_, String>((physical, family, features, name, props.limits.max_sampler_anisotropy, device))
+        };
+        let (physical, family, features, name, max_anisotropy, device) = open().inspect_err(|_| {
+            // SAFETY: no device was created.
+            unsafe { instance.destroy_instance(None) };
+        })?;
+        // SAFETY: device creation requested this queue.
+        let queue = Mutex::new(unsafe { device.get_device_queue(family, 0) });
+        Ok(Gpu {
+            _entry: entry,
+            instance,
+            physical,
+            device,
+            queue,
+            family,
+            name,
+            features,
+            max_anisotropy,
+            surface_fn: None,
+            swapchain: false,
+            mirror_clamp_to_edge: false,
+            custom_border_color: false,
+            host_memory: None,
+        })
+    }
+
     /// The instance's raw handle, for making a window's surface on it.
     pub fn raw_instance(&self) -> u64 {
         use ash::vk::Handle;

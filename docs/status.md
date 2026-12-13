@@ -170,8 +170,9 @@ Installed apps now present frames through VideoOut with CPU color clears and 2D 
 The initial user's pad supplies player one. The reference game still presents uniform
 frames because shader draws are missing. Shaders are compiled on the PC for the console's
 GPU and looked up there by hash ([dev/ps4.md](dev/ps4.md#shaders)). A standalone
-vulkan-ps4 test draws a textured triangle with precompiled shaders on hardware. The driver
-still needs to be integrated with the game renderer ([dev/ps4.md](dev/ps4.md#native-draw-test)). The
+vulkan-ps4 test draws a textured triangle and clears a rectangle through dynamic rendering
+on hardware. An experimental [linked renderer](dev/ps4.md#linked-renderer) uses the same
+Vulkan draw code as the desktop build and loads precompiled modules from the cache. The
 game's audio plays without underruns once its interpreted code is lifted
 ([dev/ps4.md](dev/ps4.md#audio)). It runs at 25 frames per second, limited by CPU work on the
 render path ([dev/ps4.md](dev/ps4.md#frame-rate)). Its VP9 movies are decoded with FFmpeg linked

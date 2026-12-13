@@ -628,6 +628,8 @@ pub struct Renderer {
     /// Programs by address.
     programs: HashMap<u64, Vec<usize>>,
     /// Programs that did not translate, with THESEUS_SKIP_BAD_SHADERS set.
+    #[cfg(not(feature = "host"))]
+    binaries: crate::shader_cache::Cache,
     bad_programs: HashSet<u64>,
     uploads: Uploads,
     /// Guest memory read in place.
@@ -808,6 +810,8 @@ impl Renderer {
             target_ranges: vec![],
             shaders: vec![],
             programs: HashMap::default(),
+            #[cfg(not(feature = "host"))]
+            binaries: Default::default(),
             bad_programs: Default::default(),
             uploads: Uploads::default(),
             imports,
@@ -1914,7 +1918,7 @@ impl Renderer {
                     continue;
                 }
                 if sh.checked == self.code_stamp {
-                    return Some(i);
+                    return (self.shaders[i].module != vk::ShaderModule::null()).then_some(i);
                 }
                 let len = (sh.code.len() - skip) as u64;
                 if crate::gpu::mapped(va, len) == len {
@@ -1927,7 +1931,7 @@ impl Renderer {
                             self.code_pages[p & 0xffff] = self.code_stamp;
                         }
                         perf::since(&perf::SHADER_NS, t0);
-                        return Some(i);
+                        return (self.shaders[i].module != vk::ShaderModule::null()).then_some(i);
                     }
                 }
             }
@@ -1943,7 +1947,7 @@ impl Renderer {
         perf::since(&perf::SHADER_NS, t0);
         let known = self.programs.entry(va).or_default();
         if let Some(&i) = known.iter().find(|&&i| self.shaders[i].opts == *opts && self.shaders[i].code == code) {
-            return Some(i);
+            return (self.shaders[i].module != vk::ShaderModule::null()).then_some(i);
         }
         let shader = match shader::translate(stage, &code, opts) {
             Ok(s) => s,
@@ -1969,11 +1973,26 @@ impl Renderer {
             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{stage:?}-{va:x}.spv")), bytes);
             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{stage:?}-{va:x}.bin")), &code);
         }
-        // SAFETY: valid device; the code is SPIR-V.
+        #[cfg(feature = "host")]
+        let words = &shader.spirv;
+        #[cfg(not(feature = "host"))]
+        let Some(ref words) = self.binaries.module(stage, &shader.spirv) else {
+            // A missing binary stays missing until relaunch. Keep its translation so
+            // subsequent draws still check for changed code but skip retranslation.
+            known.push(self.shaders.len());
+            self.shaders.push(Compiled {
+                template: None,
+                opts: opts.clone(),
+                code,
+                module: vk::ShaderModule::null(),
+                shader,
+                checked: 0,
+            });
+            return None;
+        };
+        // SAFETY: the device accepts SPIR-V on desktop and precompiled words on the linked driver.
         let module = check(
-            unsafe {
-                self.gpu.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&shader.spirv), None)
-            },
+            unsafe { self.gpu.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None) },
             "vkCreateShaderModule",
         );
         known.push(self.shaders.len());

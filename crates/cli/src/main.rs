@@ -47,6 +47,7 @@ environment:
                     (libtheseus_switch1_rt.a; default: next to this executable)
   THESEUS_PS4_FFMPEG  a VP9-only FFmpeg built for the console (tools/ps4-ffmpeg.sh), linked into
                     ps4 builds for Switch movies; without it they stay blank
+  THESEUS_PS4_VULKAN  experimental driver and renderer built by tools/ps4-vulkan.sh for ps4-pkg
 ";
 
 fn main() -> ExitCode {
@@ -572,8 +573,11 @@ fn rtlib(pack: &str, t: Target) -> Result<(PathBuf, &'static [&'static str]), St
         ("switch1", _) => ("x86_64-theseus-ps4/release/libtheseus_switch1_rt.a", &[]),
         (_, _) => ("x86_64-theseus-ps4/release/libtheseus_rt.a", &[]),
     };
-    let p = match std::env::var_os("THESEUS_RTLIB") {
-        Some(p) => PathBuf::from(p),
+    let linked = std::env::var_os("THESEUS_PS4_VULKAN")
+        .filter(|_| pack == "switch1" && t == Target::Ps4Pkg)
+        .map(|dir| PathBuf::from(dir).join("libtheseus_switch1_rt.a"));
+    let p = match std::env::var_os("THESEUS_RTLIB").map(PathBuf::from).or(linked) {
+        Some(p) => p,
         None => {
             let exe = std::env::current_exe().map_err(|e| format!("locating the theseus executable: {e}"))?;
             let dir = exe.parent().ok_or("locating the theseus executable")?;
@@ -630,6 +634,9 @@ fn ps4_link_args(cmd: &mut Command, t: Target, work: &Path, image: &Path) -> Res
         cmd.args(["-Wl,-z,max-page-size=0x4000,-z,separate-code"]);
         cmd.arg("-L").arg(&stubs).args(["-l:libkernel_sys.sprx", "-l:libSceLibcInternal.sprx"]);
     } else {
+        if let Some(dir) = std::env::var_os("THESEUS_PS4_VULKAN").map(PathBuf::from) {
+            cmd.arg(dir.join("libvulkan-ps4.a")).arg(dir.join("libopengnm.a")).arg("-lSceGnmDriver");
+        }
         cmd.arg(format!("-Wl,--script={},--eh-frame-hdr", tc.join("link.x").display()));
         cmd.arg(tc.join("lib/crt1.o")).arg(tc.join("lib/crtlib.o")).arg("-L").arg(tc.join("lib")).args([
             "-lkernel",

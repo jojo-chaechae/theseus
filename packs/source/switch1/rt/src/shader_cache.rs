@@ -1,7 +1,7 @@
 //! Programs compiled ahead of time for the console's GPU.
 //!
 //! The console translates each program to SPIR-V as the host renderer does, but does not compile
-//! SPIR-V itself: tools/ps4-shaders.py compiles it on the PC, once per GPU mode, into
+//! SPIR-V itself: tools/ps4_shaders.py compiles it on the PC, once per GPU mode, into
 //! `shaders/<mode>/<hash>.<stage>.sb` beside the image, where `<hash>` names the SPIR-V. A program
 //! whose binary is not there has its SPIR-V written to `shaders/miss/<hash>.<stage>.spv`, which the
 //! tool fetches and compiles for the next run.
@@ -93,6 +93,35 @@ impl Cache {
         self.programs.push(Program { shader: translated, hash, binary });
         self.known.entry(va).or_default().push(Known { opts: opts.clone(), code, program });
         &self.programs[program]
+    }
+
+    /// Return aligned words for a native module. Record a miss only once per run.
+    #[cfg(feature = "renderer")]
+    pub fn module(&mut self, stage: Stage, spirv: &[u32]) -> Option<Vec<u32>> {
+        let key = hash(spirv);
+        if !self.binaries.contains_key(&key) {
+            let binary = self.load(key, stage_name(stage), spirv);
+            self.binaries.insert(key, binary);
+        }
+        let data = self.binaries[&key].as_ref()?;
+        // opengnm-psbc puts GnmShaderFileHeader after a 36-byte container header.
+        let kind = match stage {
+            Stage::Vertex => 1,
+            Stage::Fragment => 2,
+            Stage::Compute => 4,
+        };
+        // SAFETY: the process GPU mode is fixed at launch.
+        let mode = if unsafe { pal_gpu_neo() } != 0 { 2 } else { 1 };
+        if data.len() < 56
+            || data.len() % 4 != 0
+            || &data[36..40] != b"Shdr"
+            || data[44] != kind
+            || data[47] != mode
+            || 52 + 4 * usize::from(data[45]) >= data.len()
+        {
+            fatal(format!("invalid compiled {stage:?} shader {key:016x}"));
+        }
+        Some(data.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect())
     }
 
     /// The binary for SPIR-V `hash` from the cache; without one, the SPIR-V goes to `miss/`.

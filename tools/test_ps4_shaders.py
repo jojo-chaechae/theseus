@@ -60,6 +60,42 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(compile_store(self.store), [])
         self.assertFalse((self.store / "base").exists())
 
+    def test_replaces_same_named_shaders_after_compiler_change(self):
+        ps4, ftp = Mock(), Mock()
+        ps4.ftp.side_effect = lambda op: op(ftp)
+        ftp.nlst.return_value = ["compiler", "00ab.vertex.sb"]
+        ftp.retrbinary.side_effect = lambda cmd, write: write(b"old")
+        (self.store / "compiler").write_bytes(b"new")
+        (self.store / "base").mkdir()
+        (self.store / "base" / "00ab.vertex.sb").write_bytes(b"recompiled")
+        send_binaries(ps4, "t", self.store)
+        ftp.delete.assert_called_once_with("compiler")
+        self.assertEqual([call.args[0] for call in ftp.storbinary.call_args_list],
+                         ["STOR 00ab.vertex.sb", "STOR compiler"])
+        ftp.reset_mock()
+        ftp.retrbinary.side_effect = lambda cmd, write: write(b"new")
+        send_binaries(ps4, "t", self.store)
+        ftp.storbinary.assert_not_called()
+
+    def test_interrupted_upload_retries_partial_file(self):
+        ps4, ftp = Mock(), Mock()
+        ps4.ftp.side_effect = lambda op: op(ftp)
+        (self.store / "compiler").write_bytes(b"same")
+        (self.store / "base").mkdir()
+        (self.store / "base" / "00ab.vertex.sb").write_bytes(b"new")
+        ftp.nlst.return_value = ["compiler"]
+        ftp.retrbinary.side_effect = lambda cmd, write: write(b"same")
+        ftp.storbinary.side_effect = ConnectionError()
+        with self.assertRaises(ConnectionError):
+            send_binaries(ps4, "t", self.store)
+        ftp.delete.assert_called_once_with("compiler")
+        ftp.reset_mock()
+        ftp.nlst.return_value = ["00ab.vertex.sb"]
+        ftp.storbinary.side_effect = None
+        send_binaries(ps4, "t", self.store)
+        self.assertEqual([call.args[0] for call in ftp.storbinary.call_args_list],
+                         ["STOR 00ab.vertex.sb", "STOR compiler"])
+
     def test_fetch_moves_misses_and_send_skips_present(self):
         ps4, ftp = Mock(), Mock()
         ps4.ftp.side_effect = lambda op: op(ftp)

@@ -159,7 +159,7 @@ normally on the console. Flip confirmation checks scanout, not the contents of t
 The periodic RGB sample in the log helps distinguish a uniform image from rendered content.
 
 The installed reference game confirmed the first 1280×720 flip. Samples through frame 1,440
-were uniform. Its shader draws are skipped, so the game image remains missing.
+were uniform. The default CPU renderer skips shader draws.
 
 ## Controller
 
@@ -195,8 +195,7 @@ libraries with the OpenOrbis toolchain and nasm, and `theseus build --target ps4
 links them when `THESEUS_PS4_FFMPEG` names their install folder. `pal_dlopen` then returns a
 table of the functions video.c looks up. The FFmpeg version is the one the PC's libavcodec
 headers are from (9.1, libavcodec 63), so video.c is the same on both. The reference game opened
-the decoder on the console. Its movie frames reach the screen through shader draws, which are
-still skipped, so they are not seen yet.
+the decoder on the console. Its movie frames need shader draws, which the CPU renderer skips.
 
 ## Frame rate
 
@@ -217,11 +216,11 @@ new program would stall a frame on the console's CPU. The PC compiles them inste
 title's compiled shaders can be kept and copied like any folder.
 
 On a draw, the runtime translates the vertex and fragment programs to SPIR-V as the host
-renderer does, both with descriptor set 0, and names each by a hash of its SPIR-V
+renderer does, with descriptor set 0 for vertices and 1 for fragments. It names each by a hash of its SPIR-V
 ([shader_cache.rs](../../packs/source/switch1/rt/src/shader_cache.rs)). It looks for
 `/data/theseus/<name>/shaders/<mode>/<hash>.<stage>.sb`, where the mode is `base`, or `neo`
 on a PS4 Pro in its Pro mode (`sceKernelIsNeoMode`). Without that binary it writes the
-SPIR-V to `shaders/miss/<hash>.<stage>.spv`, once per hash. Draws are still not rendered.
+SPIR-V to `shaders/miss/<hash>.<stage>.spv`, once per hash. The linked renderer skips draws missing a binary until the next launch.
 On the console, `create_dir_all` on a folder that exists fails (EEXIST), so the file is
 written first and the folder made only when it is missing. In 150 s the installed reference
 game used 32 vertex and fragment programs; all compiled for both modes.
@@ -235,7 +234,7 @@ as `[tools] psbc` in `local.toml`. Its Mesa ACO back end does not lower the tran
 indexed control-flow stack array: it needs `nir_lower_indirect_derefs_to_if_else_trees`
 followed by `nir_lower_vars_to_ssa` again after `radv_postprocess_nir`, just before ACO.
 With that change, all 37 of the reference game's early programs compile for both modes.
-psbc lays out descriptor set 0 at 64 bytes per binding: 16-byte buffer descriptors and
+psbc lays out each descriptor set at 64 bytes per binding, using 16-byte buffer descriptors and
 48-byte image-and-sampler pairs.
 
 ### Native draw test
@@ -258,9 +257,36 @@ mip offset from the image layout. The staging pitch comes from `bufferRowLength`
 `bufferImageHeight` when provided. A second run uploaded a 2×2 RGBA8 texture into mip 1 of
 a 4×4 image using padded staging rows, read back all four texels, and sampled that mip
 through an image view. A third run copied mip 1 to a second image, cleared mip 0 to yellow,
-and read back both levels. The clear preserved the four colors in mip 1. The standalone
-driver still needs the game renderer's dynamic rendering path and integration with the
-game's shader cache.
+and read back both levels. The clear preserved the four colors in mip 1. A run using
+`vkCmdBeginRendering` and `vkCmdEndRendering` also verified a 2×2 attachment clear. Both
+samples inside the rectangle were red and both adjacent samples kept the background color.
+
+### Linked renderer
+
+The optional PS4 application build uses the Switch Vulkan renderer with a statically
+linked driver. Audio, controller and VideoOut still go through the platform devices.
+Presentation reads the GPU target back into guest memory before the VideoOut copy.
+The renderer binds 18 constant buffers, 32 textures and 16 storage buffers per stage.
+The driver needs at least 66 bindings per set. Depth and stencil use separate read and
+write addresses in one allocation sized by `sceGnmDrtCalcByteSize`.
+
+The experimental driver and compiler live outside this repository. The local `theseus`
+branches of vulkan-ps4 and opengnm-psbc are at `3e7b647` and `1480c19`. Build the latter
+on the PC and set `[tools] psbc` in `local.toml`. The driver build expects a directory
+containing `vulkan-ps4/`, `opengnm/` with its OpenOrbis `libopengnm.a`, and Vulkan headers
+under `vkh/vulkan/`. The default is `~/.cache/theseus/gnm-dev`.
+
+```sh
+tools/ps4-vulkan.sh
+export THESEUS_PS4_VULKAN="$HOME/.cache/theseus/gnm-dev/out"
+```
+
+Use the usual `theseus build --target ps4-pkg` command with that variable set and
+`THESEUS_RTLIB` unset. The script builds a separate Rust runtime with the `renderer`
+feature. The default runtime from `tools/ps4-rtlib.sh` uses the CPU renderer.
+The runner compares each mode's compiler stamp with the PC store before skipping
+same-named binaries. A new compiler can change the GPU calling convention for the
+same SPIR-V. Keep the stamp with the binaries when backing up a cache.
 
 ## Write watch
 

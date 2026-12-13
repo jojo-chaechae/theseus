@@ -26,4 +26,5 @@ ash = { version = "0.38", default-features = false, features = ["std"] }
 # The desktop display, input and audio through SDL and rendering through Vulkan.
 # Other targets use the portable renderer and platform devices.
 default = ["host"]
-host = ["dep:theseus-sdl", "dep:theseus-vulkan", "dep:astc-decode"]
+host = ["dep:theseus-sdl", "renderer"]
+renderer = ["dep:theseus-vulkan", "dep:astc-decode"]

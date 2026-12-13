@@ -2,6 +2,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(not(feature = "renderer"))]
 pub mod render {
     pub(crate) use crate::ops::{
         ColorClear, DepthClear, Dispatch, Done, Draw, Layout, Surface, color_format, read_words,
@@ -113,7 +114,7 @@ pub mod render {
         pub fn draw(&mut self, d: &Draw) {
             self.shaders.program(Stage::Vertex, d.vertex, &d.vertex_options(0));
             if let Some(va) = d.fragment {
-                self.shaders.program(Stage::Fragment, va, &Options::default());
+                self.shaders.program(Stage::Fragment, va, &Options { descriptor_set: 1, ..Default::default() });
             }
             skipped("a draw")
         }

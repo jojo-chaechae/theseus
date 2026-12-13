@@ -15,6 +15,7 @@ binary makes every binary again; the SPIR-V hash already changes with the transl
 
 import ftplib
 import hashlib
+import io
 import os
 import pathlib
 import subprocess
@@ -132,6 +133,9 @@ def send_binaries(ps4, name, store):
     if not any(local.values()):
         return
 
+    stamp = store / "compiler"
+    build = stamp.read_bytes() if stamp.exists() else None
+
     def op(f):
         sent = 0
         for mode, files in local.items():
@@ -140,11 +144,27 @@ def send_binaries(ps4, name, store):
             _cd(f, f"/data/theseus/{name}/shaders/{mode}", True)
             f.voidcmd("TYPE I")
             there = set(_names(f))
-            for p in files:
-                if p.name not in there:
-                    with p.open("rb") as fh:
-                        f.storbinary(f"STOR {p.name}", fh)
-                    sent += 1
+            # Binary names hash the SPIR-V. Replacing the compiler can change
+            # the GPU ABI while leaving every name in the store unchanged.
+            refresh = False
+            if build is not None:
+                previous = io.BytesIO()
+                if "compiler" in there:
+                    f.retrbinary("RETR compiler", previous.write)
+                refresh = previous.getvalue() != build
+            pending = [p for p in files if refresh or p.name not in there]
+            if not pending:
+                continue
+            # An interrupted transfer may leave a partial file under the final
+            # name. Keep the mode unstamped until all uploads have completed.
+            if build is not None and "compiler" in there:
+                f.delete("compiler")
+            for p in pending:
+                with p.open("rb") as fh:
+                    f.storbinary(f"STOR {p.name}", fh)
+                sent += 1
+            if build is not None:
+                f.storbinary("STOR compiler", io.BytesIO(build))
         if sent:
             say(f"sent {sent} binaries")
 
