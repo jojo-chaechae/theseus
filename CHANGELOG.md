@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `ps4`: guest fused multiply-adds call an exact `fmaf` in the program instead of the console
+  C library's, across a module boundary. The CPU has no FMA instruction.
+
 - `ps4-pkg`: after a run, `tools/ps4-pkg.py` adds the console's log of interpreted code to
   `<work>/roots.txt` for the next build's `--roots`.
 

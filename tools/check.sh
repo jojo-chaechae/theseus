@@ -31,6 +31,10 @@ target/ps4-tools/test-heap
 
 step "Stereo mixer"
 clang -O2 -Wall -Wextra -Werror tools/ps4/test_pcm.c -o target/ps4-tools/test-pcm
+
+step "Fused multiply-add without FMA"
+clang -O2 -mfma -Wall -Wextra -Werror tools/ps4/test_fmaf.c -lm -o target/ps4-tools/test-fmaf
+target/ps4-tools/test-fmaf
 target/ps4-tools/test-pcm
 
 step "PS4 runner tests"

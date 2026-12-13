@@ -735,3 +735,8 @@ __attribute__((force_align_arg_pointer)) _Noreturn void _start(void) {
     pal_exit(main(0, NULL));
 }
 #endif
+
+// Lifted code calls fmaf for each guest fused multiply-add: the CPU has no FMA instruction. This
+// one is in the program, not across a module boundary in libSceLibcInternal (fmaf.h).
+#include "fmaf.h"
+float fmaf(float x, float y, float z) { return theseus_fmaf(x, y, z); }
