@@ -1,12 +1,16 @@
-// PAL for the PS4 (Orbis OS, based on FreeBSD 9), as a payload of the console's ELF loader.
+// PAL for the PS4 (Orbis OS, based on FreeBSD 9): a payload of the console's ELF loader, or with
+// THESEUS_PAL_ORBIS_APP an installed application (docs/dev/ps4.md).
 //
-// The program links against the console's own libkernel and C library (libSceLibcInternal); the
-// ELF loader binds their symbols by name when it loads the program. The headers the ps4 target
-// compiles with are OpenOrbis's musl ones, whose constants and structures are Linux's, so this file
-// includes none of the OS headers and declares the FreeBSD calls and values it uses itself.
+// The program links against the console's own libkernel and C library (libSceLibcInternal), which
+// bind their symbols by name when it loads. The headers the ps4 target compiles with are
+// OpenOrbis's musl ones, whose constants and structures are Linux's, so this file includes none of
+// the OS headers and declares the FreeBSD calls and values it uses itself.
 //
-// The loader runs no initializers and sets up no ELF TLS; it calls the entry point (_start below)
-// with the process's stdout and stderr on the TCP connection the program came in on.
+// The ELF loader runs no initializers and sets up no ELF TLS; it calls the entry point (_start
+// below) with the process's stdout and stderr on the TCP connection the program came in on. An
+// application starts at OpenOrbis's crt1, which calls __libc_start_main below; its output has
+// nowhere to go, so it waits for a connection on THESEUS_LOG_PORT and writes there. Its anonymous
+// mappings come from the small flexible memory budget, so guest memory comes from direct memory.
 #include "theseus/pal.h"
 
 #include <stdint.h>
@@ -91,9 +95,12 @@ int pthread_cond_init(void *c, void **a);
 int pthread_cond_timedwait(void *c, void *m, const struct fb_timespec *abstime);
 int nanosleep(const struct fb_timespec *t, struct fb_timespec *left);
 fb_ssize_t write(int fd, const void *buf, uint64_t n);
+int sched_yield(void);
 _Noreturn void _exit(int code);
 // libSceLibcInternal
 int snprintf(char *s, uint64_t n, const char *fmt, ...);
+void *memset(void *s, int c, uint64_t n);
+void *memcpy(void *d, const void *s, uint64_t n);
 void *opendir(const char *path);
 void *readdir(void *dir);
 int closedir(void *dir);
@@ -106,6 +113,124 @@ size_t pal_page_size(void) {
 
 size_t pal_thread_stack_size(void) { return 8u << 20; }
 
+#ifdef THESEUS_PAL_ORBIS_APP
+// Direct memory, in 16 KiB pages kept on a free stack and taken from the system in 64 MiB pieces
+// as needed. A guest mapping is made of runs of physical pages; unmapping returns its pages.
+
+enum {
+    DM_PAGE = 16 << 10,
+    DM_PIECE = 64 << 20,
+    DM_PROT_CPU_RW = 3,
+    DM_MAP_FIXED = 0x10,
+    DM_MAP_NO_OVERWRITE = 0x80,
+    DM_WB_ONION = 0,
+};
+
+uint64_t sceKernelGetDirectMemorySize(void);
+int sceKernelAllocateDirectMemory(int64_t start, int64_t end, uint64_t len, uint64_t align, int type, int64_t *phys);
+int sceKernelMapDirectMemory(void **addr, uint64_t len, int prot, int flags, int64_t phys, uint64_t align);
+int sceKernelDebugOutText(int channel, const char *text);
+
+struct dm_query {
+    uint64_t start, end;
+    int64_t offset;
+    int prot, type;
+    uint32_t bits; // isFlexibleMemory, isDirectMemory, isStack, isPooledMemory, isCommitted
+    char name[32];
+};
+int sceKernelVirtualQuery(const void *addr, int flags, struct dm_query *info, uint64_t size);
+
+static struct {
+    int lock;
+    uint32_t *free; // physical page numbers
+    uint64_t count, cap;
+} dm;
+
+static void dm_lock(void) {
+    while (__atomic_exchange_n(&dm.lock, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&dm.lock, __ATOMIC_RELAXED)) sched_yield();
+}
+static void dm_unlock(void) { __atomic_store_n(&dm.lock, 0, __ATOMIC_RELEASE); }
+
+// A system error (0x8002xxxx) as the error number it carries.
+static int dm_errno(int r) { return r & 0xffff; }
+
+// Under the lock: at least n free pages, or an error number.
+static int dm_reserve(uint64_t n) {
+    if (!dm.free) {
+        dm.cap = sceKernelGetDirectMemorySize() / DM_PAGE;
+        void *p = mmap(NULL, dm.cap * 4, FB_PROT_READ | FB_PROT_WRITE, FB_MAP_PRIVATE | FB_MAP_ANON, -1, 0);
+        if (p == (void *)-1) return *__error();
+        dm.free = p;
+    }
+    while (dm.count < n) {
+        int64_t phys;
+        int r = sceKernelAllocateDirectMemory(0, (int64_t)(dm.cap * DM_PAGE), DM_PIECE, DM_PAGE, DM_WB_ONION, &phys);
+        if (r) return dm_errno(r);
+        // Highest first, so that pages come off the stack in ascending runs.
+        for (uint64_t i = DM_PIECE / DM_PAGE; i-- > 0;) dm.free[dm.count++] = (uint32_t)((uint64_t)phys / DM_PAGE + i);
+    }
+    return 0;
+}
+
+static void dm_unmap_range(uint64_t addr, uint64_t size);
+
+int pal_map_fixed(uint64_t addr, uint64_t size) {
+    uint64_t n = size / DM_PAGE;
+    if ((addr | size) % DM_PAGE) return FB_EINVAL;
+    dm_lock();
+    int e = dm_reserve(n);
+    if (e) {
+        dm_unlock();
+        return e;
+    }
+    uint64_t done = 0;
+    while (done < n) {
+        uint32_t first = dm.free[dm.count - 1];
+        uint64_t run = 1;
+        while (done + run < n && dm.free[dm.count - 1 - run] == first + run) run++;
+        void *at = (void *)(addr + done * DM_PAGE);
+        int r = sceKernelMapDirectMemory(&at, run * DM_PAGE, DM_PROT_CPU_RW, DM_MAP_FIXED | DM_MAP_NO_OVERWRITE,
+                                         (int64_t)first * DM_PAGE, DM_PAGE);
+        if (r) {
+            e = dm_errno(r);
+            break;
+        }
+        dm.count -= run;
+        done += run;
+    }
+    dm_unlock();
+    if (e) {
+        dm_unmap_range(addr, done * DM_PAGE);
+        return e;
+    }
+    memset((void *)addr, 0, size); // pages come back from earlier mappings
+    return 0;
+}
+
+// Returns the direct memory pages of [addr, addr + size) to the free stack and unmaps the range.
+static void dm_unmap_range(uint64_t addr, uint64_t size) {
+    uint64_t end = addr + size;
+    dm_lock();
+    for (uint64_t a = addr; a < end;) {
+        struct dm_query q;
+        if (sceKernelVirtualQuery((void *)a, 1, &q, sizeof q) || q.start >= end) break; // the next mapping
+        uint64_t lo = q.start > a ? q.start : a, hi = q.end < end ? q.end : end;
+        if (q.bits & 2)
+            for (uint64_t p = lo; p < hi; p += DM_PAGE) dm.free[dm.count++] = (uint32_t)((uint64_t)(q.offset + (int64_t)(p - q.start)) / DM_PAGE);
+        a = hi;
+    }
+    dm_unlock();
+    munmap((void *)addr, size);
+}
+
+void pal_unmap(uint64_t addr, uint64_t size) { dm_unmap_range(addr, size); }
+
+void *pal_map(size_t size) {
+    void *p = mmap(NULL, size, FB_PROT_READ | FB_PROT_WRITE, FB_MAP_PRIVATE | FB_MAP_ANON, -1, 0);
+    return p == (void *)-1 ? NULL : p;
+}
+#else
 int pal_map_fixed(uint64_t addr, uint64_t size) {
     // As a hint, which FreeBSD honors when the range is free: MAP_FIXED would replace a mapping.
     void *p = mmap((void *)addr, size, FB_PROT_READ | FB_PROT_WRITE, FB_MAP_PRIVATE | FB_MAP_ANON, -1, 0);
@@ -123,6 +248,7 @@ void *pal_map(size_t size) {
 }
 
 void pal_unmap(uint64_t addr, uint64_t size) { munmap((void *)addr, size); }
+#endif
 
 // shm_open(SHM_ANON): an object no other process can open (docs/dev/ps4.md).
 int pal_shm_new(uint64_t size) {
@@ -323,6 +449,7 @@ static int tls_key;
 void *pal_tls(void) { return pthread_getspecific(tls_key); }
 void pal_set_tls(void *p) { pthread_setspecific(tls_key, p); }
 
+#ifndef THESEUS_PAL_ORBIS_APP
 _Noreturn void pal_exit(int code) {
     // Only the program's output reaches whoever sent it, so the exit code goes there too, as a
     // last line starting with an ASCII record separator (tools/difftest.py reads it).
@@ -331,6 +458,7 @@ _Noreturn void pal_exit(int code) {
     if (n > 0) write(2, line, (uint64_t)n);
     _exit(code);
 }
+#endif
 
 // The C library's allocator, replaced: its heap in an ELF-loader process is about 3 MB. Defined
 // here, these bind the runtime's own calls (C and Rust); the console's libraries keep theirs.
@@ -351,10 +479,6 @@ static struct {
     void *free[HEAP_CLASSES];
     char *bump, *end;
 } heap;
-
-int sched_yield(void);
-void *memset(void *s, int c, uint64_t n);
-void *memcpy(void *d, const void *s, uint64_t n);
 
 static void heap_lock(void) {
     while (__atomic_exchange_n(&heap.lock, 1, __ATOMIC_ACQUIRE))
@@ -489,7 +613,73 @@ int dl_iterate_phdr(int (*callback)(void *info, uint64_t size, void *data), void
 
 int main(int argc, char **argv);
 
+#ifdef THESEUS_PAL_ORBIS_APP
+#ifndef THESEUS_LOG_PORT
+#define THESEUS_LOG_PORT 9026 // tools/ps4-pkg.py connects here
+#endif
+
+int sceNetSocket(const char *name, int family, int type, int protocol);
+int sceNetSetsockopt(int s, int level, int name, const void *value, uint32_t len);
+int sceNetBind(int s, const void *addr, uint32_t len);
+int sceNetListen(int s, int backlog);
+int sceNetAccept(int s, void *addr, uint32_t *len);
+int sceNetSocketClose(int s);
+int sceSystemServiceLoadExec(const char *path, char *const *argv);
+fb_ssize_t _write(int fd, const void *buf, uint64_t n);
+int sceKernelUsleep(uint32_t us);
+
+// An application cannot exit(): the system call is refused (SIGSYS). It asks the system to end it.
+static _Noreturn void app_exit(void) {
+    sceSystemServiceLoadExec("exit", NULL);
+    for (;;) sceKernelUsleep(1000000);
+}
+
+// The application's output: the first connection to THESEUS_LOG_PORT. Its stdout and stderr are
+// devices that cannot be replaced (dup2 is refused), so the runtime's writes to them (C and Rust
+// alike write through write(2)) go to the connection instead; the C library's own do not.
+static int log_fd = -1;
+
+fb_ssize_t write(int fd, const void *buf, uint64_t n) { return _write((fd == 1 || fd == 2) && log_fd >= 0 ? log_fd : fd, buf, n); }
+
+_Noreturn void pal_exit(int code) {
+    char line[32];
+    int n = snprintf(line, sizeof line, "\x1etheseus-exit %d\n", code);
+    if (n > 0) write(2, line, (uint64_t)n);
+    if (log_fd >= 0) sceNetSocketClose(log_fd);
+    app_exit();
+}
+
+static void log_connection(void) {
+    char line[96];
+    int one = 1, s = sceNetSocket("theseus log", 2, 1, 0);
+    struct {
+        uint8_t len, family;
+        uint16_t port; // big-endian
+        uint32_t addr;
+        uint8_t zero[8];
+    } sa = {16, 2, (uint16_t)(THESEUS_LOG_PORT >> 8 | (THESEUS_LOG_PORT & 0xff) << 8), 0, {0}};
+    int r = s < 0 ? s : sceNetSetsockopt(s, 0xffff, 4, &one, sizeof one); // SOL_SOCKET, SO_REUSEADDR
+    if (!r) r = sceNetBind(s, &sa, sizeof sa);
+    if (!r) r = sceNetListen(s, 1);
+    int c = r ? r : sceNetAccept(s, NULL, NULL);
+    if (c < 0) {
+        snprintf(line, sizeof line, "theseus: no log connection on port %d (%#x)\n", THESEUS_LOG_PORT, c);
+        sceKernelDebugOutText(0, line);
+        app_exit();
+    }
+    log_fd = c;
+}
+
+// Called by OpenOrbis's crt1 (_start) with the application's arguments.
+_Noreturn void __libc_start_main(int (*main_)(int, char **), int argc, char **argv) {
+    (void)argc, (void)argv;
+    log_connection();
+    pthread_key_create(&tls_key, NULL);
+    pal_exit(main_(0, NULL));
+}
+#else
 __attribute__((force_align_arg_pointer)) _Noreturn void _start(void) {
     pthread_key_create(&tls_key, NULL);
     pal_exit(main(0, NULL));
 }
+#endif

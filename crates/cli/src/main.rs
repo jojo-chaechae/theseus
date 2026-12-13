@@ -23,11 +23,12 @@ usage:
   theseus --version
 
 build options:
-  --target <name>  linux-x64 (the default) or ps4: an ELF-loader payload that carries its guest
+  --target <name>  linux-x64 (the default); ps4: an ELF-loader payload that carries its guest
                    image, built with the OpenOrbis toolchain (OO_PS4_TOOLCHAIN) and the runtime
-                   library tools/ps4-rtlib.sh builds
+                   library tools/ps4-rtlib.sh builds; or ps4-pkg: the same as an installable
+                   fake package (-o <name>.pkg), for tools/ps4-pkg.py
   --miss-log <path> where the built program logs code it had to interpret (default: <exe>.misses;
-                   for ps4, /data/theseus/<exe name>.misses on the console)
+                   for ps4 and ps4-pkg, /data/theseus/<exe name>.misses on the console)
   --roots <file>   extra function starts, one hex address per line ('#' starts a comment);
                    the <exe>.misses log a built program writes is in this format
   --keys <file>    console keys for Switch titles (default: ~/.switch/prod.keys)
@@ -38,7 +39,7 @@ build options:
                    for code that does not follow the source ABI (AAPCS64)
 
 environment:
-  OO_PS4_TOOLCHAIN  the OpenOrbis PS4 toolchain, for --target ps4
+  OO_PS4_TOOLCHAIN  the OpenOrbis PS4 toolchain, for --target ps4 and ps4-pkg
   THESEUS_RUNTIME   runtime source folder (default: the repository's runtime/)
   THESEUS_RTLIB     the runtime's Rust half, libtheseus_rt.a or a platform pack's
                     (libtheseus_switch1_rt.a; default: next to this executable)
@@ -227,6 +228,8 @@ enum Target {
     LinuxX64,
     /// A PS4 payload for the console's ELF loader (docs/dev/ps4.md).
     Ps4,
+    /// A PS4 fake package (fpkg): an installed application, with far more memory than a payload.
+    Ps4Pkg,
 }
 
 impl Target {
@@ -234,14 +237,19 @@ impl Target {
         match a.value("--target").unwrap_or("linux-x64") {
             "linux-x64" => Ok(Target::LinuxX64),
             "ps4" => Ok(Target::Ps4),
-            t => Err(format!("unknown target {t} (linux-x64 or ps4)")),
+            "ps4-pkg" => Ok(Target::Ps4Pkg),
+            t => Err(format!("unknown target {t} (linux-x64, ps4 or ps4-pkg)")),
         }
     }
     fn name(self) -> &'static str {
         match self {
             Target::LinuxX64 => "linux-x64",
             Target::Ps4 => "ps4",
+            Target::Ps4Pkg => "ps4-pkg",
         }
+    }
+    fn is_ps4(self) -> bool {
+        matches!(self, Target::Ps4 | Target::Ps4Pkg)
     }
 }
 
@@ -271,7 +279,7 @@ fn cc_command(a: &Args, t: Target) -> Command {
         }
         // Jaguar (btver2): AVX and CMPXCHG16B, no AVX2 or FMA. Position-independent, as the ELF loader
         // places the program; FreeBSD's ABI, which the console's libraries follow.
-        Target::Ps4 => {
+        Target::Ps4 | Target::Ps4Pkg => {
             cmd.args(["--target=x86_64-pc-freebsd12-elf", "-march=btver2", "-fPIC", "-fno-stack-protector"]);
         }
     }
@@ -519,8 +527,8 @@ fn rtlib(pack: &str, t: Target) -> Result<(PathBuf, &'static [&'static str]), St
     let (name, libs): (_, &[&str]) = match (pack, t) {
         ("switch1", Target::LinuxX64) => ("libtheseus_switch1_rt.a", &["-lSDL3"]),
         (_, Target::LinuxX64) => ("libtheseus_rt.a", &[]),
-        ("switch1", Target::Ps4) => ("x86_64-theseus-ps4/release/libtheseus_switch1_rt.a", &[]),
-        (_, Target::Ps4) => ("x86_64-theseus-ps4/release/libtheseus_rt.a", &[]),
+        ("switch1", _) => ("x86_64-theseus-ps4/release/libtheseus_switch1_rt.a", &[]),
+        (_, _) => ("x86_64-theseus-ps4/release/libtheseus_rt.a", &[]),
     };
     let p = match std::env::var_os("THESEUS_RTLIB") {
         Some(p) => PathBuf::from(p),
@@ -529,14 +537,14 @@ fn rtlib(pack: &str, t: Target) -> Result<(PathBuf, &'static [&'static str]), St
             let dir = exe.parent().ok_or("locating the theseus executable")?;
             match t {
                 Target::LinuxX64 => dir.join(name),
-                Target::Ps4 => dir.join("..").join(name),
+                Target::Ps4 | Target::Ps4Pkg => dir.join("..").join(name),
             }
         }
     };
     if !p.is_file() {
         let how = match t {
             Target::LinuxX64 => "build the workspace",
-            Target::Ps4 => "run tools/ps4-rtlib.sh",
+            Target::Ps4 | Target::Ps4Pkg => "run tools/ps4-rtlib.sh",
         };
         return Err(format!("runtime library {} not found ({how}, or set THESEUS_RTLIB)", p.display()));
     }
@@ -546,15 +554,24 @@ fn rtlib(pack: &str, t: Target) -> Result<(PathBuf, &'static [&'static str]), St
 /// The ps4 link: a position-independent executable with 16 KiB segment alignment (the console's
 /// page size), whose imports the ELF loader binds by name in the console's libkernel and C library.
 /// The loader finds those by their module names, so the OpenOrbis stubs are linked under them.
-fn ps4_link_args(cmd: &mut Command, work: &Path, image: &Path) -> Result<(), String> {
+///
+/// An application (ps4-pkg) is linked as OpenOrbis links one: with its linker script and its crt1,
+/// whose `_start` calls the PAL's `__libc_start_main`, against the stubs under their own names
+/// (`create-fself` names the modules), and with `libSceNet` for the log connection and
+/// `libSceSystemService` to exit.
+fn ps4_link_args(cmd: &mut Command, t: Target, work: &Path, image: &Path) -> Result<(), String> {
     let tc = openorbis()?;
     let stubs = work.join("ps4-stubs");
-    std::fs::create_dir_all(&stubs).map_err(|e| format!("{}: {e}", stubs.display()))?;
-    for (module, stub) in [("libkernel_sys.sprx", "libkernel.so"), ("libSceLibcInternal.sprx", "libSceLibcInternal.so")]
-    {
-        let link = stubs.join(module);
-        let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(tc.join("lib").join(stub), &link).map_err(|e| format!("{}: {e}", link.display()))?;
+    if t == Target::Ps4 {
+        std::fs::create_dir_all(&stubs).map_err(|e| format!("{}: {e}", stubs.display()))?;
+        for (module, stub) in
+            [("libkernel_sys.sprx", "libkernel.so"), ("libSceLibcInternal.sprx", "libSceLibcInternal.so")]
+        {
+            let link = stubs.join(module);
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(tc.join("lib").join(stub), &link)
+                .map_err(|e| format!("{}: {e}", link.display()))?;
+        }
     }
     // The guest image, carried in the program: the payload runs without the build's files.
     let asm = work.join("image.S");
@@ -567,8 +584,18 @@ fn ps4_link_args(cmd: &mut Command, work: &Path, image: &Path) -> Result<(), Str
     std::fs::write(&asm, text).map_err(|e| format!("{}: {e}", asm.display()))?;
     cmd.arg(&asm).arg("-isystem").arg(tc.join("include")).arg(format!("--sysroot={}", tc.display()));
     cmd.args(["-nostdlib", "-fuse-ld=lld", "-Wl,-pie,--no-dynamic-linker,-e,_start,--gc-sections"]);
-    cmd.args(["-Wl,-z,max-page-size=0x4000,-z,separate-code"]);
-    cmd.arg("-L").arg(&stubs).args(["-l:libkernel_sys.sprx", "-l:libSceLibcInternal.sprx"]);
+    if t == Target::Ps4 {
+        cmd.args(["-Wl,-z,max-page-size=0x4000,-z,separate-code"]);
+        cmd.arg("-L").arg(&stubs).args(["-l:libkernel_sys.sprx", "-l:libSceLibcInternal.sprx"]);
+    } else {
+        cmd.arg(format!("-Wl,--script={},--eh-frame-hdr", tc.join("link.x").display()));
+        cmd.arg(tc.join("lib/crt1.o")).arg(tc.join("lib/crtlib.o")).arg("-L").arg(tc.join("lib")).args([
+            "-lkernel",
+            "-lSceLibcInternal",
+            "-lSceNet",
+            "-lSceSystemService",
+        ]);
+    }
     cmd.arg(tc.join("lib/libclang_rt.builtins-x86_64.a"));
     Ok(())
 }
@@ -658,12 +685,12 @@ fn build(args: &[String]) -> Result<(), String> {
         // (tools/ps4-run.py).
         image_path: match t {
             Target::LinuxX64 => image_path.display().to_string(),
-            Target::Ps4 => format!("/data/theseus/{exe_name}/guest.elf"),
+            Target::Ps4 | Target::Ps4Pkg => format!("/data/theseus/{exe_name}/guest.elf"),
         },
         miss_log: match (a.value("--miss-log"), t) {
             (Some(m), _) => m.to_string(),
             (None, Target::LinuxX64) => format!("{}.misses", out_abs.display()),
-            (None, Target::Ps4) => format!("/data/theseus/{exe_name}.misses"),
+            (None, Target::Ps4 | Target::Ps4Pkg) => format!("/data/theseus/{exe_name}.misses"),
         },
         sync: sync_policy(&a),
         platform_config: config,
@@ -684,6 +711,7 @@ fn build(args: &[String]) -> Result<(), String> {
     match t {
         Target::LinuxX64 => cmd.arg("-DTHESEUS_PAL_POSIX").arg(rt.join("pal/posix.c")),
         Target::Ps4 => cmd.arg("-DTHESEUS_PAL_ORBIS").arg(rt.join("pal/orbis.c")),
+        Target::Ps4Pkg => cmd.args(["-DTHESEUS_PAL_ORBIS", "-DTHESEUS_PAL_ORBIS_APP"]).arg(rt.join("pal/orbis.c")),
     };
     cmd.args(c_sources(&plat)?);
     let settings = work.join("game_settings.c");
@@ -702,29 +730,123 @@ fn build(args: &[String]) -> Result<(), String> {
         Target::LinuxX64 => {
             cmd.args(["-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl"]);
         }
-        Target::Ps4 => ps4_link_args(&mut cmd, &work, &image_path)?,
+        Target::Ps4 | Target::Ps4Pkg => ps4_link_args(&mut cmd, t, &work, &image_path)?,
     }
     // A ps4 payload goes over the network and into the console through the loader's debugger
     // interface, both slow: it is sent without debug information, which stays in the work folder.
     let linked = match t {
         Target::LinuxX64 => out.clone(),
-        Target::Ps4 => work.join("payload.debug.elf"),
+        Target::Ps4 | Target::Ps4Pkg => work.join("payload.debug.elf"),
     };
     cmd.arg("-o").arg(&linked);
     let st = cmd.status().map_err(|e| format!("running the compiler: {e}"))?;
     if !st.success() {
         return Err(format!("compiler failed ({st})"));
     }
-    if t == Target::Ps4 {
+    if t.is_ps4() {
+        let stripped = if t == Target::Ps4 { out.clone() } else { work.join("app.elf") };
         let st = Command::new("llvm-objcopy")
             .arg("--strip-debug")
             .arg(&linked)
-            .arg(&out)
+            .arg(&stripped)
             .status()
             .map_err(|e| format!("running llvm-objcopy: {e}"))?;
         if !st.success() {
             return Err(format!("llvm-objcopy failed ({st})"));
         }
     }
+    if t == Target::Ps4Pkg {
+        ps4_package(&work, &out, &exe_name)?;
+    }
+    Ok(())
+}
+
+fn run_tool(cmd: &mut Command) -> Result<(), String> {
+    let name = cmd.get_program().to_string_lossy().into_owned();
+    let st = cmd.status().map_err(|e| format!("running {name}: {e}"))?;
+    if !st.success() {
+        return Err(format!("{name} failed ({st})"));
+    }
+    Ok(())
+}
+
+/// The title ID and content ID of a ps4-pkg build: THES and five digits from the program's name,
+/// and a label of its first 16 letters and digits, so that different programs install side by side.
+fn ps4_ids(exe_name: &str) -> (String, String) {
+    let hash = exe_name.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let title = format!("THES{:05}", hash % 100000);
+    let mut label: String =
+        exe_name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).take(16).collect();
+    while label.len() < 16 {
+        label.push('0');
+    }
+    (title.clone(), format!("IV0000-{title}_00-{label}"))
+}
+
+/// Packs `<work>/app.elf` as an fpkg at `out`, with OpenOrbis's tools: the program signed as a
+/// fake SELF (eboot.bin), param.sfo, and the files every OpenOrbis package carries, taken from its
+/// hello_world sample (the license notice, icon, and the libc and Fios2 modules).
+fn ps4_package(work: &Path, out: &Path, exe_name: &str) -> Result<(), String> {
+    let tc = openorbis()?;
+    let bin = tc.join("bin/linux");
+    let dir = work.join("pkg");
+    let _ = std::fs::remove_dir_all(&dir);
+    for d in ["sce_sys/about", "sce_module"] {
+        std::fs::create_dir_all(dir.join(d)).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let sample = tc.join("samples/hello_world");
+    let files = ["sce_sys/about/right.sprx", "sce_sys/icon0.png", "sce_module/libc.prx", "sce_module/libSceFios2.prx"];
+    for f in files {
+        std::fs::copy(sample.join(f), dir.join(f)).map_err(|e| format!("{}: {e}", sample.join(f).display()))?;
+    }
+    run_tool(
+        Command::new(bin.join("create-fself"))
+            .arg(format!("-in={}", work.join("app.elf").display()))
+            .arg(format!("-out={}", work.join("app.oelf").display()))
+            .arg("--eboot")
+            .arg(dir.join("eboot.bin"))
+            .arg("--paid")
+            .arg("0x3800000000000011"),
+    )?;
+    let (title_id, content_id) = ps4_ids(exe_name);
+    let sfo = "sce_sys/param.sfo";
+    let pkgtool = bin.join("PkgTool.Core");
+    run_tool(Command::new(&pkgtool).current_dir(&dir).args(["sfo_new", sfo]))?;
+    for (key, ty, max, value) in [
+        ("APP_TYPE", "Integer", "4", "1"),
+        ("APP_VER", "Utf8", "8", "01.00"),
+        ("ATTRIBUTE", "Integer", "4", "0"),
+        ("CATEGORY", "Utf8", "4", "gd"),
+        ("CONTENT_ID", "Utf8", "48", &content_id),
+        ("DOWNLOAD_DATA_SIZE", "Integer", "4", "0"),
+        ("SYSTEM_VER", "Integer", "4", "0"),
+        ("TITLE", "Utf8", "128", exe_name),
+        ("TITLE_ID", "Utf8", "12", &title_id),
+        ("VERSION", "Utf8", "8", "01.00"),
+    ] {
+        run_tool(Command::new(&pkgtool).current_dir(&dir).args([
+            "sfo_setentry",
+            sfo,
+            key,
+            "--type",
+            ty,
+            "--maxsize",
+            max,
+            "--value",
+            value,
+        ]))?;
+    }
+    let listed = ["eboot.bin", sfo].into_iter().chain(files).collect::<Vec<_>>().join(" ");
+    run_tool(Command::new(bin.join("create-gp4")).current_dir(&dir).args([
+        "-out",
+        "pkg.gp4",
+        &format!("--content-id={content_id}"),
+        "--files",
+        &listed,
+    ]))?;
+    run_tool(Command::new(&pkgtool).current_dir(&dir).args(["pkg_build", "pkg.gp4", "."]))?;
+    let built = dir.join(format!("{content_id}.pkg"));
+    std::fs::rename(&built, out).map_err(|e| format!("{} to {}: {e}", built.display(), out.display()))?;
+    eprintln!("theseus: {} is title {title_id}", out.display());
     Ok(())
 }

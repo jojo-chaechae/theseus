@@ -9,7 +9,7 @@ steps, each of which stops the run when it fails:
    title: the installer refuses a package whose title is installed.
 3. The installer service (installer_port) installs the package and is polled until it is done.
 4. ctl asks the shell to open psgm:play?id=<title>, which starts it as the foreground user.
-5. The application's output comes from its log port (log_port): it listens there, and this
+5. The application's output comes from its log port (LOG_PORT): it listens there, and this
    connects, since the PC's firewall may refuse connections the other way. What arrives is
    printed until the exit code line the runtime's PAL writes, the connection closes, or --timeout
    seconds pass.
@@ -37,6 +37,8 @@ ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 from difftest import Ps4  # noqa: E402
 
+LOG_PORT = 9026  # THESEUS_LOG_PORT in runtime/pal/orbis.c
+
 
 def die(msg):
     sys.exit(f"ps4-pkg: {msg}")
@@ -49,9 +51,8 @@ def say(msg):
 def config():
     with open(ROOT / "local.toml", "rb") as f:
         cfg = tomllib.load(f)["consoles"]["ps4"]
-    missing = [k for k in ("installer_port", "log_port") if k not in cfg]
-    if missing:
-        die(f"local.toml: [consoles.ps4] needs {', '.join(missing)} (see local.example.toml)")
+    if "installer_port" not in cfg:
+        die("local.toml: [consoles.ps4] needs installer_port (see local.example.toml)")
     return cfg
 
 
@@ -204,7 +205,7 @@ def main():
         ctl(ps4, elf, f"uri psgm:play?id={tid}")
     else:
         ctl(ps4, elf, "kill", f"uri psgm:play?id={tid}")
-    output(ps4, cfg["log_port"], a.timeout)
+    output(ps4, LOG_PORT, a.timeout)
 
 
 if __name__ == "__main__":

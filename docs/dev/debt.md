@@ -398,9 +398,15 @@ AnyPS5's `TechnicalDebt.md`.
   the target ([main.rs](../../crates/cli/src/main.rs)). [builder] [portability]
 - `switch1` on `ps4` runs as an ELF-loader payload only, whose process has about 1.47 GB in all:
   the reference game presents its first frame and then fails to map physical memory (it maps
-  about 1.5 GB in its first 40 s on Linux). An installed application (fpkg) has 4.4 GiB of direct
-  memory and [ps4-pkg.py](../../tools/ps4-pkg.py) installs and runs one; the builder does not make
-  one yet ([dev/ps4.md](ps4.md)). [portability]
+  about 1.5 GB in its first 40 s on Linux). `--target ps4-pkg` builds an installed application
+  instead, with 4.4 GiB of direct memory; the reference game has not run that way yet
+  ([dev/ps4.md](ps4.md)). [portability]
+- `ps4-pkg`: guest memory comes from direct memory in 16 KiB pages that are never given back to
+  the system, only reused; shared memory, host stacks and the heap still take flexible memory
+  (440 MiB). Only the runtime's own writes to stdout and stderr reach the log connection, not the
+  C library's. The program waits for that connection before it starts, and its title ID is a
+  hash of its name, which can collide ([orbis.c](../../runtime/pal/orbis.c),
+  [main.rs](../../crates/cli/src/main.rs)). [portability]
 - `ps4`: the files a Switch title's build writes beside the image are read from
   `/data/theseus/<exe name>/` on the console, a fixed path, and get there through
   [ps4-run.py](../../tools/ps4-run.py) ([main.rs](../../crates/cli/src/main.rs)). [builder]

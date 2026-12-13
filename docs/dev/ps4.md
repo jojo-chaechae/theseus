@@ -55,9 +55,17 @@ An installed application has far more memory than a loader payload (see Memory).
 `tools/ps4-pkg.py <pkg>` installs one and runs it: it sends the package over FTP, ends the
 running application and uninstalls the title with [ctl.c](../../tools/ps4/ctl.c) (a loader
 payload), installs through the installer service (`installer_port`, nexHEN's), opens
-`psgm:play?id=<title>` with ctl, then connects to the application's `log_port` and prints what it
-writes. The theseus runtime does not build as an application yet; a probe package proved the
-steps.
+`psgm:play?id=<title>` with ctl, then connects to the application's log port (9026) and prints
+what it writes.
+
+`theseus build --target ps4-pkg -o <name>.pkg` builds a program as such a package: the
+ps4 build's objects, linked as an OpenOrbis application and packed with OpenOrbis's
+`create-fself`, `create-gp4` and `PkgTool.Core` (which needs a .NET runtime). Its title ID is THES
+and five digits from the program's name. The PAL's application variant
+(`THESEUS_PAL_ORBIS_APP` in [orbis.c](../../runtime/pal/orbis.c)) starts from OpenOrbis's
+`crt1.o`, which calls its `__libc_start_main`, waits for the log connection on port 9026, takes
+guest memory from direct memory, and exits through `sceSystemServiceLoadExec("exit")`. A test
+program built this way prints on the console what it prints under qemu.
 
 - Packages are built with the OpenOrbis toolchain: the program linked with its `crt1.o` and
   `link.x`, signed by `create-fself` (`--paid 0x3800000000000011`), and packed by `create-gp4`
@@ -77,6 +85,15 @@ steps.
   `sceShellUIUtilLaunchByUri` (`libSceShellUIUtil.sprx`, which `sceKernelLoadStartModule` does
   start) with the foreground user from `sceUserServiceGetForegroundUser` starts it properly.
   `sceSystemServiceKillApp` on `sceSystemServiceGetAppIdOfBigApp` ends it, about 6 s later.
+- An application's stdout and stderr (descriptors 0 to 3 are character devices) cannot be
+  replaced: `dup`, `dup2` and `fcntl(F_DUPFD)` fail (EPERM, EINVAL). The PAL defines `write` and
+  sends what the runtime writes to descriptors 1 and 2 to the log connection instead.
+- The `exit` system call kills an application with SIGSYS (and a crash report);
+  `sceSystemServiceLoadExec("exit", NULL)` ends it.
+- Anonymous `mmap` in an application takes flexible memory. Direct memory is allocated with
+  `sceKernelAllocateDirectMemory` and mapped with `sceKernelMapDirectMemory`, at a fixed address
+  too (`MAP_FIXED | MAP_NO_OVERWRITE`, 0x10 | 0x80); `sceKernelVirtualQuery` tells which
+  physical memory backs a mapping.
 - In an application, `printf` reaches neither the kernel log nor anywhere else;
   `sceKernelDebugOutText` reaches the kernel log. musl's `socket` and `connect` from the
   OpenOrbis `libc.a` do not work; `libSceNet` does (`sceNetSocket`, `sceNetBind`, `sceNetListen`,

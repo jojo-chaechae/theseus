@@ -4,6 +4,11 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `ps4`: `--target ps4-pkg` builds a program as a fake package, which `tools/ps4-pkg.py` installs
+  and runs. The Orbis PAL's application variant starts from OpenOrbis's crt1, sends the output to
+  a TCP connection the PC makes, maps guest memory from direct memory (4.4 GiB, against the
+  flexible memory's 440 MiB) and exits through the system service.
+
 - `ps4`: `tools/ps4-pkg.py` installs a fake package on the console, starts it and prints its
   output from a TCP port it listens on, through nexHEN's installer service and a control payload
   ([tools/ps4/ctl.c](tools/ps4/ctl.c)). An installed application has 4.4 GiB of mappable direct
