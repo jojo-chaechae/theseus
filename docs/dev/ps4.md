@@ -185,7 +185,10 @@ renderer does, both with descriptor set 0, and names each by a hash of its SPIR-
 ([shader_cache.rs](../../packs/source/switch1/rt/src/shader_cache.rs)). It looks for
 `/data/theseus/<name>/shaders/<mode>/<hash>.<stage>.sb`, where the mode is `base`, or `neo`
 on a PS4 Pro in its Pro mode (`sceKernelIsNeoMode`). Without that binary it writes the
-SPIR-V to `shaders/miss/<hash>.<stage>.spv`. Draws are still not rendered.
+SPIR-V to `shaders/miss/<hash>.<stage>.spv`, once per hash. Draws are still not rendered.
+On the console, `create_dir_all` on a folder that exists fails (EEXIST), so the file is
+written first and the folder made only when it is missing. In 150 s the installed reference
+game used 32 vertex and fragment programs; all compiled for both modes.
 
 `tools/ps4-pkg.py` fetches the misses after a run into a store on the PC (`<work>/shaders`,
 or `--shaders DIR`), compiles each for both modes and sends the binaries before the next start

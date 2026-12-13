@@ -7,7 +7,8 @@
 //! tool fetches and compiles for the next run.
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use switch1_gpu::shader::{self, Options, Stage};
 
@@ -17,7 +18,7 @@ use crate::gpu::fatal;
 pub struct Program {
     pub shader: shader::Shader,
     pub hash: u64,
-    pub binary: Option<Vec<u8>>,
+    pub binary: Option<Arc<[u8]>>,
 }
 
 /// A program read from guest memory before, with the options it was translated with.
@@ -31,9 +32,10 @@ struct Known {
 pub struct Cache {
     known: HashMap<u64, Vec<Known>>,
     programs: Vec<Program>,
+    /// Each SPIR-V seen, by hash: its binary, or none when the cache lacks it. The same code
+    /// at another address, or translated again, is looked up and reported once.
+    binaries: HashMap<u64, Option<Arc<[u8]>>>,
     dir: Option<PathBuf>,
-    hits: u32,
-    misses: u32,
 }
 
 unsafe extern "C" {
@@ -79,31 +81,38 @@ impl Cache {
             .unwrap_or_else(|e| fatal(format!("the {stage:?} program at {va:#x}: {e}")));
         let hash = hash(&translated.spirv);
         let name = stage_name(stage);
-        // SAFETY: no arguments.
-        let mode = if unsafe { pal_gpu_neo() } != 0 { "neo" } else { "base" };
-        let dir = self.dir().clone();
-        let binary = std::fs::read(dir.join(mode).join(format!("{hash:016x}.{name}.sb"))).ok();
-        if binary.is_some() {
-            self.hits += 1;
-            if self.hits == 1 {
-                eprintln!("theseus: switch1: gpu: compiled shaders from {}", dir.join(mode).display());
+        let binary = match self.binaries.get(&hash) {
+            Some(b) => b.clone(),
+            None => {
+                let b = self.load(hash, name, &translated.spirv);
+                self.binaries.insert(hash, b.clone());
+                b
             }
-        } else {
-            self.misses += 1;
-            let miss = dir.join("miss");
-            let path = miss.join(format!("{hash:016x}.{name}.spv"));
-            let bytes: Vec<u8> = translated.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
-            match std::fs::create_dir_all(&miss).and_then(|_| std::fs::write(&path, bytes)) {
-                Ok(()) => eprintln!("theseus: switch1: gpu: no {mode} binary for {}", path.display()),
-                Err(e) => {
-                    eprintln!("theseus: switch1: gpu: no {mode} binary for {hash:016x}.{name}; {}: {e}", path.display())
-                }
-            }
-        }
+        };
         let program = self.programs.len();
         self.programs.push(Program { shader: translated, hash, binary });
         self.known.entry(va).or_default().push(Known { opts: opts.clone(), code, program });
         &self.programs[program]
+    }
+
+    /// The binary for SPIR-V `hash` from the cache; without one, the SPIR-V goes to `miss/`.
+    fn load(&mut self, hash: u64, name: &str, spirv: &[u32]) -> Option<Arc<[u8]>> {
+        // SAFETY: no arguments.
+        let mode = if unsafe { pal_gpu_neo() } != 0 { "neo" } else { "base" };
+        let dir = self.dir().join(mode);
+        if let Ok(b) = std::fs::read(dir.join(format!("{hash:016x}.{name}.sb"))) {
+            if self.binaries.values().all(Option::is_none) {
+                eprintln!("theseus: switch1: gpu: compiled shaders from {}", dir.display());
+            }
+            return Some(b.into());
+        }
+        let path = self.dir().join("miss").join(format!("{hash:016x}.{name}.spv"));
+        let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+        match write_creating(&path, &bytes) {
+            Ok(()) => eprintln!("theseus: switch1: gpu: no {mode} binary for {}", path.display()),
+            Err(e) => eprintln!("theseus: switch1: gpu: no {mode} binary for {}: {e}", path.display()),
+        }
+        None
     }
 
     /// A program read at `va` before whose code is still there.
@@ -117,5 +126,19 @@ impl Cache {
             let now = unsafe { std::slice::from_raw_parts(crate::gpu::translate(va, len), len as usize) };
             (now == k.code).then_some(k.program)
         })
+    }
+}
+
+/// Writes `path`, making its folder when it is missing. `create_dir_all` alone fails on the
+/// console when the folder exists (EEXIST, then a directory check that fails).
+fn write_creating(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    match std::fs::write(path, bytes) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            std::fs::write(path, bytes)
+        }
+        r => r,
     }
 }
