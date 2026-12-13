@@ -238,6 +238,30 @@ With that change, all 37 of the reference game's early programs compile for both
 psbc lays out descriptor set 0 at 64 bytes per binding: 16-byte buffer descriptors and
 48-byte image-and-sampler pairs.
 
+### Native draw test
+
+An experimental [vulkan-ps4](https://github.com/PS4-OpenGNM/vulkan-ps4) build uses the
+precompiled shader binaries. Use `theseus package <app.elf> -o <name>.pkg` to package
+a standalone PS4 application linked with OpenOrbis. A PS4 base test drew a triangle for
+600 frames in about ten seconds. The fragment shader reads a storage buffer, samples a texture in descriptor set 1,
+and increments a storage-buffer counter. The counter advances by 259,200 per frame,
+matching the triangle's area at 1920×1080. CPU readback of the display buffer verified
+red, green, blue, and white in the four sampled quadrants.
+
+The driver puts command buffers and shader code in GPU-visible memory. Shader code needs
+256-byte alignment. The descriptor tables live below 4 GiB because the shader's table
+pointers are 32-bit. Storage-buffer descriptors need a writable memory type for shader
+atomics, and fence completion flushes GPU writes before CPU readback.
+
+Texture uploads use linear-aligned color surfaces. The copy gets the padded row pitch and
+mip offset from the image layout. The staging pitch comes from `bufferRowLength` and
+`bufferImageHeight` when provided. A second run uploaded a 2×2 RGBA8 texture into mip 1 of
+a 4×4 image using padded staging rows, read back all four texels, and sampled that mip
+through an image view. A third run copied mip 1 to a second image, cleared mip 0 to yellow,
+and read back both levels. The clear preserved the four colors in mip 1. The standalone
+driver still needs the game renderer's dynamic rendering path and integration with the
+game's shader cache.
+
 ## Write watch
 
 - No `userfaultfd` (FreeBSD). `mprotect` read-only plus a SIGSEGV handler that unprotects and

@@ -4,6 +4,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `ps4`: a standalone Vulkan test draws 600 frames with precompiled shaders, vertex buffers,
+  fragment storage buffers, and a four-color texture on PS4 hardware.
+  `theseus package` packages a standalone PS4 application ELF for tests like this.
+
 - `ps4`: Switch movies are decoded on the console. `tools/ps4-ffmpeg.sh` builds FFmpeg's VP9
   decoder for it, and a build with `THESEUS_PS4_FFMPEG` set links it in. The reference game
   opened the decoder; its movies are not visible until shader draws are.

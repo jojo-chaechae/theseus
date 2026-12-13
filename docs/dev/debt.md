@@ -402,12 +402,19 @@ AnyPS5's `TechnicalDebt.md`.
   with 4.4 GiB of direct memory
   ([dev/ps4.md](ps4.md)). [portability]
 - `ps4-pkg`: shader draws are not rendered. Programs are translated and looked up in the
-  precompiled cache, and missing ones are written out for the PC. No GNM submission uses
-  the binaries yet. The compiler (opengnm-psbc) needs a local Mesa lowering change
-  ([dev/ps4.md](ps4.md#shaders)) and is built outside the repository. Compute programs are
+  precompiled cache, and missing ones are written out for the PC. The standalone native
+  draw test has its own shaders and driver build. The game renderer still needs to load
+  the binaries through that driver and submit work to GNM. The compiler (opengnm-psbc)
+  needs a local Mesa lowering change ([dev/ps4.md](ps4.md#shaders)) and is built outside
+  the repository. Compute programs are
   not looked up; psbc writes only vertex and fragment headers. A program in the cache is
   checked against guest memory on every draw
   ([shader_cache.rs](../../packs/source/switch1/rt/src/shader_cache.rs)). [portability] [perf]
+- The experimental vulkan-ps4 driver uses linear-aligned color images for DMA copies.
+  Rows and their source and destination addresses must be four-byte aligned. Tiled depth
+  copies are unsupported. Compressed texture sampling and views of array and 3D subresources
+  still need hardware coverage. The experiment uses Vulkan render passes. The Switch renderer
+  requires dynamic rendering ([PS4 draw test](ps4.md#native-draw-test)). [portability]
 - `ps4-pkg`: guest memory comes from direct memory in 16 KiB pages that are never given back to
   the system, only reused. The heap competes for direct memory and falls back to the
   440 MiB flexible pool shared with host stacks and shared memory. Only the runtime's own

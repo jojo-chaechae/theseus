@@ -20,6 +20,8 @@ usage:
   theseus dump   <image> -o <dir>              each segment's bytes (<vaddr>.bin) and the symbols,
                                                for reading with other tools; nothing is lifted
   theseus stats  <image> [--roots <file>] [--all]   functions, instructions, unsupported words
+  theseus package <elf> -o <pkg> [--work <dir>]  a PS4 program linked as an application (for
+                                               test programs; `build --target ps4-pkg` does this)
   theseus --version
 
 build options:
@@ -56,6 +58,7 @@ fn main() -> ExitCode {
         Some("stats") => stats(&args[1..]),
         Some("title") => title(&args[1..]),
         Some("dump") => dump(&args[1..]),
+        Some("package") => package(&args[1..]),
         Some("--version" | "version") => {
             println!("theseus {} (runtime ABI {})", env!("CARGO_PKG_VERSION"), llvm::ABI_VERSION);
             return ExitCode::SUCCESS;
@@ -155,6 +158,19 @@ fn load_switch1(a: &Args, path: &Path) -> Result<switch1::title::Title, String> 
     let keys = switch1::keys::Keys::load(&keys_path(a)?).map_err(|e| e.to_string())?;
     let update = a.value("--update").map(PathBuf::from);
     switch1::title::open(path, update.as_deref(), &keys).map_err(|e| e.to_string())
+}
+
+/// Packs a program linked as a PS4 application, as `build --target ps4-pkg` packs its own.
+fn package(args: &[String]) -> Result<(), String> {
+    let a = Args::parse(args, &["-o", "--work"]);
+    let elf = PathBuf::from(a.positional.first().ok_or("no program given")?);
+    let out = PathBuf::from(a.value("-o").ok_or("no output given (-o <pkg>)")?);
+    let exe_name = out.file_name().map_or("".into(), |n| n.to_string_lossy().into_owned());
+    Target::Ps4Pkg.data_name(&exe_name)?;
+    let work = a.value("--work").map_or_else(|| out.with_extension("work"), PathBuf::from);
+    std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    std::fs::copy(&elf, work.join("app.elf")).map_err(|e| format!("{}: {e}", elf.display()))?;
+    ps4_package(&work, &out, &exe_name)
 }
 
 fn title(args: &[String]) -> Result<(), String> {
