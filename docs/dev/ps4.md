@@ -301,6 +301,7 @@ same SPIR-V. Keep the stamp with the binaries when backing up a cache.
 On hardware the first linked title run with the new layout initialized GNM, connected
 the pad and opened stereo output at 48 kHz. It skipped a compute program using
 `HSETP2_reg` and exited with code 70 at a `D24_UNORM_S8_UINT` depth/stencil blit.
+The blit copies the full 1024×576 source into a 1024×576 destination with nearest filtering.
 The driver reported a successful initialization submission. No game draw was confirmed.
 The driver copies linear image rows, but depth targets are tiled with distinct depth and
 stencil planes. Advertising general blit support would let an unsupported copy through.

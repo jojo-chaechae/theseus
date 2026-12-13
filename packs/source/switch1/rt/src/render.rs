@@ -1673,7 +1673,10 @@ impl Renderer {
         if !self.gpu.format_features(sformat).contains(f)
             || !self.gpu.format_features(dformat).contains(vk::FormatFeatureFlags::BLIT_DST)
         {
-            fatal(format!("{} cannot blit {sformat:?} to {dformat:?}", self.gpu.name));
+            fatal(format!(
+                "{} cannot blit {sformat:?} {sw}x{sh} {from:?} to {dformat:?} {dw}x{dh} {to:?} (linear: {linear})",
+                self.gpu.name
+            ));
         }
         let layers = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
         let corners = |r: [i32; 4]| [vk::Offset3D { x: r[0], y: r[1], z: 0 }, vk::Offset3D { x: r[2], y: r[3], z: 1 }];

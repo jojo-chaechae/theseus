@@ -4,6 +4,8 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- Renderer errors for unsupported blits include surface sizes, rectangles and filtering.
+
 - `ps4-pkg`: Switch modules now start at 1 GiB so large installed executables have room
   below them. Existing `--roots` files still work.
 
