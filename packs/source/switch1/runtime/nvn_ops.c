@@ -144,7 +144,7 @@ static void report(uint64_t address, Stream *s, const NvnOp *op) {
     if (now - s->since < 1000000000) return;
     uint64_t known, unknown;
     nvn_registration_counts(&known, &unknown);
-    fprintf(stderr, "nvn ops: queue=%#" PRIx64 " serial=%" PRIu64 " %.3fs submit=%" PRIu64
+    rt_log("nvn ops: queue=%#" PRIx64 " serial=%" PRIu64 " %.3fs submit=%" PRIu64
             " handles=%" PRIu64 " fence=%" PRIu64 " wait=%" PRIu64 " flush=%" PRIu64
             " finish=%" PRIu64 " present=%" PRIu64 " global_host_waits=%" PRIu64
             " global_acquires=%" PRIu64 " registered=%" PRIu64 " unmatched=%" PRIu64
@@ -167,7 +167,7 @@ static void count_command(void *state, const NvnCommand *cmd, const void *payloa
         const NvnGap *gap = payload;
         s->gaps++;
         if (!s->warned) {
-            fprintf(stderr, "switch1: NVN recording incomplete before %s at %#" PRIx64
+            rt_log("switch1: NVN recording incomplete before %s at %#" PRIx64
                     " (command %#" PRIx64 " -> %#" PRIx64 ", control %#" PRIx64 " -> %#" PRIx64
                     "). Maxwell still renders.\n", nvn_command_name(gap->next), cmd->pc,
                     gap->before.command, gap->after.command, gap->before.control, gap->after.control);

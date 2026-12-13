@@ -227,7 +227,7 @@ void svc_wait_process_wide_key(ThCtx *c) {
     }
     KObj *me = self();
     pthread_mutex_lock(&klock);
-    if (trace_cv()) fprintf(stderr, "[cv] t%llu wait key %#llx mutex %#llx timeout %lld\n", (unsigned long long)me->tid, (unsigned long long)key, (unsigned long long)addr, (long long)timeout);
+    if (trace_cv()) rt_log("[cv] t%llu wait key %#llx mutex %#llx timeout %lld\n", (unsigned long long)me->tid, (unsigned long long)key, (unsigned long long)addr, (long long)timeout);
     // The key tells signalers (who skip the call when it is zero) there are waiters; it is set
     // before the mutex is given up, or a signal made by the mutex's next owner would be lost.
     if (timeout != 0) __atomic_store_n(user32(key), 1, __ATOMIC_SEQ_CST);
@@ -274,7 +274,7 @@ void svc_signal_process_wide_key(ThCtx *c) {
         cv_wake(t);
         woken++;
     }
-    if (trace_cv()) fprintf(stderr, "[cv] t%llu signal key %#llx count %d woke %d\n", (unsigned long long)self()->tid, (unsigned long long)key, count, woken);
+    if (trace_cv()) rt_log("[cv] t%llu signal key %#llx count %d woke %d\n", (unsigned long long)self()->tid, (unsigned long long)key, count, woken);
     if (!best_waiter(W_CONDVAR, key, NULL, NULL)) __atomic_store_n(user32(key), 0, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&klock);
     c->x[0] = RC_SUCCESS;
@@ -512,20 +512,20 @@ static void dump_waits(int sig) {
     for (int i = 0; i < nthreads; i++) {
         KObj *t = threads[i];
         if (t->exited) continue;
-        fprintf(stderr, "[wait] thread %llu prio %d: %s", (unsigned long long)t->tid, t->prio,
+        rt_log("[wait] thread %llu prio %d: %s", (unsigned long long)t->tid, t->prio,
                 t->waiting ? kinds[t->wait_kind] : "running");
         if (t->waiting && (t->wait_kind == W_LOCK || t->wait_kind == W_ARBITER))
-            fprintf(stderr, " %#llx", (unsigned long long)t->addr);
+            rt_log(" %#llx", (unsigned long long)t->addr);
         if (t->waiting && t->wait_kind == W_CONDVAR)
-            fprintf(stderr, " key %#llx mutex %#llx", (unsigned long long)t->key, (unsigned long long)t->addr);
+            rt_log(" key %#llx mutex %#llx", (unsigned long long)t->key, (unsigned long long)t->addr);
         if (t->waiting && t->wait_kind == W_SYNC)
             for (int k = 0; k < t->nsync; k++) {
                 KObj *o = t->sync[k];
-                fprintf(stderr, "%s %s", k ? "," : "",
+                rt_log("%s %s", k ? "," : "",
                         o->type == K_THREAD ? "thread" : o->label ? o->label : "?");
-                if (o->type == K_THREAD) fprintf(stderr, " %llu", (unsigned long long)o->tid);
+                if (o->type == K_THREAD) rt_log(" %llu", (unsigned long long)o->tid);
             }
-        fputc('\n', stderr);
+        rt_log("\n");
     }
 }
 

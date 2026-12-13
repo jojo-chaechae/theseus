@@ -693,7 +693,7 @@ static struct {
 
 static void *load_symbol(void *lib, const char *name) {
     void *p = dlsym(lib, name);
-    if (!p) fprintf(stderr, "switch1: video: libavcodec has no %s\n", name);
+    if (!p) rt_log("switch1: video: libavcodec has no %s\n", name);
     return p;
 }
 
@@ -706,7 +706,7 @@ static int ffmpeg_open(void) {
     snprintf(name, sizeof name, "libavutil.so.%d", LIBAVUTIL_VERSION_MAJOR);
     ff.avutil = dlopen(name, RTLD_NOW | RTLD_GLOBAL);
     if (!ff.avcodec || !ff.avutil) {
-        fprintf(stderr, "switch1: video: libavcodec.so.%d / libavutil.so.%d not found, movies stay blank\n", LIBAVCODEC_VERSION_MAJOR, LIBAVUTIL_VERSION_MAJOR);
+        rt_log("switch1: video: libavcodec.so.%d / libavutil.so.%d not found, movies stay blank\n", LIBAVCODEC_VERSION_MAJOR, LIBAVUTIL_VERSION_MAJOR);
         return 0;
     }
     ff.find_decoder = load_symbol(ff.avcodec, "avcodec_find_decoder");
@@ -726,12 +726,12 @@ static int ffmpeg_open(void) {
     ff.log_set_level(AV_LOG_ERROR);
     const AVCodec *codec = ff.find_decoder(AV_CODEC_ID_VP9);
     if (!codec) {
-        fprintf(stderr, "switch1: video: libavcodec has no VP9 decoder\n");
+        rt_log("switch1: video: libavcodec has no VP9 decoder\n");
         return 0;
     }
     ff.ctx = ff.alloc_context(codec);
     if (!ff.ctx || ff.open(ff.ctx, codec, NULL) < 0) {
-        fprintf(stderr, "switch1: video: opening the VP9 decoder failed\n");
+        rt_log("switch1: video: opening the VP9 decoder failed\n");
         return 0;
     }
     ff.pkt = ff.packet_alloc();
@@ -747,7 +747,7 @@ static DecFrame *copy_frame(const AVFrame *f) {
     else if (f->format == AV_PIX_FMT_NV12)
         planar = 0;
     else {
-        if (!ff.warned_format++) fprintf(stderr, "switch1: video: decoded pixel format %d is not handled\n", f->format);
+        if (!ff.warned_format++) rt_log("switch1: video: decoded pixel format %d is not handled\n", f->format);
         return NULL;
     }
     int w = f->width, h = f->height, cw = (w + 1) / 2, ch = (h + 1) / 2;
@@ -784,7 +784,7 @@ static void decode_packet(const uint8_t *data, size_t size, int hidden) {
     ff.packet_free(&ff.pkt);
     ff.pkt = ff.packet_alloc();
     if (rc < 0) {
-        if (trace_video()) fprintf(stderr, "[video] libavcodec refused a packet (%d)\n", rc);
+        if (trace_video()) rt_log("[video] libavcodec refused a packet (%d)\n", rc);
         return;
     }
     if (hidden) return;
@@ -812,7 +812,7 @@ static void vp9_decode(Vp9 *v, const uint64_t *reg) {
     PictureInfo pic;
     uint8_t *pic_mem = nvdrv_iova(nv_address(reg, NV_PICTURE_INFO), sizeof pic);
     if (!pic_mem) {
-        fprintf(stderr, "switch1: video: the picture info is not mapped\n");
+        rt_log("switch1: video: the picture info is not mapped\n");
         return;
     }
     memcpy(&pic, pic_mem, sizeof pic);
@@ -848,7 +848,7 @@ static void vp9_decode(Vp9 *v, const uint64_t *reg) {
     EntropyProbs ent;
     uint8_t *ent_mem = nvdrv_iova(nv_address(reg, NV_PROB_TAB), sizeof ent);
     if (!ent_mem) {
-        fprintf(stderr, "switch1: video: the probability table is not mapped\n");
+        rt_log("switch1: video: the probability table is not mapped\n");
         return;
     }
     memcpy(&ent, ent_mem, sizeof ent);
@@ -858,7 +858,7 @@ static void vp9_decode(Vp9 *v, const uint64_t *reg) {
     for (unsigned k = 0; k < 4; k++) i->frame_offsets[k] = nv_address(reg, NV_LUMA + k); // last, golden, altref, current
     uint8_t *bits = nvdrv_iova(nv_address(reg, NV_BITSTREAM), i->bitstream_size);
     if (!bits) {
-        fprintf(stderr, "switch1: video: the bitstream is not mapped\n");
+        rt_log("switch1: video: the bitstream is not mapped\n");
         return;
     }
     cur.bits.p = malloc(i->bitstream_size ? i->bitstream_size : 1);
@@ -897,7 +897,7 @@ static void vp9_decode(Vp9 *v, const uint64_t *reg) {
     frame.len = total;
     int hidden = !v->cur.show_frame;
     if (trace_video())
-        fprintf(stderr, "[video] vp9 frame %ux%u key %d hidden %d bitstream %u packet %zu\n", (unsigned)v->cur.frame_size.width,
+        rt_log("[video] vp9 frame %ux%u key %d hidden %d bitstream %u packet %zu\n", (unsigned)v->cur.frame_size.width,
                 (unsigned)v->cur.frame_size.height, v->cur.is_key_frame, hidden, (unsigned)decode_now.info.bitstream_size, total);
     decode_packet(frame.p, frame.len, hidden);
     vec_free(&frame);
@@ -1032,7 +1032,7 @@ static void vic_write_abgr(Vic *vic, const uint32_t *config, uint32_t format) {
                             : (size_t)((luma_h + (8u << block_height) - 1) / (8u << block_height)) * gobs_per_row * (512u << block_height);
     uint8_t *dst = nvdrv_iova(addr, size);
     if (!dst) {
-        fprintf(stderr, "switch1: video: the output surface is not mapped\n");
+        rt_log("switch1: video: the output surface is not mapped\n");
         return;
     }
     if (kind > 1) rt_fatal("switch1: video: output block kind %u is not implemented", kind);
@@ -1059,7 +1059,7 @@ static void vic_write_abgr(Vic *vic, const uint32_t *config, uint32_t format) {
 static void vic_execute(Vic *vic) {
     uint8_t *cfg_mem = nvdrv_iova((uint64_t)vic->reg[0x1c2] << 8, 0x610);
     if (!cfg_mem) {
-        fprintf(stderr, "switch1: video: the VIC configuration is not mapped\n");
+        rt_log("switch1: video: the VIC configuration is not mapped\n");
         return;
     }
     uint32_t config[0x610 / 4];
@@ -1079,7 +1079,7 @@ static void vic_execute(Vic *vic) {
         if (!(slot[0] & 1)) continue;
         DecFrame *f = queue_pop();
         if (!f) {
-            if (trace_video()) fprintf(stderr, "[video] vic slot %d found no decoded frame\n", i);
+            if (trace_video()) rt_log("[video] vic slot %d found no decoded frame\n", i);
             continue;
         }
         // The slot's surface config is the 0x10 bytes at +0x40: its second word holds the size.
@@ -1092,7 +1092,7 @@ static void vic_execute(Vic *vic) {
             continue;
         }
         vic_read_slot(pixels, slot, f, slot_w, slot_h);
-        if (trace_video()) fprintf(stderr, "[video] vic slot %d: frame %dx%d into %ux%u, output %ux%u format %#x\n", i, f->w, f->h, slot_w, slot_h, out_w, out_h, format);
+        if (trace_video()) rt_log("[video] vic slot %d: frame %dx%d into %ux%u, output %ux%u format %#x\n", i, f->w, f->h, slot_w, slot_h, out_w, out_h, format);
         vic_blend(vic, config, slot, (const uint64_t *)((const uint8_t *)slot + 0x60), pixels, slot_w, out_w, out_h);
         free(pixels);
         free(f->y);
@@ -1150,7 +1150,7 @@ static void execute_command(Channel *c, uint32_t method, uint32_t arg) {
     switch (method) {
     case 0x10: c->method0 = arg; break;
     case 0x11: // the data of the method named by the previous
-        if (trace_video()) fprintf(stderr, "[video] %s method %#x = %#x\n", c->vic ? "vic" : "nvdec", c->method0, arg);
+        if (trace_video()) rt_log("[video] %s method %#x = %#x\n", c->vic ? "vic" : "nvdec", c->method0, arg);
         if (c->vic)
             vic_method(c, c->method0, arg);
         else

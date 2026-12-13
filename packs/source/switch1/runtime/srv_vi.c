@@ -385,7 +385,7 @@ static void binder_handle(SObj *self, Req *r) {
         int32_t st = transact(l, code, &in, &o);
         static int trace = -1;
         if (trace < 0) trace = getenv("THESEUS_TRACE_VI") != NULL;
-        if (trace) fprintf(stderr, "[vi] binder %u transaction %u -> %d (%u bytes)\n", id, code, st, o.n);
+        if (trace) rt_log("[vi] binder %u transaction %u -> %d (%u bytes)\n", id, code, st, o.n);
         wr32(&o, (uint32_t)st);
         parcel_write(bo, &o, 0);
         pthread_mutex_unlock(&vi.lock);

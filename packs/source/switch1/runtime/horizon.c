@@ -389,7 +389,7 @@ static void svc_map_physical_memory(ThCtx *c, int unmap) {
     // The pages the GPU still maps stay readable for it: nvmap pins them, so on the console they
     // outlive the unmap. They go when the range is mapped again.
     int keep = unmap && gpu_maps_host(addr, size);
-    if (getenv("THESEUS_TRACE_SVC") && unmap) fprintf(stderr, "[svc]   unmap %#llx keep %d\n", (unsigned long long)addr, keep);
+    if (getenv("THESEUS_TRACE_SVC") && unmap) rt_log("[svc]   unmap %#llx keep %d\n", (unsigned long long)addr, keep);
     pthread_mutex_lock(&mem_lock);
     uint64_t end = addr + size;
     for (uint64_t a = addr; a < end;) {
@@ -565,12 +565,12 @@ static void svc_get_info(ThCtx *c, uint32_t imm) {
 // The guest's return addresses at a Break, by its frame pointer chain (frames live in the stack
 // region), for finding which code gave up.
 static void break_frames(const ThCtx *c) {
-    fprintf(stderr, "theseus: switch1: Break from %#llx, called from:\n", (unsigned long long)c->x[30]);
+    rt_log("theseus: switch1: Break from %#llx, called from:\n", (unsigned long long)c->x[30]);
     uint64_t fp = c->x[29];
     for (int i = 0; i < 32 && fp >= STACK_BASE && fp + 16 <= STACK_BASE + STACK_SIZE && !(fp & 7); i++) {
         const uint64_t *f = (const uint64_t *)fp;
         if (!f[1]) break;
-        fprintf(stderr, "  %#llx\n", (unsigned long long)f[1]);
+        rt_log("  %#llx\n", (unsigned long long)f[1]);
         if (f[0] <= fp) break; // frames go up the stack
         fp = f[0];
     }
@@ -622,7 +622,7 @@ static void svc_dispatch(ThCtx *c, uint32_t imm) {
                  (unsigned long long)c->x[0], (unsigned long long)c->x[1], (unsigned long long)c->x[2],
                  (unsigned long long)c->pc);
     case 0x27: // OutputDebugString(ptr, size)
-        fprintf(stderr, "[guest] %.*s\n", (int)c->x[1], (const char *)c->x[0]);
+        rt_log("[guest] %.*s\n", (int)c->x[1], (const char *)c->x[0]);
         c->x[0] = RC_SUCCESS;
         return;
     case 0x29: svc_get_info(c, imm); return;
@@ -645,16 +645,16 @@ void plat_svc(ThCtx *c, uint32_t imm) {
     if (trace && imm != 0x21 && imm != 0x18 && imm != 0x1a && imm != 0x1b && imm != 0x1c && imm != 0x1d && imm != 0x0b && imm != 0x1e) {
         uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], a3 = c->x[3];
         svc_dispatch(c, imm);
-        fprintf(stderr, "[svc] t%llu %#x(%#llx, %#llx, %#llx, %#llx) -> %#llx, %#llx\n", (unsigned long long)self()->tid, imm, (unsigned long long)a0,
+        rt_log("[svc] t%llu %#x(%#llx, %#llx, %#llx, %#llx) -> %#llx, %#llx\n", (unsigned long long)self()->tid, imm, (unsigned long long)a0,
                 (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3, (unsigned long long)c->x[0],
                 (unsigned long long)c->x[1]);
     } else if (trace && imm == 0x18 && (int64_t)c->x[3] < 0 && c->x[2] > 0 && c->x[2] <= 0x40) {
         // An unbounded wait is where a stalled title is usually stuck: show what it waits on.
         KObj *o = handle_get(*(const uint32_t *)c->x[1]);
-        fprintf(stderr, "[svc] wait on %#x (%s) (+%d more), no timeout\n", *(const uint32_t *)c->x[1],
+        rt_log("[svc] wait on %#x (%s) (+%d more), no timeout\n", *(const uint32_t *)c->x[1],
                 o && o->label ? o->label : "?", (int)c->x[2] - 1);
         svc_dispatch(c, imm);
-        fprintf(stderr, "[svc] wait done\n");
+        rt_log("[svc] wait done\n");
     } else {
         svc_dispatch(c, imm);
     }

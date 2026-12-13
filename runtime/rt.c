@@ -45,6 +45,27 @@ _Noreturn void rt_fatal(const char *fmt, ...) {
     pal_exit(70);
 }
 
+void rt_log(const char *fmt, ...) {
+    char buf[2048], *msg = buf;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if ((size_t)n >= sizeof buf && (msg = malloc((size_t)n + 1))) {
+        va_start(ap, fmt);
+        vsnprintf(msg, (size_t)n + 1, fmt, ap);
+        va_end(ap);
+    }
+    size_t len = msg == buf && (size_t)n >= sizeof buf ? sizeof buf - 1 : (size_t)n;
+    for (size_t at = 0; at < len;) {
+        ssize_t w = write(2, msg + at, len - at);
+        if (w <= 0) break;
+        at += (size_t)w;
+    }
+    if (msg != buf) free(msg);
+}
+
 // Indirect calls (virtual calls, returns through function pointers) land here
 // constantly; a binary search over every lifted function costs a dozen cache
 // misses, so each thread keeps a direct-mapped cache in front of it.

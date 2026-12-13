@@ -2,6 +2,8 @@
 #include "../runtime/horizon.h"
 #include "../runtime/nvn_commands.h"
 #include <assert.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +11,13 @@
 _Noreturn void rt_fatal(const char *fmt, ...) {
     (void)fmt;
     abort();
+}
+
+void rt_log(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
 }
 
 static _Atomic uint32_t inline_writes = 1; // the driver flag that lets inlined helpers write

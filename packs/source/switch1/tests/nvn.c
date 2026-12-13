@@ -2,10 +2,19 @@
 #include "../runtime/horizon.h"
 #include "../runtime/nvn_ops.c"
 #include <assert.h>
+#include <stdarg.h>
+#include <stdio.h>
 
 _Noreturn void rt_fatal(const char *fmt, ...) {
     fprintf(stderr, "%s\n", fmt);
     abort();
+}
+
+void rt_log(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
 }
 
 static unsigned calls;

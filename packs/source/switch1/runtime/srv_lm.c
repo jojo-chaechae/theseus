@@ -17,7 +17,7 @@ static void print_packet(const uint8_t *p, uint64_t size) {
             if (!(b & 0x80)) break;
         }
         if (n > (uint64_t)(end - q)) return;
-        if (id == 2) fprintf(stderr, "[lm] %.*s%s", (int)n, (const char *)q, n && q[n - 1] == '\n' ? "" : "\n");
+        if (id == 2) rt_log("[lm] %.*s%s", (int)n, (const char *)q, n && q[n - 1] == '\n' ? "" : "\n");
         q += n;
     }
 }

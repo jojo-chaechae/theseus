@@ -60,6 +60,9 @@ uint64_t rt_interp_current(void);
 void rt_replace(uint64_t addr, ThGuestFn fn);
 ThGuestFn rt_lookup_guest(ThCtx *c, uint64_t addr);
 _Noreturn void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+// Writes to stderr, as fprintf(stderr, ...) would, through write(2): the C library's stdio
+// streams are not the same object on every host (the PS4's libc has its own).
+void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 // The guest image's loaded segments (ELF p_flags: 1 X, 2 W, 4 R); returns 0 past the last.
 int rt_image_segment(int i, uint64_t *vaddr, uint64_t *memsz, uint32_t *flags);

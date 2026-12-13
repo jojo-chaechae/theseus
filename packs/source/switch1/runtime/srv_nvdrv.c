@@ -833,8 +833,8 @@ static uint32_t host1x_ioctl(int fd, uint32_t group, uint32_t nr, uint8_t *a, ui
             if ((uint64_t)cb[1] + (uint64_t)cb[2] * 4 > m->size) return NV_BAD_PARAMETER;
             const uint32_t *words = (const uint32_t *)(m->addr + cb[1]);
             if (getenv("THESEUS_TRACE_VIDEO")) {
-                fprintf(stderr, "[video] %s submit cmdbuf handle %u +%#x, %u words\n", dev_name(fds[fd]), cb[0], cb[1], cb[2]);
-                for (uint32_t k = 0; k < cb[2]; k++) fprintf(stderr, "[video]   %08x\n", words[k]);
+                rt_log("[video] %s submit cmdbuf handle %u +%#x, %u words\n", dev_name(fds[fd]), cb[0], cb[1], cb[2]);
+                for (uint32_t k = 0; k < cb[2]; k++) rt_log("[video]   %08x\n", words[k]);
             }
             video_run(fd, fds[fd] == DEV_VIC, words, cb[2]);
         }
@@ -904,7 +904,7 @@ static uint32_t ioctl(int fd, uint32_t code, Buf in, Buf out, Buf in2, Buf out2)
     if (in2.size && !(dev == DEV_GPU && group == 'H' && nr == 0x1b)) rt_fatal("switch1: nvdrv: %s ioctl %#x with an inline input is not implemented", dev_name(dev), code);
     static int trace = -1;
     if (trace < 0) trace = getenv("THESEUS_TRACE_NV") != NULL;
-    if (trace) fprintf(stderr, "[nv] %s %#x\n", dev_name(dev), code);
+    if (trace) rt_log("[nv] %s %#x\n", dev_name(dev), code);
     uint32_t rc = 0xffffffff;
     pthread_mutex_lock(&nv_lock);
     switch (dev) {

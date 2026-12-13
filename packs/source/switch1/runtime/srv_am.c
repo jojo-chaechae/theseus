@@ -205,7 +205,7 @@ static int swkbd_run(LibApplet *a) {
     if (max_len && n > max_len) n = max_len;
     while (n < min_len && n < cap) text[n++] = 'a';
     text[n] = 0;
-    fprintf(stderr, "theseus: switch1: software keyboard answers with a fixed text (THESEUS_TEXT sets it)\n");
+    rt_log("theseus: switch1: software keyboard answers with a fixed text (THESEUS_TEXT sets it)\n");
 
     memcpy(a->text, text, sizeof text);
     a->text_len = n;
@@ -546,7 +546,7 @@ static void application_functions(SObj *self, Req *r) {
     case 33:
         return;
     case 22: // SetTerminateResult(result): reported, since a Break follows
-        fprintf(stderr, "theseus: switch1: the title set its terminate result to %#x\n", in_u32(r, 0));
+        rt_log("theseus: switch1: the title set its terminate result to %#x\n", in_u32(r, 0));
         return;
     case 66: // InitializeGamePlayRecording
     case 67: // SetGamePlayRecordingState

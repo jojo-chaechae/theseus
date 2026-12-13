@@ -248,9 +248,9 @@ void svc_send_sync_request(ThCtx *c, uint64_t msg, uint32_t handle) {
         r.cmd = type - 16;
         r.in = (const uint8_t *)raw;
         r.in_size = ndata * 4;
-        if (trace) fprintf(stderr, "[ipc] tipc %s %u\n", s->obj->name, r.cmd);
+        if (trace) rt_log("[ipc] tipc %s %u\n", s->obj->name, r.cmd);
         s->obj->handle(s->obj, &r);
-        if (trace && r.rc) fprintf(stderr, "[ipc]   -> result %#x\n", r.rc);
+        if (trace && r.rc) rt_log("[ipc]   -> result %#x\n", r.rc);
         int nm = r.nout_move + r.nout_obj;
         if (nm > 8) rt_fatal("switch1: too many handles in a reply");
         for (int i = 0; i < r.nout_obj; i++) r.out_move[r.nout_move + i] = session_new(r.out_obj[i]);
@@ -310,10 +310,10 @@ void svc_send_sync_request(ThCtx *c, uint64_t msg, uint32_t handle) {
     r.in = data + 16;
     r.in_size = end > r.in ? (uint32_t)(end - r.in) : 0;
 
-    if (trace) fprintf(stderr, "[ipc] %s%s %u\n", is_control ? "control " : "", target->name, r.cmd);
+    if (trace) rt_log("[ipc] %s%s %u\n", is_control ? "control " : "", target->name, r.cmd);
     if (is_control) control(s, &r);
     else target->handle(target, &r);
-    if (trace && r.rc) fprintf(stderr, "[ipc]   -> result %#x\n", r.rc);
+    if (trace && r.rc) rt_log("[ipc]   -> result %#x\n", r.rc);
 
     // The reply. Objects go into the domain, or out as sessions (before other moved handles).
     uint32_t objs[8];

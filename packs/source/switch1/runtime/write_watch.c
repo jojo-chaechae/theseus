@@ -36,7 +36,7 @@ void write_watch_add(uint64_t addr, uint64_t size) {
     if (uffd < 0) return;
     struct uffdio_register r = {.range = {.start = addr, .len = size}, .mode = UFFDIO_REGISTER_MODE_WP};
     if (ioctl(uffd, UFFDIO_REGISTER, &r))
-        fprintf(stderr, "theseus: switch1: write watch over %#llx+%#llx unavailable\n", (unsigned long long)addr,
+        rt_log("theseus: switch1: write watch over %#llx+%#llx unavailable\n", (unsigned long long)addr,
                 (unsigned long long)size);
 }
 

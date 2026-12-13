@@ -169,11 +169,11 @@ static void *report(void *arg) {
             if (interval_calls[i]) order[m++] = i;
         }
         qsort(order, m, sizeof *order, by_ns);
-        fprintf(stderr, "nvn: %u functions handed out, %u called: %.0f calls/s, %.1f ms/s\n", n, m,
+        rt_log("nvn: %u functions handed out, %u called: %.0f calls/s, %.1f ms/s\n", n, m,
                 (double)total_calls / REPORT_SECS, (double)total_ns / 1e6 / REPORT_SECS);
         for (uint32_t k = 0; k < m; k++) {
             uint32_t i = order[k];
-            fprintf(stderr, "nvn: %10.0f/s %8.2f us %7.2f ms/s %s %s\n", (double)interval_calls[i] / REPORT_SECS,
+            rt_log("nvn: %10.0f/s %8.2f us %7.2f ms/s %s %s\n", (double)interval_calls[i] / REPORT_SECS,
                     (double)interval_ns[i] / 1e3 / (double)interval_calls[i], (double)interval_ns[i] / 1e6 / REPORT_SECS,
                     atomic_load(&procs[i].thread) == ~0ull ? "mt" : "  ", procs[i].name);
         }

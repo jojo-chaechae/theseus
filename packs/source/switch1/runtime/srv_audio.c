@@ -457,7 +457,7 @@ static void voice_frame(Renderer *r, Voice *v) {
         if (v->mix_id >= 0 && (uint32_t)v->mix_id < r->nmix) r->mixes[v->mix_id].tr_voices++;
         if (pk > 24000.0f && v->volume > 0.0f) {
             r->tr_loud++;
-            fprintf(stderr, "[audio] loud voice at frame %llu: fmt %u rate %u ch %u pitch %g vol %g peak %.0f mix %d split %d bq %d/%d wave %llx+%llx %d..%d\n",
+            rt_log("[audio] loud voice at frame %llu: fmt %u rate %u ch %u pitch %g vol %g peak %.0f mix %d split %d bq %d/%d wave %llx+%llx %d..%d\n",
                     (unsigned long long)r->frames, v->format, v->sample_rate, v->channels, v->pitch, v->volume, pk,
                     v->mix_id, v->splitter_id, v->bq[0][0].enabled, v->bq[0][1].enabled,
                     (unsigned long long)v->wb[v->index].addr, (unsigned long long)v->wb[v->index].size,
@@ -581,37 +581,37 @@ static void render_frame(Renderer *r) {
     }
     if (r->trace && r->frames >= r->tr_next) {
         r->tr_next = r->frames + r->sample_rate / r->sample_count;
-        fprintf(stderr, "[audio] frame %llu: voices live %u starved %u loud %u, final peak %.0f clipped %u, sink queued %u, effects",
+        rt_log("[audio] frame %llu: voices live %u starved %u loud %u, final peak %.0f clipped %u, sink queued %u, effects",
                 (unsigned long long)r->frames, r->tr_live, r->tr_starved, r->tr_loud, r->tr_peak, r->tr_clip,
                 r->sink ? sink_queued(r->sink) : 0);
-        for (int i = 0; i < 16; i++) if (r->tr_effects[i]) fprintf(stderr, " t%d=%u", i, r->tr_effects[i]);
-        fprintf(stderr, " | out ch");
-        for (uint32_t c = 0; c < ch; c++) fprintf(stderr, " %.0f", r->tr_chan[c]);
-        fprintf(stderr, " | voices started %u stopped %u stopping %u paused %u, started without buffers %u | fmt", r->tr_state[0], r->tr_state[1], r->tr_state[2], r->tr_state[3], r->tr_empty);
-        fprintf(stderr, " | splitter voices %u dests %u mixed %u maxvol %g", r->tr_sv, r->tr_sd, r->tr_st, r->tr_svol);
+        for (int i = 0; i < 16; i++) if (r->tr_effects[i]) rt_log(" t%d=%u", i, r->tr_effects[i]);
+        rt_log(" | out ch");
+        for (uint32_t c = 0; c < ch; c++) rt_log(" %.0f", r->tr_chan[c]);
+        rt_log(" | voices started %u stopped %u stopping %u paused %u, started without buffers %u | fmt", r->tr_state[0], r->tr_state[1], r->tr_state[2], r->tr_state[3], r->tr_empty);
+        rt_log(" | splitter voices %u dests %u mixed %u maxvol %g", r->tr_sv, r->tr_sd, r->tr_st, r->tr_svol);
         r->tr_sv = r->tr_sd = r->tr_st = 0;
         r->tr_svol = 0;
-        for (int i = 0; i < 8; i++) if (r->tr_fmt[i]) fprintf(stderr, " %d=%u", i, r->tr_fmt[i]);
-        fprintf(stderr, "\n");
+        for (int i = 0; i < 8; i++) if (r->tr_fmt[i]) rt_log(" %d=%u", i, r->tr_fmt[i]);
+        rt_log("\n");
         if ((r->frames / 200) % 10 == 0) {
-            fprintf(stderr, "[audio] sink %s ch %u map", r->sink_on ? "on" : "off", r->sink_channels);
-            for (int c = 0; c < MAX_CHANNELS; c++) fprintf(stderr, " %d", r->sink_in[c]);
-            fprintf(stderr, "\n");
+            rt_log("[audio] sink %s ch %u map", r->sink_on ? "on" : "off", r->sink_channels);
+            for (int c = 0; c < MAX_CHANNELS; c++) rt_log(" %d", r->sink_in[c]);
+            rt_log("\n");
             for (uint32_t i = 0; i < r->nspl; i++) {
                 if (r->spl[i].first < 0) continue;
-                fprintf(stderr, "[audio]   splitter %u:", i);
+                rt_log("[audio]   splitter %u:", i);
                 for (int32_t d = r->spl[i].first, k = 0; d >= 0 && k < 24; d = r->sdst[d].next, k++) {
                     SplitDest *sd = &r->sdst[d];
                     float mx = 0;
                     for (int j = 0; j < MAX_MIX; j++) if (sd->mix[j] > mx) mx = sd->mix[j];
-                    fprintf(stderr, " [%d: in_use %d mix %d vol<=%g]", d, sd->in_use, sd->mix_id, mx);
+                    rt_log(" [%d: in_use %d mix %d vol<=%g]", d, sd->in_use, sd->mix_id, mx);
                 }
-                fprintf(stderr, "\n");
+                rt_log("\n");
             }
             for (uint32_t i = 0; i < r->nmix; i++) {
                 Mix *m = &r->mixes[i];
                 if (!m->in_use) continue;
-                fprintf(stderr, "[audio]   mix %u: vol %g bufs %d at %d dest %d splitter %d, voices %u peak %.0f\n", i, m->volume,
+                rt_log("[audio]   mix %u: vol %g bufs %d at %d dest %d splitter %d, voices %u peak %.0f\n", i, m->volume,
                         m->buffer_count, m->buffer_offset, m->dest, m->splitter, m->tr_voices, m->tr_peak);
             }
         }
@@ -865,7 +865,7 @@ static uint32_t update(Renderer *r, Buf in, Buf out) {
         if (p[0] < 16 && p[2]) r->tr_effects[p[0]]++;
         if (p[0] && p[2] && !r->warned_effects) {
             r->warned_effects = 1;
-            fprintf(stderr, "theseus: switch1: audren: effects are not applied (first: type %u)\n", p[0]);
+            rt_log("theseus: switch1: audren: effects are not applied (first: type %u)\n", p[0]);
         }
     }
     o += effect_out;
