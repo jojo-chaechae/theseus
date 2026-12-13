@@ -144,6 +144,11 @@ void rt_svc(ThCtx *c, uint32_t imm, uint64_t pc) {
     plat_svc(c, imm);
 }
 
+// The host FP mode for a guest FPCR: the GIR mode (round to nearest even, exceptions masked), with
+// FTZ and DAZ for FZ. Set in full when a guest thread starts: a host's initial mode need not be
+// the GIR one (on the PS4 it is not).
+static void host_fp_mode(uint32_t fpcr) { _mm_setcsr(0x1f80u | (fpcr >> 24 & 1 ? 0x8040u : 0u)); }
+
 uint64_t rt_sysread(ThCtx *c, uint32_t reg) {
     uint64_t v;
     if (plat_sysread(c, reg, &v)) return v;
@@ -186,7 +191,7 @@ void rt_syswrite(ThCtx *c, uint32_t reg, uint64_t v) {
             rt_fatal("FPCR %#llx asks for a floating-point mode Theseus does not support "
                      "(rounding mode, alternative half precision or traps)",
                      (unsigned long long)v);
-        _mm_setcsr((_mm_getcsr() & ~0x8040u) | ((v >> 24 & 1) ? 0x8040u : 0u));
+        host_fp_mode((uint32_t)v);
         c->fpcr = (uint32_t)v;
         return;
     case TH_SYS_FPSR:
@@ -219,6 +224,7 @@ struct ThThread {
 static void *thread_main(void *arg) {
     ThThread *t = arg;
     local()->self = t;
+    host_fp_mode(t->ctx.fpcr);
     if (setjmp(t->exit) == 0) {
         // A return the host stack has no frame for (the guest returned or jumped above its
         // entry) lands here with pc saying where to go on; 0 is the entry's own return.
@@ -416,6 +422,7 @@ int main(int argc, char **argv) {
 
     static ThCtx ctx;
     ctx.excl_addr = ~0ull;
+    host_fp_mode(ctx.fpcr);
     size_t stack_size = 8u << 20;
     void *stack = pal_map(stack_size);
     if (!stack) rt_fatal("cannot allocate the guest stack");
