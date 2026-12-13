@@ -15,7 +15,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
-use switch1_gpu::surface;
 
 /// The host's Vulkan device.
 pub(crate) fn host_gpu() -> Arc<vulkan::Gpu> {
@@ -265,60 +264,7 @@ pub unsafe extern "C" fn switch1_input(sticks: *mut i32) -> u64 {
     k | PAD_BUTTONS.load(Ordering::Relaxed)
 }
 
-const LAYOUT_PITCH: u32 = 1;
-const LAYOUT_BLOCK_LINEAR: u32 = 3;
-const FORMAT_A8B8G8R8: u64 = 0x1_0053_2120;
-
-/// Shows one frame: the `crop` (left, top, right, bottom; all zero for the whole surface) of
-/// `size` bytes of guest memory at `mem` holding a `width` x `height` surface with rows of `pitch`
-/// bytes, laid out as `layout` (an NvGraphicBuffer's layout field). `transform` is the buffer
-/// transform the title queued it with: 0, or 2 to show it upside down.
-///
-/// # Safety
-/// `mem` points to `size` readable bytes, `crop` to four i32.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn switch1_display_frame(
-    mem: *const u8,
-    size: u64,
-    width: u32,
-    height: u32,
-    pitch: u32,
-    layout: u32,
-    block_height_log2: u32,
-    format: u64,
-    crop: *const i32,
-    transform: u32,
-) {
-    if !matches!(transform, 0 | 2) {
-        fatal(format!("a frame queued with buffer transform {transform:#x} is not supported"));
-    }
-    let flip_v = transform == 2;
-    if std::env::var_os("THESEUS_TRACE_PRESENT").is_some() {
-        eprintln!("[present] {:#x} {width}x{height} pitch {pitch} layout {layout} crop {:?}", mem as usize, unsafe {
-            std::slice::from_raw_parts(crop, 4)
-        });
-    }
-    if format != FORMAT_A8B8G8R8 {
-        fatal(format!("frames in color format {format:#x} are not supported"));
-    }
-    // SAFETY: the caller's four i32.
-    let crop = unsafe { std::slice::from_raw_parts(crop, 4) };
-    let (x, y, cw, ch) = match crop {
-        [0, 0, 0, 0] => (0, 0, width as usize, height as usize),
-        &[l, t, r, b] if 0 <= l && l < r && r as u32 <= width && 0 <= t && t < b && b as u32 <= height => {
-            (l as usize, t as usize, (r - l) as usize, (b - t) as usize)
-        }
-        _ => fatal(format!("a frame cropped to {crop:?} of {width}x{height}")),
-    };
-    let (h, row) = (height as usize, width as usize * 4);
-    let need = match layout {
-        LAYOUT_PITCH => pitch as usize * (h - 1) + row,
-        LAYOUT_BLOCK_LINEAR => surface::block_linear_size(pitch as usize, h, block_height_log2),
-        _ => fatal(format!("frames in layout {layout} are not supported")),
-    };
-    if (pitch as usize) < row || need as u64 > size {
-        fatal(format!("a {width}x{height} frame of pitch {pitch} does not fit its {size:#x} bytes"));
-    }
+pub(crate) fn present(mem: usize, area: [u32; 4], flip_v: bool, read: impl FnOnce(&mut Vec<u8>)) {
     // The draws of the frame after F10 are dumped: on from this frame's end, off at the next.
     let was_on = DUMP_ON.swap(false, Ordering::Relaxed);
     if was_on {
@@ -337,8 +283,7 @@ pub unsafe extern "C" fn switch1_display_frame(
     let shot = d.shots.is_some() && (burst || d.last_shot.is_none_or(|(s, _)| s != second));
     if !shot {
         let Some(s) = d.screen.as_mut() else { return };
-        let area = [x as u32, y as u32, cw as u32, ch as u32];
-        let shown = gpu::with_frame(mem as usize, area, |image| {
+        let shown = gpu::with_frame(mem, area, |image| {
             pump(s);
             let size = s.size;
             s.presenter.present_image(image, (area[0], area[1]), area[2], area[3], size, flip_v)
@@ -347,26 +292,8 @@ pub unsafe extern "C" fn switch1_display_frame(
             return r.unwrap_or_else(|e| fatal(e));
         }
     }
-    gpu::flush(mem as usize, need);
-    // SAFETY: the caller's memory, `size` >= `need` bytes.
-    let src = unsafe { std::slice::from_raw_parts(mem, need) };
-    let wide;
-    let rows = match layout {
-        LAYOUT_PITCH => src,
-        _ => {
-            let mut w = vec![0u8; pitch as usize * h];
-            surface::deswizzle(src, pitch as usize, h, block_height_log2, &mut w);
-            wide = w;
-            &wide[..]
-        }
-    };
-    let out = cw * 4;
-    d.pixels.resize(out * ch, 0);
-    for (i, line) in d.pixels.chunks_exact_mut(out).enumerate() {
-        let from = if flip_v { ch - 1 - i } else { i };
-        line.copy_from_slice(&rows[(y + from) * pitch as usize + x * 4..][..out]);
-    }
-    let (width, height) = (cw as u32, ch as u32);
+    read(&mut d.pixels);
+    let [_, _, width, height] = area;
     if let Some(dir) = &d.shots {
         let hash = fnv(&d.pixels);
         if burst {

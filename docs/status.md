@@ -165,5 +165,6 @@ the front end on real code.
 ELF-loader payload, where it runs out of memory; it needs an installed application's budget
 (4.4 GiB of direct memory, measured). `--target ps4-pkg` builds one and `tools/ps4-pkg.py`
 installs it with the runtime data. The installed reference game reached frame 5,400 in a
-100-second headless run on the console. The counter tracks guest submissions. The PS4 build
-still has no rendering, audio output or controller input ([dev/ps4.md](dev/ps4.md#memory)).
+100-second headless run on the console. The counter tracks guest submissions. Installed apps now present frames through
+VideoOut with CPU color clears and 2D blits. Shader draws, audio output and controller input
+are still missing ([dev/ps4.md](dev/ps4.md#memory)).

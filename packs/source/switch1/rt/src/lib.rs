@@ -1,6 +1,6 @@
 //! The Rust half of a switch1 program's runtime: everything in crates/rt, the GPU's command
 //! processor ([`gpu`]), and with the `host` feature the display, input and audio ([`display`],
-//! [`audio`]) and rendering on the host's GPU ([`render`]). Without it, [`null`] stands in for
+//! [`audio`]) and rendering on the host's GPU ([`render`]). Without it, [`portable`] provides the device interface for
 //! them.
 
 // Without a host GPU, much of what the command processor gathers for the renderer is not read.
@@ -10,6 +10,7 @@ extern crate theseus_rt;
 
 use std::ffi::{CString, c_char};
 
+mod frame;
 mod gpu;
 mod ops;
 mod replay;
@@ -34,9 +35,9 @@ mod textures;
 use display::{DUMP_ON, host_gpu};
 
 #[cfg(not(feature = "host"))]
-mod null;
+mod portable;
 #[cfg(not(feature = "host"))]
-use null::render;
+use portable::render;
 
 unsafe extern "C" {
     fn rt_fatal(fmt: *const c_char, ...) -> !;

@@ -75,10 +75,10 @@ impl std::hash::Hasher for Fx {
         self.0.rotate_left(26)
     }
 }
+use crate::ops::depth_format;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use switch1_gpu::shader::{self, AttribType, Options, Shader, Stage};
-use switch1_gpu::surface;
 use switch1_gpu::texture::{self as tex, Tic, Tsc};
 use vulkan::ash::vk;
 use vulkan::{Buffer, Gpu, Image, ImageInfo, View};
@@ -86,73 +86,6 @@ use vulkan::{Buffer, Gpu, Image, ImageInfo, View};
 pub(crate) use crate::ops::{
     ColorClear, DepthClear, Dispatch, Done, Draw, Kind, Layout, Surface, color_format, read_words,
 };
-
-/// A DepthFormat's host formats (the first the device can render to is used), bytes per pixel
-/// and aspects.
-fn depth_format(f: u32) -> Option<(&'static [vk::Format], u32, vk::ImageAspectFlags)> {
-    use vk::Format as F;
-    use vk::ImageAspectFlags as A;
-    const D24S8: &[F] = &[F::D24_UNORM_S8_UINT, F::D32_SFLOAT_S8_UINT];
-    Some(match f {
-        0x0a => (&[F::D32_SFLOAT], 4, A::DEPTH),
-        0x13 => (&[F::D16_UNORM], 2, A::DEPTH),
-        0x14 | 0x16 => (D24S8, 4, A::DEPTH | A::STENCIL),
-        0x15 => (&[F::X8_D24_UNORM_PACK32, F::D32_SFLOAT], 4, A::DEPTH),
-        0x17 => (&[F::S8_UINT, F::D32_SFLOAT_S8_UINT], 1, A::STENCIL),
-        0x19 => (&[F::D32_SFLOAT_S8_UINT], 8, A::DEPTH | A::STENCIL),
-        _ => return None,
-    })
-}
-
-impl Surface {
-    /// Bytes per pixel.
-    fn bpp(&self) -> u32 {
-        let b =
-            if self.depth { depth_format(self.format).map(|f| f.1) } else { color_format(self.format).map(|f| f.1) };
-        b.unwrap_or_else(|| {
-            fatal(format!(
-                "{} format {:#x} is not implemented",
-                if self.depth { "depth" } else { "color" },
-                self.format
-            ))
-        })
-    }
-
-    /// The guest memory the surface covers.
-    fn size(&self) -> usize {
-        let (row, h) = (self.width as usize * self.bpp() as usize, self.height as usize);
-        match self.layout {
-            Layout::Pitch(p) => p as usize * (h - 1) + row,
-            Layout::Block(bh) => surface::block_linear_size(row, h, bh),
-        }
-    }
-
-    /// Copies rows of pixels out of guest memory `mem`.
-    fn read(&self, mem: &[u8], rows: &mut [u8]) {
-        let row = self.width as usize * self.bpp() as usize;
-        match self.layout {
-            Layout::Pitch(p) => {
-                for (y, r) in rows.chunks_mut(row).enumerate() {
-                    r.copy_from_slice(&mem[y * p as usize..][..row]);
-                }
-            }
-            Layout::Block(bh) => surface::deswizzle(mem, row, self.height as usize, bh, rows),
-        }
-    }
-
-    /// Copies rows of pixels into guest memory `mem`.
-    fn write(&self, rows: &[u8], mem: &mut [u8]) {
-        let row = self.width as usize * self.bpp() as usize;
-        match self.layout {
-            Layout::Pitch(p) => {
-                for (y, r) in rows.chunks(row).enumerate() {
-                    mem[y * p as usize..][..row].copy_from_slice(r);
-                }
-            }
-            Layout::Block(bh) => surface::swizzle(rows, row, self.height as usize, bh, mem),
-        }
-    }
-}
 
 /// A surface the GPU renders to and its host image.
 /// How many pooled buffers and images to keep.

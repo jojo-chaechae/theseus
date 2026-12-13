@@ -43,7 +43,7 @@ static RENDER: Mutex<Option<Renderer>> = Mutex::new(None);
 #[cfg(not(feature = "host"))]
 pub(crate) fn renderer() -> std::sync::MutexGuard<'static, Option<Renderer>> {
     let mut r = RENDER.lock().unwrap_or_else(|e| e.into_inner());
-    r.get_or_insert(Renderer);
+    r.get_or_insert_with(Renderer::default);
     r
 }
 

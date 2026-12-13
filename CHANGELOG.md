@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `ps4-pkg`: present guest framebuffers through VideoOut. The CPU renderer handles RGBA8 and
+  BGRA8 color clears and matching-format blits. Shader draws remain unsupported.
+
 - `ps4-pkg`: use 2 MiB host stacks for guest threads and direct memory for the runtime heap.
   The Switch graphics driver now allocates its 64 KiB ioctl buffer only during the call.
 

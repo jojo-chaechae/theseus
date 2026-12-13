@@ -2,6 +2,7 @@
 //! ([`surface`]), its 3D engine's macro processor ([`mme`]) and its shader programs, translated
 //! to SPIR-V ([`shader`]).
 
+pub mod blit;
 pub mod mme;
 pub mod shader;
 pub mod surface;

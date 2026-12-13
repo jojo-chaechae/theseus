@@ -176,3 +176,72 @@ pub(crate) fn read_words<const N: usize>(va: u64) -> [u32; N] {
     // SAFETY: mapped guest memory; words may be unaligned.
     unsafe { std::ptr::read_unaligned(host as *const [u32; N]) }
 }
+
+use crate::gpu::fatal;
+use switch1_gpu::surface;
+/// A DepthFormat's host formats (the first the device can render to is used), bytes per pixel
+/// and aspects.
+pub(crate) fn depth_format(f: u32) -> Option<(&'static [vk::Format], u32, vk::ImageAspectFlags)> {
+    use vk::Format as F;
+    use vk::ImageAspectFlags as A;
+    const D24S8: &[F] = &[F::D24_UNORM_S8_UINT, F::D32_SFLOAT_S8_UINT];
+    Some(match f {
+        0x0a => (&[F::D32_SFLOAT], 4, A::DEPTH),
+        0x13 => (&[F::D16_UNORM], 2, A::DEPTH),
+        0x14 | 0x16 => (D24S8, 4, A::DEPTH | A::STENCIL),
+        0x15 => (&[F::X8_D24_UNORM_PACK32, F::D32_SFLOAT], 4, A::DEPTH),
+        0x17 => (&[F::S8_UINT, F::D32_SFLOAT_S8_UINT], 1, A::STENCIL),
+        0x19 => (&[F::D32_SFLOAT_S8_UINT], 8, A::DEPTH | A::STENCIL),
+        _ => return None,
+    })
+}
+
+impl Surface {
+    /// Bytes per pixel.
+    pub(crate) fn bpp(&self) -> u32 {
+        let b =
+            if self.depth { depth_format(self.format).map(|f| f.1) } else { color_format(self.format).map(|f| f.1) };
+        b.unwrap_or_else(|| {
+            fatal(format!(
+                "{} format {:#x} is not implemented",
+                if self.depth { "depth" } else { "color" },
+                self.format
+            ))
+        })
+    }
+
+    /// The guest memory the surface covers.
+    pub(crate) fn size(&self) -> usize {
+        let (row, h) = (self.width as usize * self.bpp() as usize, self.height as usize);
+        match self.layout {
+            Layout::Pitch(p) => p as usize * (h - 1) + row,
+            Layout::Block(bh) => surface::block_linear_size(row, h, bh),
+        }
+    }
+
+    /// Copies rows of pixels out of guest memory `mem`.
+    pub(crate) fn read(&self, mem: &[u8], rows: &mut [u8]) {
+        let row = self.width as usize * self.bpp() as usize;
+        match self.layout {
+            Layout::Pitch(p) => {
+                for (y, r) in rows.chunks_mut(row).enumerate() {
+                    r.copy_from_slice(&mem[y * p as usize..][..row]);
+                }
+            }
+            Layout::Block(bh) => surface::deswizzle(mem, row, self.height as usize, bh, rows),
+        }
+    }
+
+    /// Copies rows of pixels into guest memory `mem`.
+    pub(crate) fn write(&self, rows: &[u8], mem: &mut [u8]) {
+        let row = self.width as usize * self.bpp() as usize;
+        match self.layout {
+            Layout::Pitch(p) => {
+                for (y, r) in rows.chunks(row).enumerate() {
+                    mem[y * p as usize..][..row].copy_from_slice(r);
+                }
+            }
+            Layout::Block(bh) => surface::swizzle(rows, row, self.height as usize, bh, mem),
+        }
+    }
+}

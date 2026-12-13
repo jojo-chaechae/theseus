@@ -605,6 +605,7 @@ fn ps4_link_args(cmd: &mut Command, t: Target, work: &Path, image: &Path) -> Res
             "-lSceLibcInternal",
             "-lSceNet",
             "-lSceSystemService",
+            "-lSceVideoOut",
         ]);
     }
     cmd.arg(tc.join("lib/libclang_rt.builtins-x86_64.a"));
@@ -725,6 +726,9 @@ fn build(args: &[String]) -> Result<(), String> {
         Target::Ps4 => cmd.arg("-DTHESEUS_PAL_ORBIS").arg(rt.join("pal/orbis.c")),
         Target::Ps4Pkg => cmd.args(["-DTHESEUS_PAL_ORBIS", "-DTHESEUS_PAL_ORBIS_APP"]).arg(rt.join("pal/orbis.c")),
     };
+    if t.is_ps4() {
+        cmd.arg(rt.join("pal/orbis_media.c"));
+    }
     cmd.args(c_sources(&plat)?);
     let settings = work.join("game_settings.c");
     let text = game.as_ref().map_or_else(gamepack::no_settings_c, |g| g.settings_c());

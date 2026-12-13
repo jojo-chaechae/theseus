@@ -142,6 +142,15 @@ memory, of which 96 MiB maps, and 755 MiB of flexible memory.
 - Anonymous shared memory (`shm_open(SHM_ANON)`) maps twice and the views alias, the stand-in for
   `memfd_create`.
 
+## Display
+
+[orbis_media.c](../../runtime/pal/orbis_media.c) opens the main VideoOut bus and registers two
+linear 1920×1080 RGBA8 buffers in write-combined direct memory. The display thread waits for
+the last flip serial before reusing the previous buffer, scales the cropped image to the
+display and submits a vsynced flip. A 640×360 test pattern submitted 180 flips and exited
+normally on the console. Flip confirmation checks scanout, not the contents of the image.
+The periodic RGB sample in the log helps distinguish a uniform image from rendered content.
+
 ## Write watch
 
 - No `userfaultfd` (FreeBSD). `mprotect` read-only plus a SIGSEGV handler that unprotects and

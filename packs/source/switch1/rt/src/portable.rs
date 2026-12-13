@@ -1,0 +1,190 @@
+//! CPU rendering and display through the target devices, without the desktop libraries.
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub mod render {
+    pub(crate) use crate::ops::{
+        ColorClear, DepthClear, Dispatch, Done, Draw, Layout, Surface, color_format, read_words,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use switch1_gpu::blit::{self, Area};
+
+    #[derive(Default)]
+    pub struct Renderer {
+        src: Vec<u8>,
+        dst: Vec<u8>,
+    }
+
+    fn rgba(s: Surface) -> bool {
+        !s.depth && matches!(s.format, 0xd5 | 0xd6 | 0xf9 | 0xfa | 0xcf | 0xd0 | 0xe6 | 0xe7)
+    }
+
+    fn read(s: Surface, rows: &mut Vec<u8>) {
+        let addr = crate::gpu::translate(s.va, s.size() as u64);
+        rows.resize(s.width as usize * s.height as usize * 4, 0);
+        // SAFETY: translate checked the entire mapping under the replay map lock.
+        s.read(unsafe { std::slice::from_raw_parts(addr, s.size()) }, rows);
+    }
+
+    fn write(s: Surface, rows: &[u8]) {
+        let addr = crate::gpu::translate(s.va, s.size() as u64);
+        // SAFETY: replay holds the map lock and owns the destination until completion.
+        s.write(rows, unsafe { std::slice::from_raw_parts_mut(addr, s.size()) });
+    }
+
+    /// Says once that the GPU's work is skipped, naming the first kind seen.
+    fn skipped(what: &str) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            eprintln!("theseus: switch1: CPU renderer skipped {what}; shader draws, depth and compute are unavailable");
+        }
+    }
+
+    impl Renderer {
+        pub fn later(&mut self, d: Done) -> Option<Done> {
+            Some(d)
+        }
+        pub fn settle(&mut self, _host: usize, _size: usize) {}
+        pub fn before_write(&mut self, _host: usize, _len: usize) {}
+        pub fn written(&mut self, _host: usize, _len: usize) {}
+        pub fn flush(&mut self, _host: usize, _size: usize) {}
+        pub fn drain(&mut self) {}
+        pub fn end_guest_submission(&mut self) {}
+        pub fn clear_color(&mut self, c: ColorClear) {
+            let t = c.target;
+            if !super::available() || !rgba(t) {
+                return skipped("a color clear");
+            }
+            let [x, y, w, h] = c.rect;
+            if x > t.width || y > t.height || w > t.width - x || h > t.height - y {
+                return skipped("an out-of-bounds clear");
+            }
+            let mut color = c.values.map(|v| (f32::from_bits(v).clamp(0., 1.) * 255.).round() as u8);
+            if matches!(t.format, 0xd6 | 0xfa | 0xd0 | 0xe7) {
+                for (o, v) in color[..3].iter_mut().zip(c.values) {
+                    let f = f32::from_bits(v).clamp(0., 1.);
+                    let encoded = if f <= 0.0031308 { 12.92 * f } else { 1.055 * f.powf(1. / 2.4) - 0.055 };
+                    *o = (encoded * 255.).round() as u8;
+                }
+            }
+            if matches!(t.format, 0xcf | 0xd0 | 0xe6 | 0xe7) {
+                color.swap(0, 2)
+            }
+            if w == t.width && h == t.height {
+                self.dst.resize(w as usize * h as usize * 4, 0);
+            } else {
+                read(t, &mut self.dst)
+            }
+            for row in y..y + h {
+                let at = (row as usize * t.width as usize + x as usize) * 4;
+                self.dst[at..at + w as usize * 4].as_chunks_mut::<4>().0.fill(color);
+            }
+            write(t, &self.dst);
+        }
+        pub fn clear_depth(&mut self, _c: DepthClear) {
+            skipped("a depth clear")
+        }
+        pub fn blit(&mut self, src: Surface, dst: Surface, from: [i32; 4], to: [i32; 4], linear: bool) {
+            if !super::available()
+                || !rgba(src)
+                || !rgba(dst)
+                || color_format(src.format).unwrap().0 != color_format(dst.format).unwrap().0
+            {
+                return skipped("a 2D format conversion");
+            }
+            read(src, &mut self.src);
+            let a = Area { width: src.width as usize, rect: from };
+            let b = Area { width: dst.width as usize, rect: to };
+            if to == [0, 0, dst.width as i32, dst.height as i32] {
+                self.dst.resize(b.width * dst.height as usize * 4, 0);
+            } else {
+                read(dst, &mut self.dst)
+            }
+            if !blit::copy(&self.src, a, &mut self.dst, b, linear) {
+                return skipped("a clipped blit");
+            }
+            write(dst, &self.dst);
+        }
+        pub fn draw(&mut self, _d: &Draw) {
+            skipped("a draw")
+        }
+        pub fn dispatch(&mut self, _d: &Dispatch) {
+            skipped("a compute launch")
+        }
+    }
+}
+
+/// The device presents at 60 Hz.
+#[unsafe(no_mangle)]
+pub extern "C" fn switch1_display_refresh_mhz() -> u32 {
+    if available() { 60000 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn switch1_display_poll() {}
+
+/// No controller: nothing pressed, sticks centered.
+///
+/// # Safety
+/// `sticks` points to four writable i32.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn switch1_input(sticks: *mut i32) -> u64 {
+    // SAFETY: the caller's four i32.
+    unsafe { std::ptr::write_bytes(sticks, 0, 4) };
+    0
+}
+
+unsafe extern "C" {
+    fn pal_video_present(pixels: *const u8, width: u32, height: u32, pitch: u32) -> i32;
+    fn pal_media_available() -> i32;
+}
+
+pub(crate) fn present(width: u32, height: u32, read: impl FnOnce(&mut Vec<u8>)) {
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static PIXELS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+    let n = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if !available() {
+        if n == 1 || n.is_multiple_of(600) {
+            eprintln!("theseus: switch1: frame {n} ({width}x{height}), not shown");
+        }
+        return;
+    }
+    let mut pixels = PIXELS.lock().unwrap_or_else(|e| e.into_inner());
+    read(&mut pixels);
+    if n == 1 || n.is_multiple_of(120) {
+        let varied = pixels.as_chunks::<4>().0.iter().step_by(97).any(|p| p[..3] != pixels[..3]);
+        eprintln!("theseus: switch1: frame {n} ({width}x{height}), sampled RGB varies: {varied}");
+    }
+    // SAFETY: tightly packed RGBA8, valid until the synchronous copy returns.
+    unsafe { pal_video_present(pixels.as_ptr(), width, height, width * 4) };
+}
+
+fn available() -> bool {
+    // SAFETY: no arguments.
+    unsafe { pal_media_available() != 0 }
+}
+
+/// No audio device: the services time audio and do not play it.
+#[unsafe(no_mangle)]
+pub extern "C" fn switch1_audio_open(_rate: u32, _channels: u32) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+/// Never called: there are no streams.
+///
+/// # Safety
+/// None needed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn switch1_audio_put(_stream: *mut c_void, _samples: *const i16, _frames: u32, _channels: u32) {
+    crate::fatal("audio queued to a stream that was not opened".into())
+}
+
+/// Never called: there are no streams.
+///
+/// # Safety
+/// None needed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn switch1_audio_queued(_stream: *mut c_void) -> u32 {
+    crate::fatal("audio queue read from a stream that was not opened".into())
+}

@@ -420,10 +420,12 @@ AnyPS5's `TechnicalDebt.md`.
   movies stay blank there; write watches are Linux-only, so elsewhere every texture check hashes
   ([orbis.c](../../runtime/pal/orbis.c),
   [write_watch.c](../../packs/source/switch1/runtime/write_watch.c)). [portability]
-- The switch1 runtime without its `host` feature (for `ps4` until there is a GNM back end) does no
-  rendering: draws, compute launches, clears and 2D blits are skipped, frames are not shown, no
-  input is read and no audio is played. Semaphores, syncpoints, inline uploads and copies still run
-  ([null.rs](../../packs/source/switch1/rt/src/null.rs)). [graphics] [portability]
+- Without the desktop `host` feature, [portable.rs](../../packs/source/switch1/rt/src/portable.rs)
+  skips shader draws, depth, compute, unsupported clears and format-converting blits. Its CPU
+  copies handle matching four-byte RGBA and BGRA surfaces. Linear filtering interpolates stored
+  bytes, without sRGB conversion. Installed PS4 apps can present guest memory, but titles that
+  rely on shader draws can display a blank frame. Loader payloads stay headless. Neither path
+  has controller input or audio output yet. [graphics] [portability]
 - [ps4-pkg.py](../../tools/ps4-pkg.py) depends on nexHEN's package installer service (port
   12800) and on undocumented system calls in [ctl.c](../../tools/ps4/ctl.c) (the module handle
   scan, `sceSysmoduleLoadModuleInternal`, opening `psgm:play` through ShellUIUtil); it waits a
