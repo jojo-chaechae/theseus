@@ -20,6 +20,13 @@ enum {
     FB_MAP_PRIVATE = 2,
     FB_MAP_ANON = 0x1000,
     FB_O_RDONLY = 0,
+    FB_O_RDWR = 2,
+    FB_O_CREAT = 0x200,
+    FB_O_EXCL = 0x800,
+    FB_O_CLOEXEC = 0x100000,
+    FB_S_IFMT = 0170000,
+    FB_S_IFDIR = 0040000,
+    FB_S_IFREG = 0100000,
     FB_SEEK_END = 2,
     FB_EEXIST = 17,
     FB_EINTR = 4,
@@ -48,7 +55,14 @@ struct fb_sigaction {
 // after the 15 general registers, mc_onstack, and the trapno, addr, flags and err words).
 enum { FB_SI_ADDR = 24, FB_UC_RIP = 16 + 20 * 8 };
 
+// FreeBSD 9's struct stat: st_mode (16 bits) and st_size; and struct dirent's d_name (after a
+// 32-bit d_fileno, d_reclen, d_type and d_namlen).
+enum { FB_STAT_SIZE = 120, FB_ST_MODE = 8, FB_ST_SIZE = 72, FB_D_NAME = 8 };
+
 // libkernel
+int stat(const char *path, void *st);
+int lstat(const char *path, void *st);
+int fstat(int fd, void *st);
 void *mmap(void *addr, uint64_t len, int prot, int flags, int fd, int64_t off);
 int munmap(void *addr, uint64_t len);
 int open(const char *path, int flags, ...);
@@ -75,6 +89,9 @@ fb_ssize_t write(int fd, const void *buf, uint64_t n);
 _Noreturn void _exit(int code);
 // libSceLibcInternal
 int snprintf(char *s, uint64_t n, const char *fmt, ...);
+void *opendir(const char *path);
+void *readdir(void *dir);
+int closedir(void *dir);
 
 size_t pal_page_size(void) {
     static size_t page;
@@ -115,6 +132,58 @@ uint64_t pal_now_ns(void) {
     clock_gettime(FB_CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
 }
+
+// FreeBSD's error numbers from EAGAIN (35) to EILSEQ (86) as Linux's (0: none).
+static const uint8_t linux_errno[] = {
+    11,  115, 114, 88,  89, 90,  91,  92,  93,  94,  95,  96,  97, 98, 99, 100, 101, 102,
+    103, 104, 105, 106, 107, 108, 109, 110, 111, 40, 36, 112, 113, 39, 0,  87, 122, 116,
+    66,  0,   0,   0,   0,  0,   37,  38,  0,   0,   0,  0,   0,   75, 125, 84,
+};
+
+int pal_errno(void) {
+    int e = *__error();
+    if (e < 35) return e;
+    if (e - 35 < (int)sizeof linux_errno && linux_errno[e - 35]) return linux_errno[e - 35];
+    return 5; // EIO
+}
+
+int pal_open(const char *path, int how, int mode) {
+    int flags = how == PAL_OPEN_READ          ? FB_O_RDONLY
+                : how == PAL_OPEN_READ_WRITE ? FB_O_RDWR
+                                             : FB_O_RDWR | FB_O_CREAT | FB_O_EXCL;
+    return open(path, flags | FB_O_CLOEXEC, mode);
+}
+
+static int stat_kind(const uint8_t *st, uint64_t *size) {
+    uint16_t mode = *(const uint16_t *)(st + FB_ST_MODE);
+    if (size) *size = *(const uint64_t *)(st + FB_ST_SIZE);
+    switch (mode & FB_S_IFMT) {
+    case FB_S_IFREG: return PAL_FILE;
+    case FB_S_IFDIR: return PAL_DIR;
+    default: return PAL_OTHER;
+    }
+}
+
+int pal_stat(const char *path, int follow, uint64_t *size) {
+    _Alignas(8) uint8_t st[FB_STAT_SIZE + 64];
+    if ((follow ? stat(path, st) : lstat(path, st)) != 0) return PAL_NONE;
+    return stat_kind(st, size);
+}
+
+int pal_fstat(int fd, uint64_t *size) {
+    _Alignas(8) uint8_t st[FB_STAT_SIZE + 64];
+    if (fstat(fd, st) != 0) return PAL_NONE;
+    return stat_kind(st, size);
+}
+
+void *pal_dir_open(const char *path) { return opendir(path); }
+
+const char *pal_dir_next(void *dir) {
+    const char *e = readdir(dir);
+    return e ? e + FB_D_NAME : NULL;
+}
+
+void pal_dir_close(void *dir) { closedir(dir); }
 
 uint64_t pal_realtime_ns(void) {
     struct fb_timespec ts;

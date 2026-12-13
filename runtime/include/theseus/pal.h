@@ -5,9 +5,11 @@
 //   orbis  PS4, as a payload of the console's ELF loader
 //
 // Outside the PAL, runtime C uses only what means the same on every host: the C library's string,
-// memory, formatting and environment functions, write, setjmp, and POSIX threads. Every
-// call whose constants or structures differ between hosts (mappings, files, clocks, signals, error
-// numbers) goes through here. The ps4 target compiles with the OpenOrbis headers, which carry
+// memory, formatting and environment functions, setjmp, POSIX threads (not pthread_once, whose
+// object differs in size), and the file calls whose arguments do (read, write, pread, pwrite,
+// ftruncate, close, mkdir, rmdir, unlink, rename, access with F_OK). Every call whose constants or
+// structures differ between hosts (mappings, opening and inspecting files, directories, clocks,
+// signals, error numbers) goes through here. The ps4 target compiles with the OpenOrbis headers, which carry
 // Linux values, against the console's FreeBSD-based system libraries.
 #pragma once
 #include <stddef.h>
@@ -28,6 +30,30 @@ void *pal_map(size_t size);
 
 // Maps a file read-only for the life of the program. Returns 0 or the host's error number.
 int pal_map_file(const char *path, const uint8_t **data, size_t *size);
+
+// The calling thread's last error (errno) in the values of the C headers runtime C is compiled
+// with, which their E* constants name: the PS4's libraries set FreeBSD's, which differ from the
+// headers' (Linux's) past 34, so the PAL translates them; one it has no translation for reads as
+// EIO. (strerror is the host's: on the PS4 it words a value past 34 as FreeBSD's.)
+int pal_errno(void);
+
+// Opens a file: read-only, read-write, or created read-write (failing with EEXIST if it exists)
+// with permissions mode. Close-on-exec. Returns a descriptor, or -1 (pal_errno says why).
+enum { PAL_OPEN_READ, PAL_OPEN_READ_WRITE, PAL_OPEN_CREATE_NEW };
+int pal_open(const char *path, int how, int mode);
+
+// What is at a path or descriptor, and its size in bytes. pal_stat follows symbolic links unless
+// follow is 0 (a link is then PAL_OTHER). PAL_NONE: nothing, or an error (pal_errno says which).
+enum { PAL_NONE, PAL_FILE, PAL_DIR, PAL_OTHER };
+int pal_stat(const char *path, int follow, uint64_t *size);
+int pal_fstat(int fd, uint64_t *size);
+
+// A directory's entries, "." and ".." among them, in no order: pal_dir_open returns NULL on
+// failure (pal_errno says why); pal_dir_next returns each name in turn, valid until the next call,
+// then NULL.
+void *pal_dir_open(const char *path);
+const char *pal_dir_next(void *dir);
+void pal_dir_close(void *dir);
 
 // Monotonic time in nanoseconds.
 uint64_t pal_now_ns(void);

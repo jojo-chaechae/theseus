@@ -5,10 +5,7 @@
 #define _GNU_SOURCE // pread
 #include "horizon.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 enum { SHMEM_SIZE = 0x1100000, NFONTS = 6, MAGIC = 0x18029a7f, SIZE_KEY = 0x49621806 };
@@ -24,27 +21,27 @@ static void pl_load(void) {
     if (!pl.shmem) {
         char path[4096];
         beside_image(path, sizeof path, "fonts.bin");
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0)
-            rt_fatal("switch1: the title uses the shared fonts; build it with --firmware (%s: %s)", path, strerror(errno));
-        struct stat st;
-        fstat(fd, &st);
-        if ((uint64_t)st.st_size > SHMEM_SIZE) rt_fatal("switch1: %s is larger than the shared font memory", path);
+        int fd = pal_open(path, PAL_OPEN_READ, 0);
+        uint64_t file_size;
+        if (fd < 0 || pal_fstat(fd, &file_size) == PAL_NONE)
+            rt_fatal("switch1: the title uses the shared fonts; build it with --firmware (%s: %s)", path,
+                     strerror(pal_errno()));
+        if (file_size > SHMEM_SIZE) rt_fatal("switch1: %s is larger than the shared font memory", path);
         uint8_t *view;
         pl.shmem = shmem_new(SHMEM_SIZE, (void **)&view);
-        for (off_t done = 0; done < st.st_size;) {
-            ssize_t n = pread(fd, view + done, (size_t)(st.st_size - done), done);
-            if (n <= 0) rt_fatal("switch1: reading %s: %s", path, strerror(errno));
+        for (uint64_t done = 0; done < file_size;) {
+            ssize_t n = pread(fd, view + done, (size_t)(file_size - done), (off_t)done);
+            if (n <= 0) rt_fatal("switch1: reading %s: %s", path, strerror(pal_errno()));
             done += n;
         }
         close(fd);
         uint64_t at = 0;
         for (int i = 0; i < NFONTS; i++) {
             uint32_t h[2];
-            if (at + 8 > (uint64_t)st.st_size) rt_fatal("switch1: %s holds %d fonts, not %d", path, i, NFONTS);
+            if (at + 8 > file_size) rt_fatal("switch1: %s holds %d fonts, not %d", path, i, NFONTS);
             memcpy(h, view + at, 8);
             uint32_t size = __builtin_bswap32(h[1]) ^ SIZE_KEY;
-            if (h[0] != MAGIC || at + 8 + size > (uint64_t)st.st_size) rt_fatal("switch1: %s: font %d is damaged", path, i);
+            if (h[0] != MAGIC || at + 8 + size > file_size) rt_fatal("switch1: %s: font %d is damaged", path, i);
             pl.offset[i] = (uint32_t)at + 8;
             pl.size[i] = size;
             at += 8 + (uint64_t)size;

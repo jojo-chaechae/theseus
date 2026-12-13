@@ -4,13 +4,11 @@
 #define _GNU_SOURCE // pread, pwrite
 #include "horizon.h"
 
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
+#include <sys/stat.h> // mkdir
 #include <unistd.h>
 
 enum {
@@ -47,10 +45,9 @@ static RomFsFile *romfs_open(const char *name, const char *what) {
     beside_image(path, sizeof path, name);
     RomFsFile *f = calloc(1, sizeof *f);
     if (!f) rt_fatal("switch1: out of memory");
-    f->fd = open(path, O_RDONLY | O_CLOEXEC);
-    struct stat st;
-    if (f->fd < 0 || fstat(f->fd, &st) != 0) rt_fatal("switch1: cannot open %s %s: %s", what, path, strerror(errno));
-    f->size = (uint64_t)st.st_size;
+    f->fd = pal_open(path, PAL_OPEN_READ, 0);
+    if (f->fd < 0 || pal_fstat(f->fd, &f->size) == PAL_NONE)
+        rt_fatal("switch1: cannot open %s %s: %s", what, path, strerror(pal_errno()));
     for (int i = 0; i < 8; i++)
         if (!files[i]) {
             files[i] = f;
@@ -72,7 +69,7 @@ static void romfs_storage(SObj *self, Req *r) {
         }
         for (uint64_t done = 0; done < size;) {
             ssize_t n = pread(romfs->fd, (void *)(b.addr + done), size - done, (off_t)(off + done));
-            if (n <= 0) rt_fatal("switch1: reading the RomFS: %s", n ? strerror(errno) : "unexpected end");
+            if (n <= 0) rt_fatal("switch1: reading the RomFS: %s", n ? strerror(pal_errno()) : "unexpected end");
             done += (uint64_t)n;
         }
         return;
@@ -105,13 +102,14 @@ static int host_path(HostFs *fs, Req *r, int x, char *out, size_t size) {
 }
 
 static uint32_t errno_rc(void) {
-    switch (errno) {
+    int e = pal_errno();
+    switch (e) {
     case ENOENT:
     case ENOTDIR: return FS_PATH_NOT_FOUND;
     case EEXIST: return FS_PATH_ALREADY_EXISTS;
     case ENOTEMPTY: return FS_DIRECTORY_NOT_EMPTY;
     }
-    rt_fatal("switch1: save data file system: %s", strerror(errno));
+    rt_fatal("switch1: save data file system: %s", strerror(e));
 }
 
 static void mkdirs(const char *path) {
@@ -123,22 +121,20 @@ static void mkdirs(const char *path) {
             mkdir(p, 0755);
             *c = '/';
         }
-    if (mkdir(p, 0755) != 0 && errno != EEXIST) rt_fatal("switch1: cannot create %s: %s", p, strerror(errno));
+    if (mkdir(p, 0755) != 0 && pal_errno() != EEXIST) rt_fatal("switch1: cannot create %s: %s", p, strerror(pal_errno()));
 }
 
 static int remove_tree(const char *path, int keep_top) {
-    DIR *d = opendir(path);
+    void *d = pal_dir_open(path);
     if (!d) return -1;
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    for (const char *name; (name = pal_dir_next(d));) {
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
         char sub[4096];
-        snprintf(sub, sizeof sub, "%s/%s", path, e->d_name);
-        struct stat st;
-        if (lstat(sub, &st) == 0 && S_ISDIR(st.st_mode)) remove_tree(sub, 0);
+        snprintf(sub, sizeof sub, "%s/%s", path, name);
+        if (pal_stat(sub, 0, NULL) == PAL_DIR) remove_tree(sub, 0);
         else unlink(sub);
     }
-    closedir(d);
+    pal_dir_close(d);
     return keep_top ? 0 : rmdir(path);
 }
 
@@ -156,7 +152,7 @@ static void file_handle(SObj *self, Req *r) {
         uint64_t done = 0;
         while (done < size) {
             ssize_t n = pread(f->fd, (void *)(b.addr + done), size - done, (off_t)(off + done));
-            if (n < 0) rt_fatal("switch1: reading a save data file: %s", strerror(errno));
+            if (n < 0) rt_fatal("switch1: reading a save data file: %s", strerror(pal_errno()));
             if (n == 0) break;
             done += (uint64_t)n;
         }
@@ -169,7 +165,7 @@ static void file_handle(SObj *self, Req *r) {
         if (size > b.size) size = b.size;
         for (uint64_t done = 0; done < size;) {
             ssize_t n = pwrite(f->fd, (const void *)(b.addr + done), size - done, (off_t)(off + done));
-            if (n <= 0) rt_fatal("switch1: writing a save data file: %s", strerror(errno));
+            if (n <= 0) rt_fatal("switch1: writing a save data file: %s", strerror(pal_errno()));
             done += (uint64_t)n;
         }
         return;
@@ -180,9 +176,9 @@ static void file_handle(SObj *self, Req *r) {
         if (ftruncate(f->fd, (off_t)in_u64(r, 0)) != 0) r->rc = errno_rc();
         return;
     case 4: { // GetSize
-        struct stat st;
-        fstat(f->fd, &st);
-        out_u64(r, (uint64_t)st.st_size);
+        uint64_t size = 0;
+        pal_fstat(f->fd, &size);
+        out_u64(r, size);
         return;
     }
     }
@@ -226,12 +222,12 @@ static void hostfs_handle(SObj *self, Req *r) {
     }
     switch (r->cmd) {
     case 0: { // CreateFile(path, size, option)
-        int fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        int fd = pal_open(p, PAL_OPEN_CREATE_NEW, 0644);
         if (fd < 0) {
             r->rc = errno_rc();
             return;
         }
-        if (ftruncate(fd, (off_t)in_u64(r, 0)) != 0) rt_fatal("switch1: cannot size %s: %s", p, strerror(errno));
+        if (ftruncate(fd, (off_t)in_u64(r, 0)) != 0) rt_fatal("switch1: cannot size %s: %s", p, strerror(pal_errno()));
         close(fd);
         return;
     }
@@ -260,43 +256,42 @@ static void hostfs_handle(SObj *self, Req *r) {
         else if (rename(p, q) != 0) r->rc = errno_rc();
         return;
     case 7: { // GetEntryType -> 0 directory, 1 file
-        struct stat st;
-        if (stat(p, &st) != 0) r->rc = errno_rc();
-        else out_u32(r, S_ISDIR(st.st_mode) ? 0 : 1);
+        int kind = pal_stat(p, 1, NULL);
+        if (kind == PAL_NONE) r->rc = errno_rc();
+        else out_u32(r, kind == PAL_DIR ? 0 : 1);
         return;
     }
     case 8: { // OpenFile(path, mode: 1 read, 2 write, 4 append)
         uint32_t mode = in_u32(r, 0);
-        struct stat st;
-        if (stat(p, &st) != 0 || S_ISDIR(st.st_mode)) {
+        if (pal_stat(p, 1, NULL) != PAL_FILE) {
             r->rc = FS_PATH_NOT_FOUND;
             return;
         }
         HostFile *f = calloc(1, sizeof *f);
         if (!f) rt_fatal("switch1: out of memory");
-        f->fd = open(p, (mode & 6 ? O_RDWR : O_RDONLY) | O_CLOEXEC);
-        if (f->fd < 0) rt_fatal("switch1: cannot open %s: %s", p, strerror(errno));
+        f->fd = pal_open(p, mode & 6 ? PAL_OPEN_READ_WRITE : PAL_OPEN_READ, 0);
+        if (f->fd < 0) rt_fatal("switch1: cannot open %s: %s", p, strerror(pal_errno()));
         out_object(r, sobj_new("fs:IFile", file_handle, f));
         return;
     }
     case 9: { // OpenDirectory(path, filter: 1 directories, 2 files)
         uint32_t filter = in_u32(r, 0);
-        DIR *dd = opendir(p);
+        void *dd = pal_dir_open(p);
         if (!dd) {
             r->rc = errno_rc();
             return;
         }
         HostDir *d = calloc(1, sizeof *d);
         if (!d) rt_fatal("switch1: out of memory");
-        struct dirent *e;
         uint64_t cap = 0;
-        while ((e = readdir(dd))) {
-            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || strlen(e->d_name) > 0x300) continue;
+        for (const char *name; (name = pal_dir_next(dd));) {
+            if (!strcmp(name, ".") || !strcmp(name, "..") || strlen(name) > 0x300) continue;
             char sub[4096];
-            struct stat st;
-            snprintf(sub, sizeof sub, "%s/%s", p, e->d_name);
-            if (stat(sub, &st) != 0) continue;
-            int is_dir = S_ISDIR(st.st_mode);
+            uint64_t size = 0;
+            snprintf(sub, sizeof sub, "%s/%s", p, name);
+            int kind = pal_stat(sub, 1, &size);
+            if (kind == PAL_NONE) continue;
+            int is_dir = kind == PAL_DIR;
             if (!(filter & (is_dir ? 1 : 2))) continue;
             if (d->count == cap) {
                 cap = cap ? cap * 2 : 16;
@@ -305,12 +300,12 @@ static void hostfs_handle(SObj *self, Req *r) {
             }
             uint8_t *x = d->entries[d->count++];
             memset(x, 0, 0x310);
-            memcpy(x, e->d_name, strlen(e->d_name));
+            memcpy(x, name, strlen(name));
             x[0x304] = is_dir ? 0 : 1;
-            uint64_t size = is_dir ? 0 : (uint64_t)st.st_size;
+            if (is_dir) size = 0;
             memcpy(x + 0x308, &size, 8);
         }
-        closedir(dd);
+        pal_dir_close(dd);
         out_object(r, sobj_new("fs:IDirectory", dir_handle, d));
         return;
     }

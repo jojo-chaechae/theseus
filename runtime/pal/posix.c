@@ -3,6 +3,7 @@
 #include "theseus/pal.h"
 
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -66,6 +67,38 @@ uint64_t pal_now_ns(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
 }
+
+int pal_errno(void) { return errno; }
+
+int pal_open(const char *path, int how, int mode) {
+    int flags = how == PAL_OPEN_READ ? O_RDONLY : how == PAL_OPEN_READ_WRITE ? O_RDWR : O_RDWR | O_CREAT | O_EXCL;
+    return open(path, flags | O_CLOEXEC, mode);
+}
+
+static int kind_of(mode_t m) { return S_ISREG(m) ? PAL_FILE : S_ISDIR(m) ? PAL_DIR : PAL_OTHER; }
+
+int pal_stat(const char *path, int follow, uint64_t *size) {
+    struct stat st;
+    if ((follow ? stat(path, &st) : lstat(path, &st)) != 0) return PAL_NONE;
+    if (size) *size = (uint64_t)st.st_size;
+    return kind_of(st.st_mode);
+}
+
+int pal_fstat(int fd, uint64_t *size) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return PAL_NONE;
+    if (size) *size = (uint64_t)st.st_size;
+    return kind_of(st.st_mode);
+}
+
+void *pal_dir_open(const char *path) { return opendir(path); }
+
+const char *pal_dir_next(void *dir) {
+    struct dirent *e = readdir(dir);
+    return e ? e->d_name : NULL;
+}
+
+void pal_dir_close(void *dir) { closedir(dir); }
 
 uint64_t pal_realtime_ns(void) {
     struct timespec ts;
