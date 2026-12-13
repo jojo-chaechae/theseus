@@ -358,7 +358,59 @@ void pal_on_user_signal(void (*handler)(int)) {
 }
 
 // The ELF loader binds the payload to libkernel and the C library only; there is nothing else to
-// load codecs from.
+// load libraries from. A build with FFmpeg (tools/ps4-ffmpeg.sh) has its VP9 decoder linked in:
+// opening libavcodec or libavutil gives a table of the functions the runtime looks up in them.
+#ifdef THESEUS_PS4_FFMPEG
+// Declared without their types: only their addresses are taken.
+void avcodec_find_decoder(void), avcodec_alloc_context3(void), avcodec_open2(void), av_packet_alloc(void),
+    av_new_packet(void), av_packet_free(void), avcodec_send_packet(void), avcodec_receive_frame(void),
+    av_frame_alloc(void), av_frame_free(void), av_log_set_level(void);
+
+typedef struct {
+    const char *name;
+    void (*fn)(void);
+} Linked;
+
+static const Linked avcodec_fns[] = {
+    {"avcodec_find_decoder", avcodec_find_decoder},
+    {"avcodec_alloc_context3", avcodec_alloc_context3},
+    {"avcodec_open2", avcodec_open2},
+    {"av_packet_alloc", av_packet_alloc},
+    {"av_new_packet", av_new_packet},
+    {"av_packet_free", av_packet_free},
+    {"avcodec_send_packet", avcodec_send_packet},
+    {"avcodec_receive_frame", avcodec_receive_frame},
+    {NULL, NULL},
+};
+static const Linked avutil_fns[] = {
+    {"av_frame_alloc", av_frame_alloc},
+    {"av_frame_free", av_frame_free},
+    {"av_log_set_level", av_log_set_level},
+    {NULL, NULL},
+};
+
+static int same(const char *a, const char *b) {
+    while (*a && *a == *b) a++, b++;
+    return *a == *b;
+}
+
+static int starts(const char *s, const char *prefix) {
+    while (*prefix && *s == *prefix) s++, prefix++;
+    return !*prefix;
+}
+
+void *pal_dlopen(const char *name) {
+    if (starts(name, "libavcodec.so.")) return (void *)avcodec_fns;
+    if (starts(name, "libavutil.so.")) return (void *)avutil_fns;
+    return NULL;
+}
+
+void *pal_dlsym(void *lib, const char *symbol) {
+    for (const Linked *l = lib; l && l->name; l++)
+        if (same(l->name, symbol)) return (void *)l->fn;
+    return NULL;
+}
+#else
 void *pal_dlopen(const char *name) {
     (void)name;
     return NULL;
@@ -368,6 +420,10 @@ void *pal_dlsym(void *lib, const char *symbol) {
     (void)lib, (void)symbol;
     return NULL;
 }
+#endif
+
+// The OpenOrbis headers are musl's, whose errno is this; the console's is libkernel's __error.
+int *__errno_location(void) { return __error(); }
 
 uint64_t pal_realtime_ns(void) {
     struct fb_timespec ts;

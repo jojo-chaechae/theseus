@@ -423,8 +423,9 @@ AnyPS5's `TechnicalDebt.md`.
 - Host threads that run guest code get 2 MiB stacks in a PS4 app, 8 MiB in a payload and
   64 MiB on Linux. Deep guest recursion can overflow sooner on the console
   ([orbis.c](../../runtime/pal/orbis.c)). [portability]
-- Shared libraries are not loaded on `ps4` (`pal_dlopen` fails), so Opus audio is silent and
-  movies stay blank there; write watches are Linux-only, so elsewhere every texture check hashes
+- Shared libraries are not loaded on `ps4`: `pal_dlopen` finds only the VP9 decoder linked in
+  with THESEUS_PS4_FFMPEG, so Opus audio is silent there, and so are movies in builds without
+  it. Write watches are Linux-only, so elsewhere every texture check hashes
   ([orbis.c](../../runtime/pal/orbis.c),
   [write_watch.c](../../packs/source/switch1/runtime/write_watch.c)). [portability]
 - Without the desktop `host` feature, [portable.rs](../../packs/source/switch1/rt/src/portable.rs)

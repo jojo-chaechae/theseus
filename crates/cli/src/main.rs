@@ -43,6 +43,8 @@ environment:
   THESEUS_RUNTIME   runtime source folder (default: the repository's runtime/)
   THESEUS_RTLIB     the runtime's Rust half, libtheseus_rt.a or a platform pack's
                     (libtheseus_switch1_rt.a; default: next to this executable)
+  THESEUS_PS4_FFMPEG  a VP9-only FFmpeg built for the console (tools/ps4-ffmpeg.sh), linked into
+                    ps4 builds for Switch movies; without it they stay blank
 ";
 
 fn main() -> ExitCode {
@@ -274,6 +276,19 @@ fn openorbis() -> Result<PathBuf, String> {
         return Err(format!("OO_PS4_TOOLCHAIN={}: no lib/libkernel.so there", p.display()));
     }
     Ok(p)
+}
+
+/// The console's FFmpeg (THESEUS_PS4_FFMPEG, made by tools/ps4-ffmpeg.sh): its install folder.
+fn ps4_ffmpeg() -> Result<Option<PathBuf>, String> {
+    let Some(p) = std::env::var_os("THESEUS_PS4_FFMPEG").map(PathBuf::from) else {
+        return Ok(None);
+    };
+    for f in ["include/libavcodec/avcodec.h", "lib/libavcodec.a", "lib/libavutil.a"] {
+        if !p.join(f).is_file() {
+            return Err(format!("THESEUS_PS4_FFMPEG={}: no {f} there (tools/ps4-ffmpeg.sh)", p.display()));
+        }
+    }
+    Ok(Some(p))
 }
 
 /// The compiler with the flags every compile of a build shares.
@@ -732,6 +747,10 @@ fn build(args: &[String]) -> Result<(), String> {
     if t.is_ps4() {
         cmd.arg(rt.join("pal/orbis_media.c"));
     }
+    let ffmpeg = if t.is_ps4() { ps4_ffmpeg()? } else { None };
+    if let Some(dir) = &ffmpeg {
+        cmd.arg("-DTHESEUS_PS4_FFMPEG").arg("-I").arg(dir.join("include"));
+    }
     cmd.args(c_sources(&plat)?);
     let settings = work.join("game_settings.c");
     let text = game.as_ref().map_or_else(gamepack::no_settings_c, |g| g.settings_c());
@@ -740,6 +759,9 @@ fn build(args: &[String]) -> Result<(), String> {
     if let Some(g) = &game {
         // A game pack's C sees its source platform pack's runtime headers.
         cmd.arg("-I").arg(&plat).args(g.sources()?);
+    }
+    if let Some(dir) = &ffmpeg {
+        cmd.arg(dir.join("lib/libavcodec.a")).arg(dir.join("lib/libavutil.a"));
     }
     let (lib, libs) = rtlib(pack, t)?;
     cmd.arg(lib).args(libs);

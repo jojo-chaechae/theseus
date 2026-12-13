@@ -736,6 +736,7 @@ static int ffmpeg_open(void) {
     ff.pkt = ff.packet_alloc();
     ff.frame = ff.frame_alloc();
     ff.ok = ff.pkt && ff.frame;
+    if (ff.ok) rt_log("switch1: video: decoding VP9 with %s\n", LIBAVCODEC_IDENT);
     return ff.ok;
 }
 

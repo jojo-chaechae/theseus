@@ -186,6 +186,18 @@ stream ran short in about half of all blocks, and the audio sounded choppy and s
 them, no block ran short. The renderer kept up in both builds: 200 frames a second at 0.04 ms
 each. A pad test registered each button separately.
 
+## Movies
+
+Switch movies are VP9, which [video.c](../../packs/source/switch1/runtime/video.c) decodes with
+libavcodec. On the console there is nothing to load it from, so it is linked in:
+[ps4-ffmpeg.sh](../../tools/ps4-ffmpeg.sh) builds FFmpeg's VP9 decoder and parser as static
+libraries with the OpenOrbis toolchain and nasm, and `theseus build --target ps4` or `ps4-pkg`
+links them when `THESEUS_PS4_FFMPEG` names their install folder. `pal_dlopen` then returns a
+table of the functions video.c looks up. The FFmpeg version is the one the PC's libavcodec
+headers are from (9.1, libavcodec 63), so video.c is the same on both. The reference game opened
+the decoder on the console. Its movie frames reach the screen through shader draws, which are
+still skipped, so they are not seen yet.
+
 ## Frame rate
 
 The log reports frames per second and the time spent reading and showing each frame. The

@@ -4,6 +4,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `ps4`: Switch movies are decoded on the console. `tools/ps4-ffmpeg.sh` builds FFmpeg's VP9
+  decoder for it, and a build with `THESEUS_PS4_FFMPEG` set links it in. The reference game
+  opened the decoder; its movies are not visible until shader draws are.
+
 - `switch1`: block-linear frames are read in memory order, a GOB at a time, into a buffer kept
   between frames. On the PS4 a 1080p frame took 18.4 ms to read and now takes 5.7 ms. The
   reference game went from 13.9 to 25.1 frames per second.

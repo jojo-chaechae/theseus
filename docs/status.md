@@ -172,4 +172,5 @@ frames because shader draws are missing. Shaders are compiled on the PC for the 
 GPU and looked up there by hash ([dev/ps4.md](dev/ps4.md#shaders)); no draw uses them yet. The
 game's audio plays without underruns once its interpreted code is lifted
 ([dev/ps4.md](dev/ps4.md#audio)). It runs at 25 frames per second, limited by CPU work on the
-render path ([dev/ps4.md](dev/ps4.md#frame-rate)).
+render path ([dev/ps4.md](dev/ps4.md#frame-rate)). Its VP9 movies are decoded with FFmpeg linked
+into the build ([dev/ps4.md](dev/ps4.md#movies)) but are not seen until draws are.
