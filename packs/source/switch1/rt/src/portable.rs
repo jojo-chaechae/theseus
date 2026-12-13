@@ -124,18 +124,28 @@ pub extern "C" fn switch1_display_refresh_mhz() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn switch1_display_poll() {}
 
-/// No controller: nothing pressed, sticks centered.
+/// Player one. The device button order matches the low sixteen Npad bits.
 ///
 /// # Safety
 /// `sticks` points to four writable i32.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn switch1_input(sticks: *mut i32) -> u64 {
-    // SAFETY: the caller's four i32.
-    unsafe { std::ptr::write_bytes(sticks, 0, 4) };
-    0
+    let mut axes = [0i32; 4];
+    // SAFETY: the device writes exactly four axes.
+    let buttons = unsafe { pal_pad_read(axes.as_mut_ptr()) };
+    for [x, y] in axes.as_chunks_mut::<2>().0 {
+        if (*x as f64).hypot(*y as f64) < 0.12 * 32767. {
+            *x = 0;
+            *y = 0;
+        }
+    }
+    // SAFETY: the caller supplies four writable i32.
+    unsafe { sticks.copy_from_nonoverlapping(axes.as_ptr(), 4) };
+    u64::from(buttons)
 }
 
 unsafe extern "C" {
+    fn pal_pad_read(axes: *mut i32) -> u32;
     fn pal_video_present(pixels: *const u8, width: u32, height: u32, pitch: u32) -> i32;
     fn pal_media_available() -> i32;
 }

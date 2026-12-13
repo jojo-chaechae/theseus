@@ -63,3 +63,84 @@ int pal_video_present(const uint8_t *rgba, uint32_t width, uint32_t height, uint
 int pal_media_available(void) { return 0; }
 int pal_video_present(const uint8_t *rgba, uint32_t width, uint32_t height, uint32_t pitch) { return 0; }
 #endif
+
+#ifdef THESEUS_PAL_ORBIS_APP
+#include <orbis/Pad.h>
+#include <orbis/UserService.h>
+
+static int user_once, user_id = -1;
+static void initial_user(void) {
+    int rc = sceUserServiceInitialize(NULL);
+    if (rc >= 0 || (uint32_t)rc == ORBIS_USER_SERVICE_ERROR_ALREADY_INITIALIZED)
+        rc = sceUserServiceGetInitialUser(&user_id);
+    if (rc < 0) {
+        user_id = -1;
+        rt_log("media: no initial user (%#x)\n", (unsigned)rc);
+    }
+}
+
+static int axis(uint8_t v) {
+    int d = v - 128;
+    return d * 32767 / (d < 0 ? 128 : 127);
+}
+
+uint32_t pal_pad_read(int32_t axes[4]) {
+    static int handle = -1, connected = -1;
+    static uint64_t retry;
+    memset(axes, 0, 4 * sizeof(*axes));
+    if (handle < 0) {
+        if (pal_now_ns() < retry) return 0;
+        rt_once(&user_once, initial_user);
+        if (user_id < 0) return 0;
+        static int initialized;
+        if (!initialized) {
+            int rc = scePadInit();
+            if (rc < 0) {
+                rt_log("pad: init failed (%#x)\n", (unsigned)rc);
+                retry = pal_now_ns() + 5000000000ull;
+                return 0;
+            }
+            initialized = 1;
+        }
+        handle = scePadOpen(user_id, ORBIS_PAD_PORT_TYPE_STANDARD, 0, NULL);
+        if (handle < 0) {
+            rt_log("pad: open failed (%#x)\n", (unsigned)handle);
+            retry = pal_now_ns() + 5000000000ull;
+            return 0;
+        }
+    }
+    OrbisPadData data = {0};
+    int rc = scePadReadState(handle, &data);
+    if (rc < 0 && (uint32_t)rc != ORBIS_PAD_ERROR_DEVICE_NOT_CONNECTED) {
+        rt_log("pad: read failed (%#x), reopening\n", (unsigned)rc);
+        scePadClose(handle);
+        handle = -1;
+        retry = pal_now_ns() + 1000000000ull;
+        return 0;
+    }
+    int active = rc >= 0 && data.connected;
+    if (active != connected) {
+        connected = active;
+        rt_log("pad: %s\n", active ? "connected" : "disconnected");
+    }
+    if (!active) return 0;
+    axes[0] = axis(data.leftStick.x);
+    axes[1] = -axis(data.leftStick.y);
+    axes[2] = axis(data.rightStick.x);
+    axes[3] = -axis(data.rightStick.y);
+    static const uint32_t bits[] = {
+        ORBIS_PAD_BUTTON_CIRCLE, ORBIS_PAD_BUTTON_CROSS, ORBIS_PAD_BUTTON_TRIANGLE, ORBIS_PAD_BUTTON_SQUARE,
+        ORBIS_PAD_BUTTON_L3, ORBIS_PAD_BUTTON_R3, ORBIS_PAD_BUTTON_L1, ORBIS_PAD_BUTTON_R1,
+        ORBIS_PAD_BUTTON_L2, ORBIS_PAD_BUTTON_R2, ORBIS_PAD_BUTTON_OPTIONS, ORBIS_PAD_BUTTON_TOUCH_PAD,
+        ORBIS_PAD_BUTTON_LEFT, ORBIS_PAD_BUTTON_UP, ORBIS_PAD_BUTTON_RIGHT, ORBIS_PAD_BUTTON_DOWN
+    };
+    uint32_t result = 0;
+    for (unsigned i = 0; i < 16; i++) if (data.buttons & bits[i]) result |= 1u << i;
+    return result;
+}
+#else
+uint32_t pal_pad_read(int32_t axes[4]) {
+    memset(axes, 0, 4 * sizeof(*axes));
+    return 0;
+}
+#endif

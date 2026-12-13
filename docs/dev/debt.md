@@ -424,8 +424,8 @@ AnyPS5's `TechnicalDebt.md`.
   skips shader draws, depth, compute, unsupported clears and format-converting blits. Its CPU
   copies handle matching four-byte RGBA and BGRA surfaces. Linear filtering interpolates stored
   bytes, without sRGB conversion. Installed PS4 apps can present guest memory, but titles that
-  rely on shader draws can display a blank frame. Loader payloads stay headless. Neither path
-  has controller input or audio output yet. [graphics] [portability]
+  rely on shader draws can display a blank frame. Loader payloads stay headless. Installed apps read one pad, with no motion or
+  rumble support. Neither path has audio output yet. [graphics] [portability]
 - [ps4-pkg.py](../../tools/ps4-pkg.py) depends on nexHEN's package installer service (port
   12800) and on undocumented system calls in [ctl.c](../../tools/ps4/ctl.c) (the module handle
   scan, `sceSysmoduleLoadModuleInternal`, opening `psgm:play` through ShellUIUtil); it waits a

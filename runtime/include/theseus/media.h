@@ -5,3 +5,8 @@
 // One display thread. Rows of RGBA8, with pitch in bytes. Returns 0 for headless hosts.
 int pal_media_available(void);
 int pal_video_present(const uint8_t *rgba, uint32_t width, uint32_t height, uint32_t pitch);
+
+// Read from a single sampling thread. Bits 0..15 in order: east, south, north, west,
+// stick clicks L/R, shoulders L/R, triggers L/R, start, back, left, up, right, down.
+// Axes LX, LY, RX, RY are signed, up positive, with full deflection at +/-32767.
+uint32_t pal_pad_read(int32_t axes[4]);

@@ -606,6 +606,8 @@ fn ps4_link_args(cmd: &mut Command, t: Target, work: &Path, image: &Path) -> Res
             "-lSceNet",
             "-lSceSystemService",
             "-lSceVideoOut",
+            "-lScePad",
+            "-lSceUserService",
         ]);
     }
     cmd.arg(tc.join("lib/libclang_rt.builtins-x86_64.a"));

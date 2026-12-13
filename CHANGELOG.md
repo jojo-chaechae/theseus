@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `ps4-pkg`: use the initial user's controller for player one, including both sticks, the d-pad,
+  shoulders, triggers, Options and touchpad click.
+
 - `ps4-pkg`: present guest framebuffers through VideoOut. The CPU renderer handles RGBA8 and
   BGRA8 color clears and matching-format blits. Shader draws remain unsupported.
 

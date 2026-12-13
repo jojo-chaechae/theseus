@@ -151,6 +151,17 @@ display and submits a vsynced flip. A 640×360 test pattern submitted 180 flips 
 normally on the console. Flip confirmation checks scanout, not the contents of the image.
 The periodic RGB sample in the log helps distinguish a uniform image from rendered content.
 
+The installed reference game confirmed the first 1280×720 flip. Samples through frame 1,440
+were uniform. Its shader draws are skipped, so the game image remains missing.
+
+## Controller
+
+The HID sampler reads the initial user's standard pad with `scePadReadState`. The console test
+returned a connected pad at rest with both sticks centered. Match buttons by position. Circle
+is A, Cross B, Triangle X, Square Y, Options Plus and touchpad click Minus. The d-pad, stick
+clicks, shoulders and digital triggers map directly. Both sticks use a radial 12% dead zone.
+Disconnected pads return neutral samples. Loader payloads do not open a pad.
+
 ## Write watch
 
 - No `userfaultfd` (FreeBSD). `mprotect` read-only plus a SIGSEGV handler that unprotects and
