@@ -21,11 +21,20 @@ cargo clippy --release --quiet -p theseus-switch1-rt --no-default-features -- -D
 step "unit tests"
 cargo test --release --quiet
 
+step "PS4 application heap"
+# Keep the PAL libc replacements local to the test object.
+mkdir -p target/ps4-tools
+clang -O2 -ffreestanding -ffunction-sections -Iruntime/include -c tools/ps4/test_heap.c -o target/ps4-tools/test-heap.o
+llvm-objcopy --keep-global-symbol=main target/ps4-tools/test-heap.o
+clang -Wl,--gc-sections target/ps4-tools/test-heap.o -o target/ps4-tools/test-heap
+target/ps4-tools/test-heap
+
 step "PS4 runner tests"
 python3 -B tools/test_ps4_data.py
 
 step "NVN adapter tests"
 packs/source/switch1/tests/nvn.sh
+packs/source/switch1/tests/nvdrv-tls.sh
 
 if [[ "${1:-}" != "--quick" ]]; then
     step "differential tests (qemu-aarch64)"

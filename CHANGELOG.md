@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `ps4-pkg`: use 2 MiB host stacks for guest threads and direct memory for the runtime heap.
+  The Switch graphics driver now allocates its 64 KiB ioctl buffer only during the call.
+
 - `ps4-pkg`: the runner uploads Switch runtime data from the build's work directory. A package
   and a payload with the same base name share data and saves on the console.
 

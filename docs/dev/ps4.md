@@ -121,7 +121,21 @@ memory, of which 96 MiB maps, and 755 MiB of flexible memory.
 - A fixed mapping at an address that is 4 KiB but not 16 KiB aligned fails (EINVAL). Horizon maps
   in 4 KiB pages, so the `switch1` runtime counts the guest pages each host page backs and maps a
   host page while it backs any; `THESEUS_HOST_PAGE=16384` does the same on Linux, to try it there.
-- A guest thread's host stack is 8 MiB here, not 64 MiB: about 20 threads at 64 MiB do not fit.
+- Guest threads use 8 MiB host stacks in a loader payload and 2 MiB in an installed application.
+  With 8 MiB stacks the installed reference build failed to create a guest thread before frame 1.
+  With 2 MiB stacks it reached the controller sampling thread, where creation failed with
+  `EAGAIN` even with 130 MiB of flexible memory free.
+- Static TLS also limits thread creation. A test application with 66,592 bytes of TLS reached
+  24 simultaneous 2 MiB threads with 117 MiB of flexible memory left. Without the TLS buffer
+  the test reached 64. Moving the driver ioctl's 64 KiB scratch buffer onto the calling stack
+  reduced the reference application's TLS to 1,056 bytes and let it reach frame 1.
+- The application heap first tries direct memory for its 1 MiB chunks and individual large
+  blocks. It falls back to flexible memory if allocation or mapping fails. Large blocks keep
+  their physical offset in the header so freeing one can unmap it and release the exact run.
+  With a flexible-only heap the reference build failed a 6 MiB allocation after frame 1.
+  With the direct heap, `tools/ps4-pkg.py <name>.pkg --timeout 100` reported frame 5,400 at
+  1920×1080 before the reader timed out (124). These are guest submissions, with no rendering.
+  The timeout ends the log reader and does not request application shutdown.
 - `shm_open` refuses `O_CLOEXEC` (EINVAL).
 - Address space counts against the budget even when reserved `PROT_NONE`: 1 GiB maps, 2 GiB does
   not (ENOMEM), anonymous or fixed. The `switch1` runtime cannot reserve its whole 39-bit layout.

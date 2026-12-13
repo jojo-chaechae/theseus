@@ -111,7 +111,13 @@ size_t pal_page_size(void) {
     return page;
 }
 
+// An application's stacks share 440 MiB of flexible memory with its image and shared mappings.
+// At 8 MiB per guest thread pthread_create fails before the first frame.
+#ifdef THESEUS_PAL_ORBIS_APP
+size_t pal_thread_stack_size(void) { return 2u << 20; }
+#else
 size_t pal_thread_stack_size(void) { return 8u << 20; }
+#endif
 
 #ifdef THESEUS_PAL_ORBIS_APP
 // Direct memory, in 16 KiB pages kept on a free stack and taken from the system in 64 MiB pieces
@@ -128,6 +134,7 @@ enum {
 
 uint64_t sceKernelGetDirectMemorySize(void);
 int sceKernelAllocateDirectMemory(int64_t start, int64_t end, uint64_t len, uint64_t align, int type, int64_t *phys);
+int sceKernelReleaseDirectMemory(int64_t phys, uint64_t len);
 int sceKernelMapDirectMemory(void **addr, uint64_t len, int prot, int flags, int64_t phys, uint64_t align);
 int sceKernelDebugOutText(int channel, const char *text);
 
@@ -486,6 +493,37 @@ static void heap_lock(void) {
 }
 static void heap_unlock(void) { __atomic_store_n(&heap.lock, 0, __ATOMIC_RELEASE); }
 
+// Heap mappings have independent lifetimes. Allocate exact runs outside the guest
+// page pool so even a large block can be returned to the system in one call.
+// Direct offsets are page aligned. Bias by one page so physical address zero
+// is distinct from flexible memory and the low byte still holds the block kind.
+#ifdef THESEUS_PAL_ORBIS_APP
+static void heap_release(int64_t phys, uint64_t len) {
+    if (sceKernelReleaseDirectMemory(phys, len)) {
+        static const char msg[] = "theseus: cannot release direct heap memory\n";
+        write(2, msg, sizeof msg - 1);
+        pal_exit(70);
+    }
+}
+#endif
+
+static void *heap_map(uint64_t len, uint64_t *offset) {
+#ifdef THESEUS_PAL_ORBIS_APP
+    int64_t phys;
+    if (!sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), len, DM_PAGE, DM_WB_ONION, &phys)) {
+        void *at = NULL;
+        if (!sceKernelMapDirectMemory(&at, len, DM_PROT_CPU_RW, 0, phys, DM_PAGE)) {
+            if (offset) *offset = (uint64_t)phys + DM_PAGE;
+            return at;
+        }
+        heap_release(phys, len);
+    }
+#endif
+    if (offset) *offset = 0;
+    void *p = mmap(NULL, len, FB_PROT_READ | FB_PROT_WRITE, FB_MAP_PRIVATE | FB_MAP_ANON, -1, 0);
+    return p == (void *)-1 ? NULL : p;
+}
+
 void *malloc(uint64_t n) {
     uint64_t need = n + sizeof(HeapHdr);
     if (need < n) return NULL;
@@ -493,9 +531,10 @@ void *malloc(uint64_t n) {
     if (need > (uint64_t)HEAP_MIN << (HEAP_CLASSES - 1)) {
         uint64_t page = pal_page_size(), len = (need + page - 1) & ~(page - 1);
         if (len < need) return NULL;
-        h = mmap(NULL, len, FB_PROT_READ | FB_PROT_WRITE, FB_MAP_PRIVATE | FB_MAP_ANON, -1, 0);
-        if (h == (void *)-1) return NULL;
-        *h = (HeapHdr){len - sizeof(HeapHdr), HEAP_LARGE};
+        uint64_t offset;
+        h = heap_map(len, &offset);
+        if (!h) return NULL;
+        *h = (HeapHdr){len - sizeof(HeapHdr), offset | HEAP_LARGE};
         return h + 1;
     }
     unsigned c = 0;
@@ -506,8 +545,8 @@ void *malloc(uint64_t n) {
         heap.free[c] = *(void **)h;
     } else {
         if ((uint64_t)(heap.end - heap.bump) < size) { // the rest of the old chunk is dropped
-            char *p = mmap(NULL, HEAP_CHUNK, FB_PROT_READ | FB_PROT_WRITE, FB_MAP_PRIVATE | FB_MAP_ANON, -1, 0);
-            if (p == (void *)-1) {
+            char *p = heap_map(HEAP_CHUNK, NULL);
+            if (!p) {
                 heap_unlock();
                 return NULL;
             }
@@ -529,8 +568,21 @@ static HeapHdr *heap_outer(void *p) {
 void free(void *p) {
     if (!p) return;
     HeapHdr *h = heap_outer(p);
-    if (h->kind == HEAP_LARGE) {
-        munmap(h, h->size + sizeof(HeapHdr));
+    if ((h->kind & 0xff) == HEAP_LARGE) {
+        uint64_t len = h->size + sizeof(HeapHdr);
+#ifdef THESEUS_PAL_ORBIS_APP
+        uint64_t offset = h->kind & ~0xffull;
+        if (offset) {
+            if (munmap(h, len)) {
+                static const char msg[] = "theseus: cannot unmap direct heap memory\n";
+                write(2, msg, sizeof msg - 1);
+                pal_exit(70);
+            }
+            heap_release((int64_t)(offset - DM_PAGE), len);
+            return;
+        }
+#endif
+        munmap(h, len);
         return;
     }
     heap_lock();

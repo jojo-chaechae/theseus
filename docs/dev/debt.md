@@ -399,12 +399,12 @@ AnyPS5's `TechnicalDebt.md`.
 - `switch1` on `ps4` has about 1.47 GB in an ELF-loader process. There,
   the reference game presents its first frame and then fails to map physical memory (it maps
   about 1.5 GB in its first 40 s on Linux). `--target ps4-pkg` builds an installed application
-  with 4.4 GiB of direct memory. With 8 MiB stacks the reference game runs out of resources
-  creating a host thread before its first frame
+  with 4.4 GiB of direct memory
   ([dev/ps4.md](ps4.md)). [portability]
 - `ps4-pkg`: guest memory comes from direct memory in 16 KiB pages that are never given back to
-  the system, only reused; shared memory, host stacks and the heap still take flexible memory
-  (440 MiB). Only the runtime's own writes to stdout and stderr reach the log connection, not the
+  the system, only reused. The heap competes for direct memory and falls back to the
+  440 MiB flexible pool shared with host stacks and shared memory. Only the runtime's own
+  writes to stdout and stderr reach the log connection, not the
   C library's. The program waits for that connection before it starts, and its title ID is a
   hash of its name, which can collide ([orbis.c](../../runtime/pal/orbis.c),
   [main.rs](../../crates/cli/src/main.rs)). [portability]
@@ -413,8 +413,8 @@ AnyPS5's `TechnicalDebt.md`.
   [ps4-run.py](../../tools/ps4-run.py) or [ps4-pkg.py](../../tools/ps4-pkg.py) (without the
   `.pkg` suffix). Both skip files by size alone, so a same-size change can go unnoticed
   ([ps4_data.py](../../tools/ps4_data.py)). [builder]
-- Host threads that run guest code get 8 MiB stacks on `ps4` (64 MiB on Linux), as reserved
-  address space counts against its memory; deep guest recursion overflows sooner there
+- Host threads that run guest code get 2 MiB stacks in a PS4 app, 8 MiB in a payload and
+  64 MiB on Linux. Deep guest recursion can overflow sooner on the console
   ([orbis.c](../../runtime/pal/orbis.c)). [portability]
 - Shared libraries are not loaded on `ps4` (`pal_dlopen` fails), so Opus audio is silent and
   movies stay blank there; write watches are Linux-only, so elsewhere every texture check hashes

@@ -900,7 +900,9 @@ static uint32_t ioctl(int fd, uint32_t code, Buf in, Buf out, Buf in2, Buf out2)
     int dev = fd > 0 && fd < MAX_FDS ? fds[fd] : 0;
     if (!dev) return NV_BAD_VALUE;
     uint32_t size = (code >> 16) & 0x3fff, nr = code & 0xff, group = (code >> 8) & 0xff;
-    static _Thread_local uint8_t arg[0x10000];
+    // Only the calling thread needs scratch space, and only for this ioctl. A static TLS
+    // buffer charges every host thread for 64 KiB even if it never calls the driver.
+    uint8_t arg[0x10000];
     uint64_t in_size = code >> 30 & 1 ? (in.size > size ? in.size : size) : size;
     if (in_size > sizeof arg) rt_fatal("switch1: nvdrv: ioctl %#x argument of %llu bytes", code, (unsigned long long)in_size);
     memset(arg, 0, in_size > out.size ? in_size : out.size < sizeof arg ? out.size : sizeof arg);

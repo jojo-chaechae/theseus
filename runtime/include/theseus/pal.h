@@ -2,7 +2,7 @@
 // host OS. One implementation per host OS family in runtime/pal/; the builder compiles the one for
 // the target and defines its THESEUS_PAL_<NAME> macro:
 //   posix  Linux (and later macOS, Android)
-//   orbis  PS4, as a payload of the console's ELF loader
+//   orbis  PS4, as an ELF-loader payload or an installed application
 //
 // Outside the PAL, runtime C uses only what means the same on every host: the C library's string,
 // memory, formatting and environment functions, setjmp, POSIX threads (not pthread_once, whose
@@ -27,7 +27,7 @@ int pal_map_fixed(uint64_t addr, uint64_t size);
 
 // The host stack size for threads that run guest code (guest calls are host calls, so guest
 // recursion runs on it): large where address space costs nothing until touched (64 MiB on Linux),
-// smaller where reserving it counts against the process's memory (8 MiB on the PS4).
+// smaller where reserving it counts against the process's memory.
 size_t pal_thread_stack_size(void);
 
 // Maps size bytes read-write and zero-filled anywhere; NULL when it cannot.
