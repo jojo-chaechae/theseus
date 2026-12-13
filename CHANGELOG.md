@@ -4,6 +4,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `ps4-pkg`: the log reports the frame rate and the time spent reading and showing each
+  frame, each audio stream's underruns every 10 seconds, and the first controller button
+  changes. The audio renderer logs its frame rate and cost.
+
 - `ps4`: guest fused multiply-adds call an exact `fmaf` in the program instead of the console
   C library's, across a module boundary. The CPU has no FMA instruction.
 

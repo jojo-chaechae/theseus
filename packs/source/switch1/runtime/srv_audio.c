@@ -631,14 +631,27 @@ static void render_frame(Renderer *r) {
 
 static void *render_thread(void *arg) {
     Renderer *r = arg;
+    // Every ten seconds: frames rendered and the time they took, to tell a slow mix from a
+    // starved thread when the sink runs dry.
+    uint64_t report = pal_now_ns() + 10000000000ull, spent = 0;
+    uint32_t made = 0;
     for (;;) {
         pthread_mutex_lock(&r->lock);
         int go = r->started && (!r->sink || sink_queued(r->sink) < QUEUE_FRAMES * r->sample_count);
         if (go) {
+            uint64_t t = pal_now_ns();
             render_frame(r);
+            spent += pal_now_ns() - t;
+            made++;
             r->frames++;
         }
         pthread_mutex_unlock(&r->lock);
+        if (pal_now_ns() >= report) {
+            rt_log("[audio] rendered %u frames of %u samples in 10 s, %.2f ms each\n", made, r->sample_count,
+                   made ? spent / 1e6 / made : 0.);
+            report = pal_now_ns() + 10000000000ull;
+            spent = made = 0;
+        }
         if (go) {
             pthread_mutex_lock(&klock);
             event_signal(r->event);

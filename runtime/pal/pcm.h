@@ -7,6 +7,7 @@ enum { PCM_RATE = 48000, PCM_CAPACITY = 16384, PCM_BLOCK = 256 };
 typedef struct Pcm {
     struct Pcm *next;
     uint32_t rate, channels, head, count, phase;
+    uint32_t short_blocks, low; // the device thread's underrun count, for its log
     int32_t stereo[PCM_CAPACITY][2];
 } Pcm;
 

@@ -168,14 +168,32 @@ pub(crate) fn present(width: u32, height: u32, read: impl FnOnce(&mut Vec<u8>)) 
         }
         return;
     }
+    // Since the last report: when it was, and the time spent reading frames and handing them on.
+    static STATS: std::sync::Mutex<Option<(std::time::Instant, f64, f64)>> = std::sync::Mutex::new(None);
+    let t0 = std::time::Instant::now();
     let mut pixels = PIXELS.lock().unwrap_or_else(|e| e.into_inner());
     read(&mut pixels);
-    if n == 1 || n.is_multiple_of(120) {
-        let varied = pixels.as_chunks::<4>().0.iter().step_by(97).any(|p| p[..3] != pixels[..3]);
-        eprintln!("theseus: switch1: frame {n} ({width}x{height}), sampled RGB varies: {varied}");
-    }
+    let t1 = std::time::Instant::now();
     // SAFETY: tightly packed RGBA8, valid until the synchronous copy returns.
     unsafe { pal_video_present(pixels.as_ptr(), width, height, width * 4) };
+    let t2 = std::time::Instant::now();
+    let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let (since, reading, showing) = stats.get_or_insert((t0, 0., 0.));
+    *reading += (t1 - t0).as_secs_f64();
+    *showing += (t2 - t1).as_secs_f64();
+    if n == 1 || n.is_multiple_of(120) {
+        let varied = pixels.as_chunks::<4>().0.iter().step_by(97).any(|p| p[..3] != pixels[..3]);
+        let secs = (t2 - *since).as_secs_f64();
+        let frames = if n == 1 { 1. } else { 120. };
+        eprintln!(
+            "theseus: switch1: frame {n} ({width}x{height}), sampled RGB varies: {varied}; {:.1} frames/s, \
+             {:.1} ms reading and {:.1} ms showing each",
+            frames / secs.max(1e-3),
+            *reading * 1e3 / frames,
+            *showing * 1e3 / frames
+        );
+        *stats = Some((t2, 0., 0.));
+    }
 }
 
 fn available() -> bool {

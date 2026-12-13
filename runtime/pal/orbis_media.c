@@ -139,6 +139,13 @@ uint32_t pal_pad_read(int32_t axes[4]) {
     };
     uint32_t result = 0;
     for (unsigned i = 0; i < 16; i++) if (data.buttons & bits[i]) result |= 1u << i;
+    // The first changes, to tell a pad that is not read from buttons the title ignores.
+    static uint32_t last, changes;
+    if (result != last && changes < 32) {
+        changes++;
+        rt_log("pad: buttons %#06x (pad %#010x)\n", result, data.buttons);
+    }
+    last = result;
     return result;
 }
 #else
@@ -162,9 +169,29 @@ static void *play(void *unused) {
     (void)unused;
     int16_t samples[PCM_BLOCK * 2];
     int heard = 0;
+    // Every ten seconds, per stream: blocks it ran short in (its source fell behind), and its
+    // fewest queued frames.
+    uint32_t blocks = 0;
+    uint64_t report = pal_now_ns() + 10000000000ull;
     for (;;) {
         pthread_mutex_lock(&audio_lock);
+        for (Pcm *s = streams; s; s = s->next) {
+            uint32_t need = (uint32_t)(((uint64_t)PCM_BLOCK * s->rate + s->phase) / PCM_RATE) + 1;
+            if (s->count < s->low) s->low = s->count;
+            if (s->count < need) s->short_blocks++;
+        }
         pcm_mix(streams, samples, PCM_BLOCK);
+        blocks++;
+        if (pal_now_ns() >= report) {
+            for (Pcm *s = streams; s; s = s->next) {
+                rt_log("audio: %u Hz stream short in %u of %u blocks in 10 s, fewest queued %u frames\n", s->rate,
+                       s->short_blocks, blocks, s->low);
+                s->short_blocks = 0;
+                s->low = UINT32_MAX;
+            }
+            blocks = 0;
+            report += 10000000000ull;
+        }
         pthread_mutex_unlock(&audio_lock);
         // AudioOut paces the device thread. Producers never wait for the device.
         int rc = sceAudioOutOutput(port, samples);
@@ -210,6 +237,7 @@ void *pal_audio_open(uint32_t rate, uint32_t channels) {
     if (!s) rt_fatal("audio: cannot allocate PCM queue");
     s->rate = rate;
     s->channels = channels;
+    s->low = UINT32_MAX;
     pthread_mutex_lock(&audio_lock);
     s->next = streams;
     streams = s;
