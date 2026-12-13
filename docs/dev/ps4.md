@@ -177,9 +177,26 @@ frames so the guest renderer and PCM output service can pace themselves independ
 mixes signed 16-bit mono, stereo and six-channel streams, interpolates 32 kHz inputs and clips
 the stereo sum. The hardware test submitted a quiet 200 ms mono tone, observed a non-silent
 block accepted by the port and verified that the queue drained while video flips continued.
-The log cannot verify speaker volume or audible quality. In a separate 45-second reference
-run the port opened and the pad connected, but no non-silent block was logged through
-frame 1,440. Game audio remains unverified.
+The log cannot verify speaker volume or audible quality. Every 10 seconds it reports, for
+each stream, the blocks in which the stream ran short and the fewest frames it had queued.
+The audio renderer reports how many frames it rendered and how long each took.
+
+The reference game plays audio. Built without its interpreted code as roots, its PCM output
+stream ran short in about half of all blocks, and the audio sounded choppy and slow. Built with
+them, no block ran short. The renderer kept up in both builds: 200 frames a second at 0.04 ms
+each. A pad test registered each button separately.
+
+## Frame rate
+
+The log reports frames per second and the time spent reading and showing each frame. The
+reference game ran at 25 frames per second with no draws. The game's threads were idle; the
+render thread waited for GPU completion fences. Each frame took 5.6 ms to read (deswizzled
+1920×1080), 5.6 ms to scale into VideoOut and about 12 ms of CPU renderer surface reads and
+writes for about five partial clears. Rendering on the GPU removes all three costs.
+
+Strided access is slow on this CPU. Reading a 1080p block-linear frame along its rows took
+18.4 ms; reading it a GOB at a time takes 5.6 ms. The PC takes 0.4 ms either way. Writing a
+GOB at a time was slower than writing along rows, so `swizzle` still writes along rows.
 
 ## Shaders
 

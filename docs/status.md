@@ -169,6 +169,7 @@ installs it with the runtime data. The installed reference game reached frame 5,
 Installed apps now present frames through VideoOut with CPU color clears and 2D blits.
 The initial user's pad supplies player one. The reference game still presents uniform
 frames because shader draws are missing. Shaders are compiled on the PC for the console's
-GPU and looked up there by hash ([dev/ps4.md](dev/ps4.md#shaders)); no draw uses them yet. AudioOut accepted a non-silent test tone. The game
-opened the port but produced no non-silent samples during the 45-second test
-([dev/ps4.md](dev/ps4.md#audio)).
+GPU and looked up there by hash ([dev/ps4.md](dev/ps4.md#shaders)); no draw uses them yet. The
+game's audio plays without underruns once its interpreted code is lifted
+([dev/ps4.md](dev/ps4.md#audio)). It runs at 25 frames per second, limited by CPU work on the
+render path ([dev/ps4.md](dev/ps4.md#frame-rate)).
