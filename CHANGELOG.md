@@ -4,6 +4,8 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- Release the pixel buffer when the decoded-video queue drops its oldest frame.
+
 - The linked renderer can request guarded whole-surface depth copies and CPU fallbacks for
   selected depth and color blits. A PS4 run reached a VideoOut flip and later failed a device
   allocation. The sampled first frame was uniform.

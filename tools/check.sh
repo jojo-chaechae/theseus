@@ -24,6 +24,11 @@ cargo clippy --release --quiet -p theseus-switch1-rt --no-default-features --fea
 step "unit tests"
 cargo test --release --quiet
 
+step "Video frame queue"
+mkdir -p target/ps4-tools
+clang -O2 -ffunction-sections -fdata-sections -Iruntime/include tools/test_video_queue.c -Wl,--gc-sections -o target/ps4-tools/test-video-queue
+target/ps4-tools/test-video-queue
+
 step "PS4 application heap"
 # Keep the PAL libc replacements local to the test object.
 mkdir -p target/ps4-tools

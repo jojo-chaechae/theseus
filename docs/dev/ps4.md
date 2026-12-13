@@ -306,7 +306,9 @@ for full-surface 2:1 D24/S8 nearest blits and filtered B10G11R11 and RGBA8 color
 A standalone hardware test checked whole-depth bytes, scaled depth and stencil, color
 conversion, downscaling and upscaling. The CPU fallbacks wait for the GPU and are slow.
 The title reached its first VideoOut flip, but the sampled frame was uniform. After about
-13 seconds a device memory allocation failed. The driver also skipped an incompatible
+13 seconds a device memory allocation failed. At failure, the decoded-video queue had
+leaked about 843 MiB of pixel buffers when dropping frames. Queue overflow now frees them.
+The driver also skipped an incompatible
 B10G11R11-to-RGBA16F image copy and an unsupported clear. Its drawing is not yet verified.
 
 ## Write watch

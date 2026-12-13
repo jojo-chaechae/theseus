@@ -414,7 +414,8 @@ AnyPS5's `TechnicalDebt.md`.
   copies are supported only for matching full surfaces through a private driver entry point.
   Full-surface 2:1 D24/S8 blits and selected color scaling use synchronous CPU fallbacks.
   A title run skipped an incompatible packed-color-to-RGBA16F image copy and an unsupported
-  clear, then exhausted a device allocation. Compressed texture sampling and views of array and 3D subresources
+  clear, then exhausted a device allocation. The decoded-video queue leaked pixel buffers
+  on overflow in that run. The overflow path now frees them. Compressed texture sampling and views of array and 3D subresources
   still need hardware coverage. Dynamic rendering supports one layer with no resolves.
   The driver lacks scaled Vulkan blits ([PS4 draw test](ps4.md#native-draw-test)). [portability]
 - `ps4-pkg`: guest memory comes from direct memory in 16 KiB pages that are never given back to

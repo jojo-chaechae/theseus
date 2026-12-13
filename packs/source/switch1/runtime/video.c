@@ -655,6 +655,7 @@ static void queue_push(DecFrame *f) {
         DecFrame *old = queue_head;
         queue_head = old->next;
         queue_len--;
+        free(old->y);
         free(old);
     }
 }
