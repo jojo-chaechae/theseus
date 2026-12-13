@@ -23,6 +23,31 @@ class UploadTest(unittest.TestCase):
         ftp.mkd.assert_called_once_with("example.v1")
         self.assertEqual([c.args[0] for c in ftp.storbinary.call_args_list], ["STOR romfs.bin", "STOR sysdata-1.bin"])
 
+    def test_a_retry_resumes_what_this_call_sent(self):
+        ftp, attempts = Mock(), []
+        ftp.size.side_effect = [None, 3]
+
+        def store(cmd, fh, blocksize, callback, rest):
+            attempts.append((rest, fh.read()))
+            if len(attempts) == 1:
+                callback(b"abc")
+                raise OSError("dropped")
+
+        ftp.storbinary.side_effect = store
+        ps4 = Mock()
+
+        def run(op):
+            try:
+                return op(ftp)
+            except OSError:
+                return op(ftp)
+
+        ps4.ftp.side_effect = run
+        with tempfile.TemporaryDirectory() as work:
+            (pathlib.Path(work) / "romfs.bin").write_bytes(b"abcdef")
+            upload_data(ps4, pathlib.Path(work), "t")
+        self.assertEqual(attempts, [(None, b"abcdef"), (3, b"def")])
+
     def test_standalone_package_needs_no_data_connection(self):
         ps4 = Mock()
         with tempfile.TemporaryDirectory() as work:

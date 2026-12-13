@@ -13,6 +13,9 @@ def upload_data(ps4, local_dir, name):
     if not files:
         return
     remote_dir = f"/data/theseus/{name}"
+    # What this call has sent of each file, so that a retry after a dropped connection carries on
+    # from there instead of from the start. A partial file from an earlier run is sent again.
+    done = {}
 
     def op(f):
         for part in remote_dir.strip("/").split("/"):
@@ -30,17 +33,23 @@ def upload_data(ps4, local_dir, name):
                 there = None
             if there == size:
                 continue
-            print(f"ps4: sending {p.name} ({size >> 20} MiB)", file=sys.stderr)
-            sent, start = 0, time.monotonic()
+            rest = there if there and done.get(p.name, 0) >= there else 0
+            if rest:
+                print(f"ps4: sending {p.name} from {rest >> 20} MiB", file=sys.stderr)
+            else:
+                print(f"ps4: sending {p.name} ({size >> 20} MiB)", file=sys.stderr)
+            sent, start = rest, time.monotonic()
 
             def progress(block):
                 nonlocal sent
                 sent += len(block)
+                done[p.name] = sent
                 if sent % (64 << 20) < len(block):
-                    rate = sent / max(time.monotonic() - start, 1e-3) / (1 << 20)
+                    rate = (sent - rest) / max(time.monotonic() - start, 1e-3) / (1 << 20)
                     print(f"ps4:   {sent >> 20} MiB, {rate:.1f} MiB/s", file=sys.stderr)
 
             with p.open("rb") as fh:
-                f.storbinary(f"STOR {p.name}", fh, blocksize=1 << 20, callback=progress)
+                fh.seek(rest)
+                f.storbinary(f"STOR {p.name}", fh, blocksize=1 << 20, callback=progress, rest=rest or None)
 
     ps4.ftp(op)

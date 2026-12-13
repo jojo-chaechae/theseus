@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `ps4`: a dropped FTP connection resumes the data upload where it stopped instead of sending
+  the file again.
+
 - `ps4-pkg`: look up precompiled shaders on the console. Translated programs are named by a
   SPIR-V hash and loaded from `shaders/<base|neo>/`. Missing ones are written out, and
   `tools/ps4-pkg.py` compiles them on the PC with opengnm-psbc for the next run. Draws are
