@@ -411,9 +411,10 @@ AnyPS5's `TechnicalDebt.md`.
   still reads back the image into guest memory. [portability] [perf]
 - The experimental vulkan-ps4 driver uses linear-aligned color images for DMA copies.
   Rows and their source and destination addresses must be four-byte aligned. Tiled depth
-  copies are unsupported. The first linked title run stopped at a D24/S8 blit before
-  a confirmed draw. It copies an entire 1024×576 surface to an equal-sized surface.
-  Compressed texture sampling and views of array and 3D subresources
+  copies are supported only for matching full surfaces through a private driver entry point.
+  Full-surface 2:1 D24/S8 blits and selected color scaling use synchronous CPU fallbacks.
+  A title run skipped an incompatible packed-color-to-RGBA16F image copy and an unsupported
+  clear, then exhausted a device allocation. Compressed texture sampling and views of array and 3D subresources
   still need hardware coverage. Dynamic rendering supports one layer with no resolves.
   The driver lacks scaled Vulkan blits ([PS4 draw test](ps4.md#native-draw-test)). [portability]
 - `ps4-pkg`: guest memory comes from direct memory in 16 KiB pages that are never given back to

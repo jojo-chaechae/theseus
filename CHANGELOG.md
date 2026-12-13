@@ -4,6 +4,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- The linked renderer can request guarded whole-surface depth copies and CPU fallbacks for
+  selected depth and color blits. A PS4 run reached a VideoOut flip and later failed a device
+  allocation. The sampled first frame was uniform.
+
 - Renderer errors for unsupported blits include surface sizes, rectangles and filtering.
 
 - `ps4-pkg`: Switch modules now start at 1 GiB so large installed executables have room

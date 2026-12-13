@@ -281,7 +281,7 @@ The driver needs at least 66 bindings per set. Depth and stencil use separate re
 write addresses in one allocation sized by `sceGnmDrtCalcByteSize`.
 
 The experimental driver and compiler live outside this repository. The local `theseus`
-branches of vulkan-ps4 and opengnm-psbc are at `1a4242a` and `1480c19`. Build the latter
+branches of vulkan-ps4 and opengnm-psbc are at `1717dec` and `1480c19`. Build the latter
 on the PC and set `[tools] psbc` in `local.toml`. The driver build expects a directory
 containing `vulkan-ps4/`, `opengnm/` with its OpenOrbis `libopengnm.a`, and Vulkan headers
 under `vkh/vulkan/`. The default is `~/.cache/theseus/gnm-dev`.
@@ -301,10 +301,13 @@ same SPIR-V. Keep the stamp with the binaries when backing up a cache.
 On hardware the first linked title run with the new layout initialized GNM, connected
 the pad and opened stereo output at 48 kHz. It skipped a compute program using
 `HSETP2_reg` and exited with code 70 at a `D24_UNORM_S8_UINT` depth/stencil blit.
-The blit copies the full 1024×576 source into a 1024×576 destination with nearest filtering.
-The driver reported a successful initialization submission. No game draw was confirmed.
-The driver copies linear image rows, but depth targets are tiled with distinct depth and
-stencil planes. Advertising general blit support would let an unsupported copy through.
+The driver provides a guarded whole-surface tiled depth copy and synchronous CPU fallbacks
+for full-surface 2:1 D24/S8 nearest blits and filtered B10G11R11 and RGBA8 color blits.
+A standalone hardware test checked whole-depth bytes, scaled depth and stencil, color
+conversion, downscaling and upscaling. The CPU fallbacks wait for the GPU and are slow.
+The title reached its first VideoOut flip, but the sampled frame was uniform. After about
+13 seconds a device memory allocation failed. The driver also skipped an incompatible
+B10G11R11-to-RGBA16F image copy and an unsupported clear. Its drawing is not yet verified.
 
 ## Write watch
 

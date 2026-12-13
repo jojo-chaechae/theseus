@@ -1673,6 +1673,79 @@ impl Renderer {
         if !self.gpu.format_features(sformat).contains(f)
             || !self.gpu.format_features(dformat).contains(vk::FormatFeatureFlags::BLIT_DST)
         {
+            // Some linked drivers provide a whole-surface copy for tiled depth images.
+            // It accepts only matching layouts and returns false without recording on failure.
+            let whole = aspect.contains(vk::ImageAspectFlags::DEPTH)
+                && !linear
+                && sformat == dformat
+                && (sw, sh) == (dw, dh)
+                && from == [0, 0, sw as i32, sh as i32]
+                && to == from;
+            if whole {
+                // SAFETY: querying an optional driver entry point from the live device.
+                let proc = unsafe {
+                    self.gpu
+                        .instance
+                        .get_device_proc_addr(self.gpu.device.handle(), c"vkTheseusCopyWholeDepth".as_ptr())
+                };
+                if let Some(proc) = proc {
+                    type Copy = unsafe extern "system" fn(vk::CommandBuffer, vk::Image, vk::Image) -> vk::Bool32;
+                    // SAFETY: the private entry point has the signature above.
+                    let copy: Copy = unsafe { std::mem::transmute(proc) };
+                    self.barrier();
+                    let cmd = self.cmd();
+                    // SAFETY: command buffer and images are live; the driver validates both layouts.
+                    if unsafe { copy(cmd, simg, dimg) } != 0 {
+                        return;
+                    }
+                }
+            }
+            // A linked driver can resample a whole depth/stencil surface after the GPU finishes.
+            if sformat == vk::Format::D24_UNORM_S8_UINT
+                && sformat == dformat
+                && !linear
+                && sw == dw * 2
+                && sh == dh * 2
+                && from == [0, 0, sw as i32, sh as i32]
+                && to == [0, 0, dw as i32, dh as i32]
+            {
+                // SAFETY: the device is live and this is an optional private entry point.
+                let proc = unsafe {
+                    self.gpu.instance.get_device_proc_addr(self.gpu.device.handle(), c"vkTheseusHalfDepth".as_ptr())
+                };
+                if let Some(proc) = proc {
+                    type Half = unsafe extern "system" fn(vk::Image, vk::Image) -> vk::Bool32;
+                    // SAFETY: the driver defines this entry point with the signature above.
+                    let half: Half = unsafe { std::mem::transmute(proc) };
+                    self.finish();
+                    // SAFETY: GPU work has finished and the driver validates the image layouts.
+                    if unsafe { half(simg, dimg) } != 0 {
+                        return;
+                    }
+                }
+            }
+            // An optional driver fallback can filter this complete color image on the CPU.
+            if matches!(sformat, vk::Format::B10G11R11_UFLOAT_PACK32 | vk::Format::R8G8B8A8_UNORM)
+                && matches!(dformat, vk::Format::B10G11R11_UFLOAT_PACK32 | vk::Format::R8G8B8A8_UNORM)
+                && linear
+                && from == [0, 0, sw as i32, sh as i32]
+                && to == [0, 0, dw as i32, dh as i32]
+            {
+                // SAFETY: the device is live and this is an optional private entry point.
+                let proc = unsafe {
+                    self.gpu.instance.get_device_proc_addr(self.gpu.device.handle(), c"vkTheseusHalfColor".as_ptr())
+                };
+                if let Some(proc) = proc {
+                    type Half = unsafe extern "system" fn(vk::Image, vk::Image) -> vk::Bool32;
+                    // SAFETY: the driver defines this entry point with the signature above.
+                    let half: Half = unsafe { std::mem::transmute(proc) };
+                    self.finish();
+                    // SAFETY: GPU work has finished and the driver validates the image layouts.
+                    if unsafe { half(simg, dimg) } != 0 {
+                        return;
+                    }
+                }
+            }
             fatal(format!(
                 "{} cannot blit {sformat:?} {sw}x{sh} {from:?} to {dformat:?} {dw}x{dh} {to:?} (linear: {linear})",
                 self.gpu.name

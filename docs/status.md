@@ -175,8 +175,9 @@ GPU and looked up there by hash ([dev/ps4.md](dev/ps4.md#shaders)). A standalone
 vulkan-ps4 test draws a textured triangle and clears a rectangle through dynamic rendering
 on hardware. An experimental [linked renderer](dev/ps4.md#linked-renderer) uses the same
 Vulkan draw code as the desktop build and loads precompiled modules from the cache.
-On the console it initialized GNM and stopped at a depth/stencil blit before a confirmed
-game draw. With the CPU renderer the game's audio plays without underruns once its interpreted code is lifted
+On the console it initialized GNM and reached a VideoOut flip, but the sampled first
+frame was uniform and it later ran out of device memory. The driver skipped an image copy
+and a clear, so game graphics are not yet verified. With the CPU renderer the game's audio plays without underruns once its interpreted code is lifted
 ([dev/ps4.md](dev/ps4.md#audio)). It runs at 25 frames per second, limited by CPU work on the
 render path ([dev/ps4.md](dev/ps4.md#frame-rate)). Its VP9 movies are decoded with FFmpeg linked
 into the build ([dev/ps4.md](dev/ps4.md#movies)) but are not seen until draws are.
