@@ -17,3 +17,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Checks
         run: tools/check.sh
+
+  # Builds the test programs for the PS4 without running them (that needs a console:
+  # tools/difftest.py --target ps4). Toolchain: docs/dev/ps4.md.
+  ps4:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm
+          rustup toolchain install stable --profile minimal
+          rustup toolchain install nightly --profile minimal --component rust-src
+          curl -sSfL https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz \
+            | tar -xz -C "$RUNNER_TEMP"
+          echo "OO_PS4_TOOLCHAIN=$RUNNER_TEMP/OpenOrbis/PS4Toolchain" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build for ps4
+        run: tools/difftest.py --target ps4 --build-only
