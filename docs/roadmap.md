@@ -138,6 +138,7 @@ Each is one the maintainer owns and has dumped; the dumps' locations are in `loc
 | `switch1` | totk-pc-recomp, nxnative/BananaNative, Recompia (`nxrecomp`), LAS Recomp lineage; Eden (git.eden-emu.dev/eden-emu/eden, yuzu lineage): `src/core/file_sys`, `src/core/loader` and `src/core/crypto` for NSP/XCI/NCA/NSO and keys, `src/core/hle` for kernel and service behaviour, `src/shader_recompiler` for Maxwell | MIT / GPL-3.0; Eden GPL-3.0-or-later: compatible (check per-file headers when copying) |
 | `switch2` | mkw-recomp, Longshot, Recompia, Eden (SM86); Eglantine (github.com/Eglantine-Community/Eglantine, branch `nx2`, Eden/yuzu/Sudachi fork): Switch 2 loader, kernel and service changes on top of Eden's layout | GPL-3.0 / MIT; Eglantine GPL-3.0-or-later: compatible |
 | `ps5` | AnyPS5 (relinker, prx libraries, PM4, RDNA2 → SPIR-V) | **GPL-2.0-only: incompatible with GPL-3.0-or-later.** Reference for facts and behaviour, or an external tool run as a separate program; no code copied into Theseus |
+| Wii U (post-v1 candidate) | [rpxrecomp](https://github.com/sunryze-git/rpxrecomp) for RPX loading, function discovery and Espresso PowerPC decoding ([study notes](study.md#addendum-rpxrecomp-wii-u)) | GPL-2.0-or-later |
 
 ## Reference implementations by target
 

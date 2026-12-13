@@ -217,3 +217,18 @@ Windows, macOS (relinker only on macOS; Rosetta via `--to-rosetta`).
 - **Patches:** a strict TOML subset with expected bytes per range, applied before every later stage.
 - Relevance to Theseus: the `ps5` source pack's reference for library behaviour, NIDs, PM4 and RDNA2.
   The license is incompatible with GPL-3.0-or-later, so no code is copied.
+
+## Addendum: rpxrecomp (Wii U)
+
+[sunryze-git/rpxrecomp](https://github.com/sunryze-git/rpxrecomp) is an experimental static
+recompiler for Wii U software. It translates Espresso PowerPC code to C and binds Cafe OS
+imports to a host runtime. See the [internals at c6affc7](https://github.com/sunryze-git/rpxrecomp/blob/c6affc7493e63fb69b49682d0286750ee9afd173/docs/internals.md)
+and [license](https://github.com/sunryze-git/rpxrecomp/blob/c6affc7493e63fb69b49682d0286750ee9afd173/LICENSE)
+(GPL-2.0-or-later).
+
+For a future Theseus frontend, start with how the loader feeds function discovery.
+`src/rpx.rs` decompresses RPX sections, resolves relocations and reads imports.
+`src/analysis.rs` uses the entry point, call destinations and relocated code pointers to
+discover functions in stripped executables. It also identifies jump tables. A Wii U source
+pack could pass those entry addresses to a PowerPC frontend that lifts to GIR. Compare
+`src/ppc.rs` and `runtime/ppc.h` for instruction decoding and paired-single semantics.
