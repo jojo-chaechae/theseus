@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `ps4-pkg`: after a run, `tools/ps4-pkg.py` adds the console's log of interpreted code to
+  `<work>/roots.txt` for the next build's `--roots`.
+
 - `ps4`: a dropped FTP connection resumes the data upload where it stopped instead of sending
   the file again.
 

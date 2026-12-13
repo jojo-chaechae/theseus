@@ -16,6 +16,8 @@ steps, each of which stops the run when it fails:
    seconds pass.
 6. Programs the console had no compiled shader for are fetched into the shader store and compiled
    (tools/ps4_shaders.py); their binaries go to the console before the next start.
+7. Code the program had to interpret (its <name>.pkg.misses log) joins <work>/roots.txt, for the
+   next build's --roots: unlifted code runs many times slower in the interpreter.
 
 The title ID is read from the package's content ID.
 
@@ -23,6 +25,7 @@ usage: tools/ps4-pkg.py <pkg> [--work DIR] [--shaders DIR] [--timeout SECONDS] [
 """
 
 import argparse
+import ftplib
 import io
 import json
 import os
@@ -191,6 +194,31 @@ def output(ps4, port, timeout):
     return 124
 
 
+def fetch_roots(ps4, name, roots):
+    """Moves the console's log of interpreted code into the roots file; says what is new."""
+    got = io.BytesIO()
+
+    def op(f):
+        got.seek(0)
+        got.truncate()
+        try:
+            f.retrbinary(f"RETR {ps4.work_dir}/{name}.misses", got.write)
+        except ftplib.error_perm:  # nothing was interpreted
+            return
+        f.delete(f"{ps4.work_dir}/{name}.misses")
+
+    ps4.ftp(op)
+
+    def addresses(text):
+        return {int(w, 16) for line in text.splitlines() for w in line.split("#")[0].split()}
+
+    have = addresses(roots.read_text()) if roots.exists() else set()
+    new = addresses(got.getvalue().decode()) - have
+    if new:
+        roots.write_text("".join(f"{r:#x}\n" for r in sorted(have | new)))
+        say(f"{len(new)} interpreted functions added to {roots}: build again with --roots {roots}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("pkg", type=pathlib.Path)
@@ -224,6 +252,7 @@ def main():
     code = output(ps4, LOG_PORT, a.timeout)
     if fetch_misses(ps4, a.pkg.stem, store) and not compile_store(store):
         say("the new binaries go to the console with the next start")
+    fetch_roots(ps4, a.pkg.name, work / "roots.txt")
     sys.exit(code)
 
 

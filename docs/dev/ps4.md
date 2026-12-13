@@ -58,6 +58,13 @@ payload), installs through the installer service (`installer_port`, nexHEN's), o
 `psgm:play?id=<title>` with ctl, then connects to the application's log port (9026) and prints
 what it writes.
 
+After the run it moves the program's miss log (`/data/theseus/<name>.pkg.misses`) into
+`<work>/roots.txt` and says how many functions were new. Build again with
+`--roots <work>/roots.txt`. Code the build did not lift runs in the interpreter, and on the
+console that is slow enough to starve audio. On the reference game, 1,762 interpreted functions
+made the title's audio stream run dry in about half of all blocks. After a build with them as
+roots, no block ran dry.
+
 `theseus build --target ps4-pkg -o <name>.pkg` builds a program as such a package: the
 ps4 build's objects, linked as an OpenOrbis application and packed with OpenOrbis's
 `create-fself`, `create-gp4` and `PkgTool.Core` (which needs a .NET runtime). Its title ID is THES
