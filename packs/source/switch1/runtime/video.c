@@ -14,7 +14,6 @@
 #define _GNU_SOURCE
 #include "horizon.h"
 
-#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -692,7 +691,7 @@ static struct {
 } ff;
 
 static void *load_symbol(void *lib, const char *name) {
-    void *p = dlsym(lib, name);
+    void *p = pal_dlsym(lib, name);
     if (!p) rt_log("switch1: video: libavcodec has no %s\n", name);
     return p;
 }
@@ -702,9 +701,9 @@ static int ffmpeg_open(void) {
     ff.tried = 1;
     char name[64];
     snprintf(name, sizeof name, "libavcodec.so.%d", LIBAVCODEC_VERSION_MAJOR);
-    ff.avcodec = dlopen(name, RTLD_NOW | RTLD_GLOBAL);
+    ff.avcodec = pal_dlopen(name);
     snprintf(name, sizeof name, "libavutil.so.%d", LIBAVUTIL_VERSION_MAJOR);
-    ff.avutil = dlopen(name, RTLD_NOW | RTLD_GLOBAL);
+    ff.avutil = pal_dlopen(name);
     if (!ff.avcodec || !ff.avutil) {
         rt_log("switch1: video: libavcodec.so.%d / libavutil.so.%d not found, movies stay blank\n", LIBAVCODEC_VERSION_MAJOR, LIBAVUTIL_VERSION_MAJOR);
         return 0;

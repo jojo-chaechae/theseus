@@ -35,6 +35,7 @@ enum {
     FB_CLOCK_MONOTONIC = 4,
     FB_SIGBUS = 10,
     FB_SIGSEGV = 11,
+    FB_SIGUSR1 = 30,
     FB_SA_NODEFER = 0x10,
     FB_SA_SIGINFO = 0x40,
     FB_UMTX_OP_WAIT_UINT_PRIVATE = 15,
@@ -184,6 +185,23 @@ const char *pal_dir_next(void *dir) {
 }
 
 void pal_dir_close(void *dir) { closedir(dir); }
+
+void pal_on_user_signal(void (*handler)(int)) {
+    struct fb_sigaction sa = {(void (*)(int, void *, void *))handler, 0, {0}};
+    sigaction(FB_SIGUSR1, &sa, NULL);
+}
+
+// The ELF loader binds the payload to libkernel and the C library only; there is nothing else to
+// load codecs from.
+void *pal_dlopen(const char *name) {
+    (void)name;
+    return NULL;
+}
+
+void *pal_dlsym(void *lib, const char *symbol) {
+    (void)lib, (void)symbol;
+    return NULL;
+}
 
 uint64_t pal_realtime_ns(void) {
     struct fb_timespec ts;

@@ -4,6 +4,12 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- PAL: a user signal handler (SIGUSR1, for the switch1 wait dump) and loading shared libraries
+  (none on `ps4`); `rt_once` in place of `pthread_once`, whose type differs between the OpenOrbis
+  headers and the console's C library. The switch1 runtime keeps its per-request IPC state under a
+  thread key, not `__thread`, takes glibc's writer-preferring rwlock only on glibc, and builds its
+  write watches only on Linux.
+
 - `ps4` target for the CPU core: `theseus build --target ps4` makes a payload for the console's
   ELF loader (nexHEN, port 9021), with the OpenOrbis toolchain's headers and stubs and the
   console's own libkernel and C library, no Sony SDK. An Orbis platform layer

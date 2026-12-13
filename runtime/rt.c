@@ -66,6 +66,17 @@ void rt_log(const char *fmt, ...) {
     if (msg != buf) free(msg);
 }
 
+void rt_once(int *state, void (*f)(void)) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    if (__atomic_load_n(state, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&lock);
+    if (!*state) {
+        f();
+        __atomic_store_n(state, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&lock);
+}
+
 // Indirect calls (virtual calls, returns through function pointers) land here
 // constantly; a binary search over every lifted function costs a dozen cache
 // misses, so each thread keeps a direct-mapped cache in front of it.

@@ -7,7 +7,6 @@
 #define _GNU_SOURCE
 #include "horizon.h"
 
-#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,17 +33,17 @@ static Opus opus;
 static int opus_load(void) {
     if (opus.tried) return opus.lib != NULL;
     opus.tried = 1;
-    opus.lib = dlopen("libopus.so.0", RTLD_NOW);
+    opus.lib = pal_dlopen("libopus.so.0");
     if (!opus.lib) {
         rt_log("switch1: hwopus: libopus is not installed; Opus audio will be silent\n");
         return 0;
     }
-    opus.create = dlsym(opus.lib, "opus_decoder_create");
-    opus.ms_create = dlsym(opus.lib, "opus_multistream_decoder_create");
-    opus.decode = dlsym(opus.lib, "opus_decode");
-    opus.ms_decode = dlsym(opus.lib, "opus_multistream_decode");
-    opus.ctl = dlsym(opus.lib, "opus_decoder_ctl");
-    opus.ms_ctl = dlsym(opus.lib, "opus_multistream_decoder_ctl");
+    opus.create = pal_dlsym(opus.lib, "opus_decoder_create");
+    opus.ms_create = pal_dlsym(opus.lib, "opus_multistream_decoder_create");
+    opus.decode = pal_dlsym(opus.lib, "opus_decode");
+    opus.ms_decode = pal_dlsym(opus.lib, "opus_multistream_decode");
+    opus.ctl = pal_dlsym(opus.lib, "opus_decoder_ctl");
+    opus.ms_ctl = pal_dlsym(opus.lib, "opus_multistream_decoder_ctl");
     if (!opus.create || !opus.ms_create || !opus.decode || !opus.ms_decode || !opus.ctl || !opus.ms_ctl) {
         rt_log("switch1: hwopus: libopus lacks a function; Opus audio will be silent\n");
         opus.lib = NULL;

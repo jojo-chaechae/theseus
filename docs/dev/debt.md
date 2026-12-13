@@ -391,8 +391,13 @@ AnyPS5's `TechnicalDebt.md`.
   installed tool ([main.rs](../../crates/cli/src/main.rs)). [builder]
 - The native libraries the Rust runtime needs are a fixed Linux list in the builder, not taken from
   the target ([main.rs](../../crates/cli/src/main.rs)). [builder] [portability]
-- `switch1` does not build for `ps4`: its runtime uses `__thread` and Linux calls outside the
-  PAL ([main.rs](../../crates/cli/src/main.rs) `rtlib`). [portability]
+- `switch1` does not build for `ps4`: its guest memory
+  ([horizon.c](../../packs/source/switch1/runtime/horizon.c)) uses Linux mapping calls outside
+  the PAL ([main.rs](../../crates/cli/src/main.rs) `rtlib`). [portability]
+- Shared libraries are not loaded on `ps4` (`pal_dlopen` fails), so Opus audio is silent and
+  movies stay blank there; write watches are Linux-only, so elsewhere every texture check hashes
+  ([orbis.c](../../runtime/pal/orbis.c),
+  [write_watch.c](../../packs/source/switch1/runtime/write_watch.c)). [portability]
 - The switch1 runtime without its `host` feature (for `ps4` until there is a GNM back end) does no
   rendering: draws, compute launches, clears and 2D blits are skipped, frames are not shown, no
   input is read and no audio is played. Semaphores, syncpoints, inline uploads and copies still run

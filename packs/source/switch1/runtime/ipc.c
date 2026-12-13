@@ -39,9 +39,14 @@ uint32_t session_new(SObj *o) {
 
 // ---- request helpers -------------------------------------------------------------------------
 
-static __thread const ThCtx *request_ctx; // the thread whose request is being served
+// The thread whose request is being served, per host thread (no ELF TLS: see theseus/pal.h).
+static pthread_key_t request_key;
+static int request_key_made;
+static void request_key_make(void) { pthread_key_create(&request_key, NULL); }
 
 _Noreturn void unknown_cmd(SObj *self, Req *r) {
+    rt_once(&request_key_made, request_key_make);
+    const ThCtx *request_ctx = pthread_getspecific(request_key);
     rt_fatal("switch1: %s: command %u is not implemented (payload %u bytes; caller lr %#llx, request pc %#llx)", self->name, r->cmd,
              r->in_size, request_ctx ? (unsigned long long)request_ctx->x[30] : 0ull, request_ctx ? (unsigned long long)request_ctx->pc : 0ull);
 }
@@ -201,7 +206,8 @@ void svc_send_sync_request(ThCtx *c, uint64_t msg, uint32_t handle) {
         return;
     }
     if (trace < 0) trace = getenv("THESEUS_TRACE_IPC") != NULL;
-    request_ctx = c;
+    rt_once(&request_key_made, request_key_make);
+    pthread_setspecific(request_key, c);
 
     uint32_t *m = (uint32_t *)msg;
     Req r;

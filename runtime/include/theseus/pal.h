@@ -92,6 +92,16 @@ void pal_wake(uint32_t *addr, int32_t n);
 // calls.
 void pal_on_fault(void (*report)(uint64_t addr, uint64_t pc, int bus));
 
+// A handler for SIGUSR1 (a debugging aid: `kill -USR1` asks for a report), where the host has the
+// signal; elsewhere nothing.
+void pal_on_user_signal(void (*handler)(int));
+
+// Shared libraries by name, for optional features (codecs): pal_dlopen returns NULL where the
+// library is missing or the host cannot load libraries (the PS4's ELF loader); pal_dlsym returns
+// NULL for a missing symbol.
+void *pal_dlopen(const char *name);
+void *pal_dlsym(void *lib, const char *symbol);
+
 // Ends the process with this exit code. Where the code does not reach whoever started the program
 // (the PS4's ELF loader), the PAL first reports it on stderr.
 _Noreturn void pal_exit(int code);

@@ -520,7 +520,7 @@ static void dump_waits(int sig) {
 }
 
 void kernel_start(uint32_t *main_handle) {
-    signal(SIGUSR1, dump_waits);
+    pal_on_user_signal(dump_waits);
     pthread_mutex_lock(&klock);
     thread_init(&main_thread);
     main_thread.tid = next_tid++;

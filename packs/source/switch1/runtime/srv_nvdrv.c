@@ -543,17 +543,23 @@ static void gmmu_map(uint64_t va, uint64_t cpu, uint64_t size) {
 // thread reads it with maps_lock held for reading (gpu_maps_read), nvdrv with nv_lock. Writers
 // come first, so a map waits for at most the submission being run.
 static pthread_rwlock_t maps_lock;
-static pthread_once_t maps_once = PTHREAD_ONCE_INIT;
+static int maps_once;
 
+// Writers first, or a steady stream of readers (the GPU thread) holds off a map change for good:
+// glibc prefers readers unless told; FreeBSD (the PS4) prefers writers already.
 static void maps_init(void) {
+#if defined(__GLIBC__)
     pthread_rwlockattr_t a;
     pthread_rwlockattr_init(&a);
     pthread_rwlockattr_setkind_np(&a, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
     pthread_rwlock_init(&maps_lock, &a);
+#else
+    pthread_rwlock_init(&maps_lock, NULL);
+#endif
 }
 
 void gpu_maps_read(int lock) {
-    pthread_once(&maps_once, maps_init);
+    rt_once(&maps_once, maps_init);
     if (lock) pthread_rwlock_rdlock(&maps_lock);
     else pthread_rwlock_unlock(&maps_lock);
 }
@@ -911,7 +917,7 @@ static uint32_t ioctl(int fd, uint32_t code, Buf in, Buf out, Buf in2, Buf out2)
     case DEV_CTRL: rc = ctrl_ioctl(group, nr, arg); break;
     case DEV_CTRL_GPU: rc = ctrl_gpu_ioctl(group, nr, arg, out2); break;
     case DEV_AS_GPU:
-        pthread_once(&maps_once, maps_init);
+        rt_once(&maps_once, maps_init);
         pthread_rwlock_wrlock(&maps_lock);
         rc = as_ioctl(group, nr, arg, (uint32_t)in_size, out2);
         pthread_rwlock_unlock(&maps_lock);

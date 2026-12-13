@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -99,6 +100,12 @@ const char *pal_dir_next(void *dir) {
 }
 
 void pal_dir_close(void *dir) { closedir(dir); }
+
+void pal_on_user_signal(void (*handler)(int)) { signal(SIGUSR1, handler); }
+
+void *pal_dlopen(const char *name) { return dlopen(name, RTLD_NOW | RTLD_GLOBAL); }
+
+void *pal_dlsym(void *lib, const char *symbol) { return dlsym(lib, symbol); }
 
 uint64_t pal_realtime_ns(void) {
     struct timespec ts;

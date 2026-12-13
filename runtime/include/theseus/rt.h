@@ -64,6 +64,10 @@ _Noreturn void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2
 // streams are not the same object on every host (the PS4's libc has its own).
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
+// Runs f once, however many threads call this with the same state (zero to begin with), as
+// pthread_once does; pthread_once_t is not the same object on every host.
+void rt_once(int *state, void (*f)(void));
+
 // The guest image's loaded segments (ELF p_flags: 1 X, 2 W, 4 R); returns 0 past the last.
 int rt_image_segment(int i, uint64_t *vaddr, uint64_t *memsz, uint32_t *flags);
 
