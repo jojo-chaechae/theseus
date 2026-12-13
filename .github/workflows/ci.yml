@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+# The builder's LLVM IR needs a current clang: the distribution's (18) crashes on it.
+env:
+  LLVM: "23"
+
 jobs:
   linux-x64:
     runs-on: ubuntu-24.04
@@ -11,8 +15,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang lld llvm qemu-user
+          curl -sSfL https://apt.llvm.org/llvm.sh | sudo bash -s -- "$LLVM"
+          sudo apt-get install -y qemu-user
+          echo "/usr/lib/llvm-$LLVM/bin" >> "$GITHUB_PATH"
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@v2
       - name: Checks
@@ -26,8 +31,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang lld llvm
+          curl -sSfL https://apt.llvm.org/llvm.sh | sudo bash -s -- "$LLVM"
+          echo "/usr/lib/llvm-$LLVM/bin" >> "$GITHUB_PATH"
           rustup toolchain install stable --profile minimal
           rustup toolchain install nightly --profile minimal --component rust-src
           curl -sSfL https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz \
@@ -36,3 +41,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build for ps4
         run: tools/difftest.py --target ps4 --build-only
+
+  # No arm64 target yet: this keeps the runtime and its POSIX platform layer building on an arm64
+  # Linux host, and the Rust crates passing their tests there.
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          curl -sSfL https://apt.llvm.org/llvm.sh | sudo bash -s -- "$LLVM"
+          echo "/usr/lib/llvm-$LLVM/bin" >> "$GITHUB_PATH"
+          rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - name: Runtime
+        run: |
+          for f in runtime/*.c runtime/pal/posix.c packs/source/a64-linux-test/runtime/*.c; do
+            clang -std=gnu11 -O2 -Wall -Werror -Iruntime/include -DTHESEUS_PAL_POSIX -c "$f" -o /dev/null
+          done
+      - name: Unit tests
+        run: cargo test --release --quiet

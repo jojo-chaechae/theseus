@@ -153,8 +153,7 @@ the front end on real code.
 1. ~~Front end gaps the reference game uses: CRC32/CRC32C, AES/SHA/PMULL, DC/IC~~ (done).
 2. ~~0.3.0: the `ps4` target for the CPU core~~ (done: platform layer with POSIX and Orbis
    implementations, `--target ps4` in the builder, all 195 test programs passing on the console
-   through `tools/difftest.py --target ps4`, a CI job building them, which has not run yet: the
-   repository has no remote; [dev/ps4.md](dev/ps4.md)).
+   through `tools/difftest.py --target ps4`, CI building them; [dev/ps4.md](dev/ps4.md)).
 3. 0.4.0: the rest of the `switch1` OS layer (in progress on `linux-x64`: process start, memory and
    threads, synchronization, IPC and the startup services done; services one by one as the
    reference game asks, next whatever it asks after loading).

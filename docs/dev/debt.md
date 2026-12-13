@@ -425,6 +425,7 @@ AnyPS5's `TechnicalDebt.md`.
   ([difftest.py](../../tools/difftest.py)). [test-gap]
 - CI only builds the test programs for `ps4`; running them needs a console
   (`tools/difftest.py --target ps4`) and is done by hand. [test-gap]
+- On arm64 CI only compiles the runtime and runs the Rust unit tests: there is no arm64 target
+  yet ([ci.yml](../../.github/workflows/ci.yml)). [test-gap]
 - CI runs tests only on linux-x64; windows-x64 waits for the runtime's Windows platform layer
   ([ci.yml](../../.github/workflows/ci.yml)). [test-gap]
-- The repository has no remote yet, so CI has not run outside a local `tools/check.sh`. [test-gap]
