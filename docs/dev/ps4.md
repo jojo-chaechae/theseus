@@ -125,6 +125,16 @@ memory, of which 96 MiB maps, and 755 MiB of flexible memory.
 - Pages are 16 KiB (`hw.pagesize`).
 - Fixed mappings work at the addresses the `switch1` layout uses (0x8000000, 0x1000000000,
   0x2000000000, 0x2200000000, 0x2300000000) and up to at least 0x7f00000000.
+- A small installed Vulkan test had its entry code near 0x400000 and could map
+  0x8000000–0xba34000. A 238 MiB installed build failed to map that same range on three
+  launches (ENOMEM). At that load address the host executable would occupy the range.
+  For Switch titles, `ps4-pkg` now starts the modules at 0x40000000 before resolving hooks,
+  relocating the image and lifting code. The linked driver requests its 64 MiB descriptor
+  arena at 0xc0000000. With the guest range mapped at 1 GiB, the standalone
+  test completed 600 frames. The installed build then reached GNM initialization.
+- Package builds accept `--roots` from either layout. A root outside executable code is
+  shifted by 0x38000000 only if it then names executable code. Subtract that offset from
+  package guest PCs when using the default `disasm` layout.
 - A fixed mapping at an address that is 4 KiB but not 16 KiB aligned fails (EINVAL). Horizon maps
   in 4 KiB pages, so the `switch1` runtime counts the guest pages each host page backs and maps a
   host page while it backs any; `THESEUS_HOST_PAGE=16384` does the same on Linux, to try it there.
@@ -271,7 +281,7 @@ The driver needs at least 66 bindings per set. Depth and stencil use separate re
 write addresses in one allocation sized by `sceGnmDrtCalcByteSize`.
 
 The experimental driver and compiler live outside this repository. The local `theseus`
-branches of vulkan-ps4 and opengnm-psbc are at `3e7b647` and `1480c19`. Build the latter
+branches of vulkan-ps4 and opengnm-psbc are at `1a4242a` and `1480c19`. Build the latter
 on the PC and set `[tools] psbc` in `local.toml`. The driver build expects a directory
 containing `vulkan-ps4/`, `opengnm/` with its OpenOrbis `libopengnm.a`, and Vulkan headers
 under `vkh/vulkan/`. The default is `~/.cache/theseus/gnm-dev`.
@@ -287,6 +297,13 @@ feature. The default runtime from `tools/ps4-rtlib.sh` uses the CPU renderer.
 The runner compares each mode's compiler stamp with the PC store before skipping
 same-named binaries. A new compiler can change the GPU calling convention for the
 same SPIR-V. Keep the stamp with the binaries when backing up a cache.
+
+On hardware the first linked title run with the new layout initialized GNM, connected
+the pad and opened stereo output at 48 kHz. It skipped a compute program using
+`HSETP2_reg` and exited with code 70 at a `D24_UNORM_S8_UINT` depth/stencil blit.
+The driver reported a successful initialization submission. No game draw was confirmed.
+The driver copies linear image rows, but depth targets are tiled with distinct depth and
+stencil planes. Advertising general blit support would let an unsupported copy through.
 
 ## Write watch
 

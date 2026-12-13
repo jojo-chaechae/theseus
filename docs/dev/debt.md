@@ -401,13 +401,18 @@ AnyPS5's `TechnicalDebt.md`.
   about 1.5 GB in its first 40 s on Linux). `--target ps4-pkg` builds an installed application
   with 4.4 GiB of direct memory
   ([dev/ps4.md](ps4.md)). [portability]
+- Installed Switch builds use a fixed module address of 1 GiB to leave space for the host
+  executable. The layout is chosen at build time. A conflict at launch still fails the
+  mapping, and the package's guest PCs differ from the default disassembly by 0x38000000.
+  [portability]
 - The default `ps4-pkg` renderer only collects shader cache misses. The optional linked
   renderer depends on local driver and compiler forks ([PS4](ps4.md#linked-renderer)).
   Missing modules skip the affected draws or dispatches until the next launch. Presentation
   still reads back the image into guest memory. [portability] [perf]
 - The experimental vulkan-ps4 driver uses linear-aligned color images for DMA copies.
   Rows and their source and destination addresses must be four-byte aligned. Tiled depth
-  copies are unsupported. Compressed texture sampling and views of array and 3D subresources
+  copies are unsupported. The first linked title run stopped at a D24/S8 blit before
+  a confirmed draw. Compressed texture sampling and views of array and 3D subresources
   still need hardware coverage. Dynamic rendering supports one layer with no resolves.
   The driver lacks scaled Vulkan blits ([PS4 draw test](ps4.md#native-draw-test)). [portability]
 - `ps4-pkg`: guest memory comes from direct memory in 16 KiB pages that are never given back to

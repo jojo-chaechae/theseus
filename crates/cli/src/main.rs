@@ -129,15 +129,40 @@ struct Guest {
 }
 
 fn load(a: &Args) -> Result<(PathBuf, image::Image), String> {
-    let g = load_guest(a)?;
+    let g = load_guest(a, Target::LinuxX64)?;
     Ok((g.path, g.img))
 }
 
-fn load_guest(a: &Args) -> Result<Guest, String> {
+// Installed applications can occupy the start of the guest code region. Move every
+// module together before resolving hooks, applying relocations or lifting instructions.
+const PKG_CODE_SLIDE: u64 = 0x4000_0000 - switch1::title::CODE_BASE;
+
+fn place_modules(title: &mut switch1::title::Title, target: Target) {
+    if target == Target::Ps4Pkg {
+        for (base, _) in &mut title.modules {
+            *base += PKG_CODE_SLIDE;
+        }
+    }
+}
+
+// Accept both original discovery roots and misses from the installed build.
+fn package_roots(img: &image::Image, roots: &mut [u64]) {
+    for pc in roots {
+        if !img.is_exec(*pc)
+            && let Some(at) = pc.checked_add(PKG_CODE_SLIDE)
+            && img.is_exec(at)
+        {
+            *pc = at;
+        }
+    }
+}
+
+fn load_guest(a: &Args, target: Target) -> Result<Guest, String> {
     let p = a.positional.first().ok_or("no image given")?;
     let path = std::fs::canonicalize(p).map_err(|e| format!("{p}: {e}"))?;
     let (img, run, pack, config, title) = if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("nsp")) {
-        let t = load_switch1(a, &path)?;
+        let mut t = load_switch1(a, &path)?;
+        place_modules(&mut t, target);
         let modules = t
             .modules
             .iter()
@@ -685,7 +710,7 @@ fn build(args: &[String]) -> Result<(), String> {
         ],
     );
     let t = Target::of(&a)?;
-    let Guest { path, img, run, pack, config, title } = load_guest(&a)?;
+    let Guest { path, img, run, pack, config, title } = load_guest(&a, t)?;
     let game = match &title {
         Some((program, modules)) => gamepack::select(&gamepack::packs_dir(), *program, modules)?,
         None => None,
@@ -703,6 +728,9 @@ fn build(args: &[String]) -> Result<(), String> {
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
 
     let mut extra = roots(&a)?;
+    if t == Target::Ps4Pkg && title.is_some() {
+        package_roots(&img, &mut extra);
+    }
     if let Some(g) = &game {
         extra.extend(g.hooks.keys());
     }
@@ -922,4 +950,29 @@ fn package_and_payload_share_data_directory() {
     for bad in ["test", ".pkg", "..pkg", "...pkg"] {
         assert!(Target::Ps4Pkg.data_name(bad).is_err());
     }
+}
+
+#[test]
+fn package_moves_modules_and_original_roots_together() {
+    use switch1::title::{CODE_BASE, Title};
+    let module = |name: &str| switch1::nso::Nso {
+        name: name.into(),
+        build_id: [0; 32],
+        segments: [(0, vec![0; 16]), (0x1000, vec![0; 8]), (0x2000, vec![0; 8])],
+        bss_size: 0,
+    };
+    let mut title = Title {
+        program_id: 0,
+        npdm: vec![],
+        modules: vec![(CODE_BASE, module("rtld")), (CODE_BASE + 0x3000, module("main"))],
+    };
+    place_modules(&mut title, Target::Ps4);
+    assert_eq!(title.image().entry, CODE_BASE);
+    place_modules(&mut title, Target::Ps4Pkg);
+    let img = title.image();
+    assert_eq!(img.entry, 0x4000_0000);
+    assert_eq!(title.runtime_image().entry, img.entry);
+    let mut roots = [CODE_BASE + 0x3004, img.entry + 8, CODE_BASE + 0x1000, u64::MAX];
+    package_roots(&img, &mut roots);
+    assert_eq!(roots, [img.entry + 0x3004, img.entry + 8, CODE_BASE + 0x1000, u64::MAX]);
 }

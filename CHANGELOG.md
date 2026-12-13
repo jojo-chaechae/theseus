@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `ps4-pkg`: Switch modules now start at 1 GiB so large installed executables have room
+  below them. Existing `--roots` files still work.
+
 - `ps4-pkg`: `tools/ps4-vulkan.sh` builds an experimental linked Vulkan renderer with
   precompiled shader modules and platform input, audio and display. The runner replaces
   cached binaries on the console when the PC compiler changes.

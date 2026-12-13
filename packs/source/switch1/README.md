@@ -23,7 +23,7 @@ services a title needs to start.
 
 ## Layout
 
-Modules are placed one after another from `CODE_BASE` (0x8000000, the start of the 39-bit code
+By default modules are placed one after another from `CODE_BASE` (0x8000000, the start of the 39-bit code
 region) in the order rtld, main, subsdk0-9, sdk, each rounded up to a page. The image applies each
 module's dynamic relocations (RELA, JMPREL, RELR; RELATIVE, ABS64, GLOB_DAT, JUMP_SLOT, symbols
 resolved across modules in load order) as rtld would, and treats every relocated pointer into code
@@ -52,7 +52,9 @@ ideal core, address space type and 64-bit flag (u8 each), system resource size (
 The image the executable maps is unrelocated (`Title::runtime_image`): rtld relocates it at run
 time, as on the console.
 
-The address space is fixed: code from `0x8000000`, alias region `0x1000000000` (64 GiB), heap
+The code region starts at `0x8000000`. Installed PS4 builds place the first module at
+`0x40000000` to leave room for the host executable. The code region reported to the guest
+stays the same. The other regions are fixed: alias region `0x1000000000` (64 GiB), heap
 `0x2000000000` (6 GiB), stacks `0x2200000000` (2 GiB, the main stack at its base), thread local
 regions from `0x2300000000`, up to 2^39. The process starts with x0 = 0, x1 = the main thread's
 handle, TPIDRRO_EL0 = its 0x200-byte thread local region.

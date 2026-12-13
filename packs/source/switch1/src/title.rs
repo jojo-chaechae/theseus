@@ -7,9 +7,8 @@ use crate::nso::Nso;
 use crate::{Result, err, u32le, u64le};
 use std::path::Path;
 
-/// Where the first module is loaded. Horizon picks an ASLR address in the 39-bit code region;
-/// this is the region's start, which is also free on the hosts so far (guest address = host
-/// address).
+/// Start of the 39-bit code region. Horizon picks an ASLR address within it.
+/// The CLI can move all modules together before building the images for a host.
 pub const CODE_BASE: u64 = 0x800_0000;
 
 /// The order the loader places ExeFS modules in.

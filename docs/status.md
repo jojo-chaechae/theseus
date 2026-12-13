@@ -164,16 +164,19 @@ the front end on real code.
 `ps4` the `switch1` runtime builds and the reference game reaches its first frame headless in an
 ELF-loader payload, where it runs out of memory; it needs an installed application's budget
 (4.4 GiB of direct memory, measured). `--target ps4-pkg` builds one and `tools/ps4-pkg.py`
-installs it with the runtime data. The installed reference game reached frame 5,400 in a
+installs it with the runtime data. Installed Switch builds place guest code at 1 GiB to
+leave room for the executable and accept discovery roots from both layouts.
+The installed reference game reached frame 5,400 in a
 100-second headless run on the console. The counter tracks guest submissions.
 Installed apps now present frames through VideoOut with CPU color clears and 2D blits.
-The initial user's pad supplies player one. The reference game still presents uniform
-frames because shader draws are missing. Shaders are compiled on the PC for the console's
+The initial user's pad supplies player one. The default CPU renderer still presents
+uniform frames in the reference game because it skips shader draws. Shaders are compiled on the PC for the console's
 GPU and looked up there by hash ([dev/ps4.md](dev/ps4.md#shaders)). A standalone
 vulkan-ps4 test draws a textured triangle and clears a rectangle through dynamic rendering
 on hardware. An experimental [linked renderer](dev/ps4.md#linked-renderer) uses the same
-Vulkan draw code as the desktop build and loads precompiled modules from the cache. The
-game's audio plays without underruns once its interpreted code is lifted
+Vulkan draw code as the desktop build and loads precompiled modules from the cache.
+On the console it initialized GNM and stopped at a depth/stencil blit before a confirmed
+game draw. With the CPU renderer the game's audio plays without underruns once its interpreted code is lifted
 ([dev/ps4.md](dev/ps4.md#audio)). It runs at 25 frames per second, limited by CPU work on the
 render path ([dev/ps4.md](dev/ps4.md#frame-rate)). Its VP9 movies are decoded with FFmpeg linked
 into the build ([dev/ps4.md](dev/ps4.md#movies)) but are not seen until draws are.
