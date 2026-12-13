@@ -111,6 +111,13 @@ Each has its own number, bumped independently, and checked where two parts meet:
   toolchain; needs a SPIR-V → LLVM IR step) or Mesa's ACO (the compiler RADV ships for GCN; needs
   Mesa's NIR front end built for the builder host). Decide in 0.6.0 by prototyping both on one
   shader set.
+- `ps4` graphics base: our own GNM back end, or PS4-OpenGNM's vulkan-ps4 (a Vulkan 1.0 driver over
+  their opengnm library, MIT) with opengnm-psbc (SPIR-V → GCN through Mesa NIR and ACO, MIT, run on
+  firmware 9.00 hardware). Using it would let the existing Vulkan renderer run on the console, but
+  the renderer needs Vulkan 1.3 and dynamic rendering, which vulkan-ps4 does not offer. At least,
+  opengnm and opengnm-psbc are the reference for PM4 submission and shader compilation, and
+  opengnm-psbc may settle the shader question above. Decide at the start of 0.6.0, after reading
+  how complete vulkan-ps4 is then.
 - Apple and arm64 desktop work waits for community testers (Tier 3); revisit if the core team gets
   the hardware.
 
@@ -136,4 +143,4 @@ Each is one the maintainer owns and has dumped; the dumps' locations are in `loc
 
 | Target | Read first | License note |
 |---|---|---|
-| `ps4` | shadPS4 (libkernel and system library behaviour, GNM/PM4 packet formats, GCN), OpenOrbis PS4 toolchain (system library stubs, fake SELF), Mesa RADV/ACO and LLVM AMDGPU (GCN code generation), AMD's GCN 2 ISA manual | shadPS4 sources are GPL-2.0-or-later, OpenOrbis GPL-3.0, Mesa MIT, LLVM Apache-2.0 with LLVM exception: all compatible |
+| `ps4` | shadPS4 (libkernel and system library behaviour, GNM/PM4 packet formats, GCN), OpenOrbis PS4 toolchain (system library stubs, fake SELF), PS4-OpenGNM's opengnm, opengnm-psbc and vulkan-ps4 (GNM submission, SPIR-V → GCN), Mesa RADV/ACO and LLVM AMDGPU (GCN code generation), AMD's GCN 2 ISA manual | shadPS4 sources are GPL-2.0-or-later, OpenOrbis GPL-3.0, PS4-OpenGNM MIT, Mesa MIT, LLVM Apache-2.0 with LLVM exception: all compatible |
