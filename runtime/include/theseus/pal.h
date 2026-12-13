@@ -32,6 +32,23 @@ int pal_map_file(const char *path, const uint8_t **data, size_t *size);
 // Monotonic time in nanoseconds.
 uint64_t pal_now_ns(void);
 
+// Wall-clock time: nanoseconds since 1970-01-01 UTC.
+uint64_t pal_realtime_ns(void);
+
+// Sleeps for ns nanoseconds, or until pal_now_ns() reaches deadline_ns; a signal does not cut
+// either short.
+void pal_sleep_ns(uint64_t ns);
+void pal_sleep_until_ns(uint64_t deadline_ns);
+
+// Condition variables whose timed waits measure pal_now_ns (the host's default clock for them is
+// often the wall clock, and the constant that picks another differs between hosts). cond is a
+// pthread_cond_t *, mutex a pthread_mutex_t * (void * here so this header needs no host header):
+// pal_cond_init initializes cond; pal_cond_wait_until waits on it as pthread_cond_timedwait does,
+// until pal_now_ns() reaches deadline_ns, and returns 0 when woken (or spuriously) and 1 when the
+// deadline has passed.
+void pal_cond_init(void *cond);
+int pal_cond_wait_until(void *cond, void *mutex, uint64_t deadline_ns);
+
 // Address-keyed waiting (Linux futex, FreeBSD umtx): pal_wait sleeps while *addr == expected, at
 // most timeout_ns (negative: no limit). pal_wake wakes up to n waiters on addr (INT32_MAX: all).
 enum {

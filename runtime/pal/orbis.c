@@ -24,6 +24,7 @@ enum {
     FB_EEXIST = 17,
     FB_EINTR = 4,
     FB_ETIMEDOUT = 60,
+    FB_CLOCK_REALTIME = 0,
     FB_CLOCK_MONOTONIC = 4,
     FB_SIGBUS = 10,
     FB_SIGSEGV = 11,
@@ -62,6 +63,14 @@ int raise(int sig);
 int pthread_key_create(int *key, void (*destructor)(void *));
 void *pthread_getspecific(int key);
 int pthread_setspecific(int key, const void *value);
+// The attribute object is a pointer on FreeBSD; the condition variable's and the mutex's storage
+// is the caller's (pthread_cond_t, pthread_mutex_t: larger in the headers than a pointer).
+int pthread_condattr_init(void **a);
+int pthread_condattr_setclock(void **a, int clock);
+int pthread_condattr_destroy(void **a);
+int pthread_cond_init(void *c, void **a);
+int pthread_cond_timedwait(void *c, void *m, const struct fb_timespec *abstime);
+int nanosleep(const struct fb_timespec *t, struct fb_timespec *left);
 fb_ssize_t write(int fd, const void *buf, uint64_t n);
 _Noreturn void _exit(int code);
 // libSceLibcInternal
@@ -105,6 +114,39 @@ uint64_t pal_now_ns(void) {
     struct fb_timespec ts;
     clock_gettime(FB_CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+
+uint64_t pal_realtime_ns(void) {
+    struct fb_timespec ts;
+    clock_gettime(FB_CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+
+static struct fb_timespec timespec_of(uint64_t ns) {
+    return (struct fb_timespec){(int64_t)(ns / 1000000000u), (int64_t)(ns % 1000000000u)};
+}
+
+void pal_sleep_ns(uint64_t ns) { pal_sleep_until_ns(pal_now_ns() + ns); }
+
+// No clock_nanosleep before FreeBSD 11: a relative sleep, again after a signal.
+void pal_sleep_until_ns(uint64_t deadline_ns) {
+    for (uint64_t now; (now = pal_now_ns()) < deadline_ns;) {
+        struct fb_timespec ts = timespec_of(deadline_ns - now);
+        nanosleep(&ts, NULL);
+    }
+}
+
+void pal_cond_init(void *cond) {
+    void *a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, FB_CLOCK_MONOTONIC);
+    pthread_cond_init(cond, &a);
+    pthread_condattr_destroy(&a);
+}
+
+int pal_cond_wait_until(void *cond, void *mutex, uint64_t deadline_ns) {
+    struct fb_timespec ts = timespec_of(deadline_ns);
+    return pthread_cond_timedwait(cond, mutex, &ts) == FB_ETIMEDOUT;
 }
 
 int pal_wait(uint32_t *addr, uint32_t expected, int64_t timeout_ns) {

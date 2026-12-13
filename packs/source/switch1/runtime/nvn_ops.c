@@ -1,6 +1,7 @@
 // Observe the guest driver's calls. No lock spans a guest call (it may wait or call back).
 // Reserve serials at entry and deliver the completed prefix of each queue in order.
 #include "nvn_commands.h"
+#include "theseus/pal.h"
 
 #include <inttypes.h>
 #include <pthread.h>
@@ -131,9 +132,7 @@ LIFETIME(sync, SYNC)
 LIFETIME(window, WINDOW)
 
 static void report(uint64_t address, Stream *s, const NvnOp *op) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t now = ts.tv_sec * 1000000000ull + ts.tv_nsec;
+    uint64_t now = pal_now_ns();
     if (!s->since) {
         s->since = now;
         s->last_waits = host_waits;

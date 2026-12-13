@@ -14,7 +14,6 @@
 // The response holds a status per memory pool, voice, effect and sink, then performance,
 // behavior (errors) and render info. Layouts and decoding follow Eden's audio_core (see
 // THIRD_PARTY.md).
-#define _GNU_SOURCE // clock_nanosleep
 #include "horizon.h"
 
 #include <math.h>
@@ -645,8 +644,7 @@ static void *render_thread(void *arg) {
             event_signal(r->event);
             pthread_mutex_unlock(&klock);
         } else {
-            struct timespec ts = {0, 1000000};
-            nanosleep(&ts, NULL);
+            pal_sleep_ns(1000000);
         }
     }
     return NULL;

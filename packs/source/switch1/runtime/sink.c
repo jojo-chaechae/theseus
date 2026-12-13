@@ -20,11 +20,7 @@ struct Sink {
     FILE *dump;           // THESEUS_AUDIO: the frames as raw 16-bit samples
 };
 
-static uint64_t now_ns(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
-}
+static uint64_t now_ns(void) { return pal_now_ns(); }
 
 Sink *sink_open(uint32_t rate, uint32_t channels) {
     Sink *s = calloc(1, sizeof *s);

@@ -7,7 +7,6 @@
 // submissions queued before it (its rendering is then recorded for the host GPU, ahead of the
 // display's copy); the fence a title queues it with is not waited on. A
 // shown buffer is released as soon as the display has copied it, not at the next frame.
-#define _GNU_SOURCE // nanosleep
 #include "horizon.h"
 
 #include <stdio.h>
@@ -109,8 +108,7 @@ static void show(const uint8_t *gb, const int32_t crop[4], uint32_t transform) {
 
 static void *display_thread(void *arg) {
     (void)arg;
-    struct timespec next;
-    clock_gettime(CLOCK_MONOTONIC, &next);
+    uint64_t next = pal_now_ns();
     int shown_layer = -1;
     for (;;) {
         uint8_t frame[GRAPHIC_BUFFER];
@@ -119,12 +117,8 @@ static void *display_thread(void *arg) {
         uint64_t gpu_seq = 0;
         int have_frame = 0, shown_slot = -1;
         Layer *shown_on = NULL;
-        next.tv_nsec += tick_ns();
-        if (next.tv_nsec >= 1000000000) {
-            next.tv_nsec -= 1000000000;
-            next.tv_sec++;
-        }
-        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+        next += tick_ns();
+        pal_sleep_until_ns(next);
         pthread_mutex_lock(&vi.lock);
         for (int i = 0; i < MAX_LAYERS; i++) {
             Layer *l = &vi.layers[i];
@@ -162,10 +156,7 @@ static void vi_start(void) {
     pthread_mutex_lock(&vi.lock);
     if (!vi.started) {
         vi.started = 1;
-        pthread_condattr_t a;
-        pthread_condattr_init(&a);
-        pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-        pthread_cond_init(&vi.released, &a);
+        pthread_cond_init(&vi.released, NULL);
         pthread_t t;
         if (pthread_create(&t, NULL, display_thread, NULL) != 0) rt_fatal("switch1: vi: cannot start the display thread");
         pthread_detach(t);

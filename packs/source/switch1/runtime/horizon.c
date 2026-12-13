@@ -269,9 +269,8 @@ void plat_start(ThCtx *c, uint64_t stack_top) {
 // ---- supervisor calls --------------------------------------------------------------------
 
 uint64_t tick(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 19200000ull + (uint64_t)ts.tv_nsec * 192ull / 10000ull;
+    uint64_t ns = pal_now_ns();
+    return ns / 1000000000u * 19200000u + ns % 1000000000u * 192u / 10000u;
 }
 
 _Noreturn void unimplemented(ThCtx *c, uint32_t imm, const char *what) {

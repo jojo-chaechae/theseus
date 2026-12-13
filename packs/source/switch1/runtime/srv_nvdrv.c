@@ -2,7 +2,6 @@
 // number encodes the argument size and direction, as on Linux:
 //   bits 0-7 command, 8-15 group, 16-29 argument size, 30 written by the caller, 31 read back.
 // An ioctl works on its argument (the input buffer, copied in) and copies it back out.
-#define _GNU_SOURCE // clock_gettime
 #include "horizon.h"
 
 #include <stdio.h>
@@ -257,9 +256,7 @@ static uint32_t ctrl_gpu_ioctl(uint32_t group, uint32_t nr, uint8_t *a, Buf out2
         memcpy(a, w, 4);
         return NV_SUCCESS;
     case 0x1c: { // GetGpuTime: nanoseconds
-        struct timespec t;
-        clock_gettime(CLOCK_MONOTONIC, &t);
-        uint64_t ns = (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+        uint64_t ns = pal_now_ns();
         memcpy(a, &ns, 8);
         return NV_SUCCESS;
     }
@@ -280,7 +277,8 @@ static uint32_t syncpt[MAX_SYNCPOINTS];     // reached; read and written atomica
 static uint32_t syncpt_max[MAX_SYNCPOINTS]; // handed out; with nv_lock held
 static uint8_t syncpt_used[MAX_SYNCPOINTS];
 static pthread_mutex_t syncpt_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t syncpt_moved = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t syncpt_moved = PTHREAD_COND_INITIALIZER; // pal_cond_init'd at the first wait
+static int syncpt_moved_init;
 
 static uint32_t syncpt_alloc(void) {
     for (uint32_t i = 1; i < MAX_SYNCPOINTS; i++)
@@ -337,15 +335,16 @@ static uint32_t syncpt_submit(uint32_t id, uint32_t inc) {
 static int fence_wait(uint32_t id, uint32_t value, uint32_t ms) {
     if (fence_reached(id, value)) return 1;
     if (!ms) return 0;
-    struct timespec until;
-    clock_gettime(CLOCK_REALTIME, &until);
-    uint64_t ns = until.tv_nsec + (uint64_t)(ms == ~0u ? 10000 : ms) * 1000000;
-    until.tv_sec += ns / 1000000000;
-    until.tv_nsec = ns % 1000000000;
+    uint64_t until = pal_now_ns() + (uint64_t)(ms == ~0u ? 10000 : ms) * 1000000;
     pthread_mutex_unlock(&nv_lock);
     pthread_mutex_lock(&syncpt_lock);
-    int rc = 0;
-    while (!fence_reached(id, value) && rc == 0) rc = pthread_cond_timedwait(&syncpt_moved, &syncpt_lock, &until);
+    if (!syncpt_moved_init) {
+        // Before the first wait; broadcasts before it are under the same lock and wake no one.
+        pal_cond_init(&syncpt_moved);
+        syncpt_moved_init = 1;
+    }
+    int timed_out = 0;
+    while (!fence_reached(id, value) && !timed_out) timed_out = pal_cond_wait_until(&syncpt_moved, &syncpt_lock, until);
     pthread_mutex_unlock(&syncpt_lock);
     pthread_mutex_lock(&nv_lock);
     if (!fence_reached(id, value) && ms == ~0u)

@@ -4,6 +4,7 @@
 //   ipc.c      HIPC / CMIF messages, sessions and domains
 //   sm.c       the service manager and the list of services
 #pragma once
+#include "theseus/pal.h"
 #include "theseus/rt.h"
 
 #include <pthread.h>

@@ -4,7 +4,6 @@
 // a gamepad or else the display window's keyboard (rt/, switch1_input: buttons and both sticks),
 // a script (THESEUS_INPUT, see input_parse) and a recording (THESEUS_INPUT_REPLAY, see
 // replay_load). The keyboard has no right stick.
-#define _GNU_SOURCE // nanosleep
 #include "horizon.h"
 
 #include <stdio.h>
@@ -67,7 +66,7 @@ static struct {
     uint64_t hold_ms[MAX_PRESSES];
     uint64_t buttons[MAX_PRESSES];
     int n;
-    struct timespec start;
+    uint64_t start; // pal_now_ns
 } input;
 
 static uint64_t button_bit(const char *name, size_t len) {
@@ -81,7 +80,7 @@ static uint64_t button_bit(const char *name, size_t len) {
 
 static void input_parse(void) {
     const char *s = getenv("THESEUS_INPUT");
-    clock_gettime(CLOCK_MONOTONIC, &input.start);
+    input.start = pal_now_ns();
     if (!s) return;
     while (*s) {
         if (*s == ' ') {
@@ -114,9 +113,7 @@ static void input_parse(void) {
 }
 
 static uint64_t input_buttons(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    uint64_t ms = (uint64_t)(t.tv_sec - input.start.tv_sec) * 1000 + (uint64_t)((t.tv_nsec - input.start.tv_nsec) / 1000000);
+    uint64_t ms = (pal_now_ns() - input.start) / 1000000;
     uint64_t b = 0;
     for (int i = 0; i < input.n; i++)
         if (ms >= input.at_ms[i] && ms < input.at_ms[i] + input.hold_ms[i]) b |= input.buttons[i];
@@ -312,7 +309,7 @@ static void *sampler(void *arg) {
             lifo_push(OFF_NPAD + NP_SIXAXIS, six, SIXAXIS_STATE, s);
         }
         pthread_mutex_unlock(&hid.lock);
-        nanosleep(&(struct timespec){0, 4000000}, NULL);
+        pal_sleep_ns(4000000);
     }
     return NULL;
 }

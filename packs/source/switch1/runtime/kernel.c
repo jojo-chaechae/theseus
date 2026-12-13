@@ -89,12 +89,8 @@ enum { W_NONE, W_LOCK, W_CONDVAR, W_ARBITER, W_SYNC };
 
 static void thread_init(KObj *t) {
     t->type = K_THREAD;
-    pthread_condattr_t a;
-    pthread_condattr_init(&a);
-    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-    pthread_cond_init(&t->cond, &a);
-    pthread_cond_init(&t->pcond, &a);
-    pthread_condattr_destroy(&a);
+    pal_cond_init(&t->cond);
+    pal_cond_init(&t->pcond);
     if (nthreads == MAX_THREADS) rt_fatal("switch1: more than %d threads", MAX_THREADS);
     threads[nthreads++] = t;
 }
@@ -116,17 +112,11 @@ static void end_wait(KObj *t, uint32_t rc) {
 static uint32_t block(KObj *t, int64_t timeout) {
     t->waiting = 1;
     t->wait_seq = ++next_wait_seq;
-    struct timespec dl;
-    if (timeout > 0) {
-        clock_gettime(CLOCK_MONOTONIC, &dl);
-        dl.tv_sec += timeout / 1000000000;
-        dl.tv_nsec += timeout % 1000000000;
-        if (dl.tv_nsec >= 1000000000) dl.tv_sec++, dl.tv_nsec -= 1000000000;
-    }
+    uint64_t dl = timeout > 0 ? pal_now_ns() + (uint64_t)timeout : 0;
     while (t->waiting) {
         if (timeout < 0) {
             pthread_cond_wait(&t->cond, &klock);
-        } else if (pthread_cond_timedwait(&t->cond, &klock, &dl) == ETIMEDOUT && t->waiting) {
+        } else if (pal_cond_wait_until(&t->cond, &klock, dl) && t->waiting) {
             end_wait(t, RC_TIMED_OUT);
         }
     }
@@ -598,7 +588,7 @@ _Noreturn void svc_exit_thread(void) {
     t->exited = 1;
     sync_notify();
     pthread_mutex_unlock(&klock);
-    if (t == &main_thread) _exit(0); // see docs/dev/debt.md
+    if (t == &main_thread) pal_exit(0); // see docs/dev/debt.md
     rt_thread_exit();
 }
 
@@ -607,8 +597,7 @@ void svc_sleep_thread(ThCtx *c) {
     if (ns <= 0) {
         sched_yield(); // 0, -1, -2: yield variants
     } else {
-        struct timespec ts = {ns / 1000000000, ns % 1000000000};
-        while (nanosleep(&ts, &ts) && errno == EINTR) {}
+        pal_sleep_ns((uint64_t)ns);
     }
 }
 
@@ -723,11 +712,9 @@ void svc_set_thread_activity(ThCtx *c) {
         pthread_cond_broadcast(&t->pcond);
     } else {
         __atomic_store_n(&t->pause_req, 1, __ATOMIC_SEQ_CST);
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        ts.tv_sec += 5;
+        uint64_t dl = pal_now_ns() + 5000000000u;
         while (!t->parked && !t->exited && !__atomic_load_n(&t->in_svc, __ATOMIC_SEQ_CST) && t->started)
-            if (pthread_cond_timedwait(&t->pcond, &klock, &ts)) break;
+            if (pal_cond_wait_until(&t->pcond, &klock, dl)) break;
     }
     pthread_mutex_unlock(&klock);
     c->x[0] = RC_SUCCESS;

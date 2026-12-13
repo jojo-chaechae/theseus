@@ -2,7 +2,6 @@
 // named by a tag, and gets them back as released once played. The samples go to the audio sink
 // (sink.c) as it drains, so the title is paced by the output device; a buffer is released when
 // the sink has played its last frame.
-#define _GNU_SOURCE // clock_nanosleep
 #include "horizon.h"
 
 #include <stdlib.h>
@@ -45,13 +44,11 @@ typedef struct {
 
 static void *play_thread(void *arg) {
     Out *o = arg;
-    struct timespec next;
-    clock_gettime(CLOCK_MONOTONIC, &next);
+    uint64_t next = pal_now_ns();
     int16_t chunk[CHUNK_FRAMES * 6];
     for (;;) {
-        next.tv_nsec += TICK_NS;
-        while (next.tv_nsec >= 1000000000) next.tv_nsec -= 1000000000, next.tv_sec++;
-        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+        next += TICK_NS;
+        pal_sleep_until_ns(next);
         int released = 0;
         pthread_mutex_lock(&o->lock);
         if (o->started) {

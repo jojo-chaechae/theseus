@@ -42,10 +42,9 @@ static void time_init(void) {
         void *view;
         tm.shmem = shmem_new(0x1000, &view);
         tm.view = view;
-        struct timespec now;
-        clock_gettime(CLOCK_REALTIME, &now);
+        int64_t now = (int64_t)(pal_realtime_ns() / 1000000000u);
         int64_t steady = steady_seconds();
-        tm.user = (ClockContext){now.tv_sec - steady, {steady, {source_id[0], source_id[1]}}};
+        tm.user = (ClockContext){now - steady, {steady, {source_id[0], source_id[1]}}};
         tm.network = tm.user;
         SteadyPoint base = {0, {source_id[0], source_id[1]}}; // base time 0 ns: steady = uptime
         shm_write(0x00, &base, sizeof base);

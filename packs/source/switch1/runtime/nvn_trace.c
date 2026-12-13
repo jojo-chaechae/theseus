@@ -47,11 +47,7 @@ static _Atomic uint32_t nprocs;
 static pthread_mutex_t procs_lock = PTHREAD_MUTEX_INITIALIZER;
 
 
-static uint64_t now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
+static uint64_t now_ns(void) { return pal_now_ns(); }
 
 static ThGuestFn guest(ThCtx *c, Proc *p) {
     ThGuestFn fn = atomic_load_explicit(&p->fn, memory_order_relaxed);
