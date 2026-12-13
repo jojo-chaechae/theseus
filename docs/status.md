@@ -168,6 +168,7 @@ installs it with the runtime data. The installed reference game reached frame 5,
 100-second headless run on the console. The counter tracks guest submissions.
 Installed apps now present frames through VideoOut with CPU color clears and 2D blits.
 The initial user's pad supplies player one. The reference game still presents uniform
-frames because shader draws are missing. AudioOut accepted a non-silent test tone. The game
+frames because shader draws are missing. Shaders are compiled on the PC for the console's
+GPU and looked up there by hash ([dev/ps4.md](dev/ps4.md#shaders)); no draw uses them yet. AudioOut accepted a non-silent test tone. The game
 opened the port but produced no non-silent samples during the 45-second test
 ([dev/ps4.md](dev/ps4.md#audio)).

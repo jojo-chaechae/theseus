@@ -9,11 +9,13 @@ pub mod render {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use switch1_gpu::blit::{self, Area};
+    use switch1_gpu::shader::{Options, Stage};
 
     #[derive(Default)]
     pub struct Renderer {
         src: Vec<u8>,
         dst: Vec<u8>,
+        shaders: crate::shader_cache::Cache,
     }
 
     fn rgba(s: Surface) -> bool {
@@ -106,7 +108,13 @@ pub mod render {
             }
             write(dst, &self.dst);
         }
-        pub fn draw(&mut self, _d: &Draw) {
+        /// Draws are not rendered yet; their programs are looked up in the compiled shader cache,
+        /// so the PC can compile the ones it lacks.
+        pub fn draw(&mut self, d: &Draw) {
+            self.shaders.program(Stage::Vertex, d.vertex, &d.vertex_options(0));
+            if let Some(va) = d.fragment {
+                self.shaders.program(Stage::Fragment, va, &Options::default());
+            }
             skipped("a draw")
         }
         pub fn dispatch(&mut self, _d: &Dispatch) {

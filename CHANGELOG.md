@@ -4,6 +4,11 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `ps4-pkg`: look up precompiled shaders on the console. Translated programs are named by a
+  SPIR-V hash and loaded from `shaders/<base|neo>/`. Missing ones are written out, and
+  `tools/ps4-pkg.py` compiles them on the PC with opengnm-psbc for the next run. Draws are
+  still not rendered.
+
 - `ps4-pkg`: play PCM through AudioOut. Mix mono, stereo and six-channel sources into stereo,
   with conversion from 32 to 48 kHz.
 

@@ -3198,16 +3198,8 @@ impl Renderer {
         }
 
         // Programs.
-        let mut attribs = [AttribType::Float; 32];
-        for (i, t) in attribs.iter_mut().enumerate() {
-            *t = match r[0x458 + i] >> 27 & 7 {
-                3 => AttribType::Sint,
-                4 => AttribType::Uint,
-                _ => AttribType::Float,
-            };
-        }
-        let minus_one = r[0x35f] == 0;
-        let vo = Options { descriptor_set: 0, attribs, depth_minus_one_to_one: minus_one, ..Default::default() };
+        let vo = d.vertex_options(0);
+        let (attribs, minus_one) = (vo.attribs, vo.depth_minus_one_to_one);
         let vi = self.shader(Stage::Vertex, d.vertex, &vo);
         let fo = Options { descriptor_set: 1, ..Default::default() };
         let fi = d.fragment.map(|va| self.shader(Stage::Fragment, va, &fo));

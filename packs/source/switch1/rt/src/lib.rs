@@ -37,6 +37,8 @@ use display::{DUMP_ON, host_gpu};
 #[cfg(not(feature = "host"))]
 mod portable;
 #[cfg(not(feature = "host"))]
+mod shader_cache;
+#[cfg(not(feature = "host"))]
 use portable::render;
 
 unsafe extern "C" {

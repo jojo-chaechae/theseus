@@ -401,6 +401,13 @@ AnyPS5's `TechnicalDebt.md`.
   about 1.5 GB in its first 40 s on Linux). `--target ps4-pkg` builds an installed application
   with 4.4 GiB of direct memory
   ([dev/ps4.md](ps4.md)). [portability]
+- `ps4-pkg`: shader draws are not rendered. Programs are translated and looked up in the
+  precompiled cache, and missing ones are written out for the PC. No GNM submission uses
+  the binaries yet. The compiler (opengnm-psbc) needs a local Mesa lowering change
+  ([dev/ps4.md](ps4.md#shaders)) and is built outside the repository. Compute programs are
+  not looked up; psbc writes only vertex and fragment headers. A program in the cache is
+  checked against guest memory on every draw
+  ([shader_cache.rs](../../packs/source/switch1/rt/src/shader_cache.rs)). [portability] [perf]
 - `ps4-pkg`: guest memory comes from direct memory in 16 KiB pages that are never given back to
   the system, only reused. The heap competes for direct memory and falls back to the
   440 MiB flexible pool shared with host stacks and shared memory. Only the runtime's own

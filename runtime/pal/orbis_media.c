@@ -4,10 +4,13 @@
 #include "theseus/rt.h"
 #include <string.h>
 
+#include <orbis/libkernel.h>
+
+int pal_gpu_neo(void) { return sceKernelIsNeoMode() == 1; }
+
 #ifdef THESEUS_PAL_ORBIS_APP
 int pal_media_available(void) { return 1; }
 #include <orbis/VideoOut.h>
-#include <orbis/libkernel.h>
 
 enum { WIDTH = 1920, HEIGHT = 1080, BUFFERS = 2, ALIGN = 2 << 20 };
 static struct {

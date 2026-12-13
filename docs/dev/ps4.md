@@ -174,6 +174,31 @@ The log cannot verify speaker volume or audible quality. In a separate 45-second
 run the port opened and the pad connected, but no non-silent block was logged through
 frame 1,440. Game audio remains unverified.
 
+## Shaders
+
+The console does not compile shaders: it would need Mesa's compiler in the runtime, and each
+new program would stall a frame on the console's CPU. The PC compiles them instead, and a
+title's compiled shaders can be kept and copied like any folder.
+
+On a draw, the runtime translates the vertex and fragment programs to SPIR-V as the host
+renderer does, both with descriptor set 0, and names each by a hash of its SPIR-V
+([shader_cache.rs](../../packs/source/switch1/rt/src/shader_cache.rs)). It looks for
+`/data/theseus/<name>/shaders/<mode>/<hash>.<stage>.sb`, where the mode is `base`, or `neo`
+on a PS4 Pro in its Pro mode (`sceKernelIsNeoMode`). Without that binary it writes the
+SPIR-V to `shaders/miss/<hash>.<stage>.spv`. Draws are still not rendered.
+
+`tools/ps4-pkg.py` fetches the misses after a run into a store on the PC (`<work>/shaders`,
+or `--shaders DIR`), compiles each for both modes and sends the binaries before the next start
+([ps4_shaders.py](../../tools/ps4_shaders.py)). A translator change changes the hash; a
+different compiler binary compiles the whole store again. The compiler is
+[opengnm-psbc](https://github.com/PS4-OpenGNM/opengnm-psbc) (MIT), built on the PC and set
+as `[tools] psbc` in `local.toml`. Its Mesa ACO back end does not lower the translator's
+indexed control-flow stack array: it needs `nir_lower_indirect_derefs_to_if_else_trees`
+followed by `nir_lower_vars_to_ssa` again after `radv_postprocess_nir`, just before ACO.
+With that change, all 37 of the reference game's early programs compile for both modes.
+psbc lays out descriptor set 0 at 64 bytes per binding: 16-byte buffer descriptors and
+48-byte image-and-sampler pairs.
+
 ## Write watch
 
 - No `userfaultfd` (FreeBSD). `mprotect` read-only plus a SIGSEGV handler that unprotects and

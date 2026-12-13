@@ -14,10 +14,12 @@ steps, each of which stops the run when it fails:
    connects, since the PC's firewall may refuse connections the other way. What arrives is
    printed until the exit code line the runtime's PAL writes, the connection closes, or --timeout
    seconds pass.
+6. Programs the console had no compiled shader for are fetched into the shader store and compiled
+   (tools/ps4_shaders.py); their binaries go to the console before the next start.
 
 The title ID is read from the package's content ID.
 
-usage: tools/ps4-pkg.py <pkg> [--work DIR] [--timeout SECONDS] [--no-upload] [--no-install]
+usage: tools/ps4-pkg.py <pkg> [--work DIR] [--shaders DIR] [--timeout SECONDS] [--no-upload] [--no-install]
 """
 
 import argparse
@@ -38,6 +40,7 @@ ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 from difftest import Ps4  # noqa: E402
 from ps4_data import upload_data  # noqa: E402
+from ps4_shaders import compile_store, fetch_misses, send_binaries  # noqa: E402
 
 LOG_PORT = 9026  # THESEUS_LOG_PORT in runtime/pal/orbis.c
 
@@ -156,7 +159,7 @@ def install(ps4, port, path):
 
 
 def output(ps4, port, timeout):
-    """The application's output from its log port; exits with its exit code."""
+    """The application's output from its log port; returns its exit code."""
     end = time.monotonic() + 60
     while True:
         try:
@@ -177,21 +180,22 @@ def output(ps4, port, timeout):
                 continue
             if not d:
                 say("the connection closed without an exit code (the console's kernel log has the report)")
-                sys.exit(1)
+                return 1
             sys.stdout.buffer.write(d)
             sys.stdout.flush()
             tail = (tail + d)[-256:]
             at = tail.rfind(Ps4.EXIT)
             if at >= 0 and b"\n" in tail[at:]:
-                sys.exit(int(tail[at + len(Ps4.EXIT):].split()[0]))
+                return int(tail[at + len(Ps4.EXIT) :].split()[0])
     say(f"stopped reading after {timeout:g} s")
-    sys.exit(124)
+    return 124
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("pkg", type=pathlib.Path)
     ap.add_argument("--work", type=pathlib.Path, help="the build's --work folder (default: <pkg>.work)")
+    ap.add_argument("--shaders", type=pathlib.Path, help="the shader store (default: <work>/shaders)")
     ap.add_argument("--timeout", type=float, default=0, help="stop reading after this many seconds (0: never)")
     ap.add_argument("--no-upload", action="store_true", help="install the package already on the console")
     ap.add_argument("--no-install", action="store_true", help="start the installed title again")
@@ -202,11 +206,14 @@ def main():
     ps4 = Ps4(1)
     tid = title_id(a.pkg)
     elf = ctl_payload(ps4.work_dir)
+    work = a.work or pathlib.Path(f"{a.pkg}.work")
+    if a.work and not work.is_dir():
+        die(f"missing work directory: {work}")
+    store = a.shaders or work / "shaders"
+    compile_store(store)
+    send_binaries(ps4, a.pkg.stem, store)
     if not a.no_install:
         if not a.no_upload:
-            work = a.work or pathlib.Path(f"{a.pkg}.work")
-            if a.work and not work.is_dir():
-                die(f"missing work directory: {work}")
             upload_data(ps4, work, a.pkg.stem)
             upload(ps4, a.pkg)
         ctl(ps4, elf, "kill", f"uninstall {tid}")
@@ -214,7 +221,10 @@ def main():
         ctl(ps4, elf, f"uri psgm:play?id={tid}")
     else:
         ctl(ps4, elf, "kill", f"uri psgm:play?id={tid}")
-    output(ps4, LOG_PORT, a.timeout)
+    code = output(ps4, LOG_PORT, a.timeout)
+    if fetch_misses(ps4, a.pkg.stem, store) and not compile_store(store):
+        say("the new binaries go to the console with the next start")
+    sys.exit(code)
 
 
 if __name__ == "__main__":

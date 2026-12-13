@@ -138,6 +138,23 @@ pub struct Draw<'a> {
     pub trace: bool,
 }
 
+impl Draw<'_> {
+    /// The vertex program's attribute types, from the vertex attribute formats.
+    pub fn attribs(&self) -> [shader::AttribType; 32] {
+        std::array::from_fn(|i| match self.regs[0x458 + i] >> 27 & 7 {
+            3 => shader::AttribType::Sint,
+            4 => shader::AttribType::Uint,
+            _ => shader::AttribType::Float,
+        })
+    }
+
+    /// The vertex program's options, with its constant buffers and textures in `set`.
+    pub fn vertex_options(&self, set: u32) -> shader::Options {
+        let depth_minus_one_to_one = self.regs[0x35f] == 0;
+        shader::Options { descriptor_set: set, attribs: self.attribs(), depth_minus_one_to_one, ..Default::default() }
+    }
+}
+
 /// A compute launch as the compute engine's registers and the launch descriptor describe it.
 pub struct Dispatch<'a> {
     /// The compute engine's registers.

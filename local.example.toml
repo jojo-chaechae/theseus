@@ -27,3 +27,8 @@ klog_port = 3232                  # kernel log stream, including crash reports
 installer_port = 12800            # package installer service (nexHEN), for tools/ps4-pkg.py
 payload_dir = "/data/nexHEN/payloads"
 work_dir = "/data/theseus"        # where test payloads write their results
+
+[tools]
+# opengnm-psbc, the SPIR-V to PS4 GPU compiler, built on this PC (docs/dev/ps4.md). Compiles the
+# console's shaders in tools/ps4-pkg.py runs.
+psbc = ""
