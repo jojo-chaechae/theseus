@@ -4,6 +4,13 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `ps4`: Switch titles build with `--target ps4` (the `switch1` runtime without its host GPU,
+  display and audio), and `tools/ps4-run.py` uploads the RomFS and fonts, sends the payload and
+  prints its output. On the console the reference game starts its services and threads and
+  presents its first frame (not shown), then runs out of the ELF-loader process's memory.
+  PAL: the host stack size for guest threads (8 MiB on the PS4); the Orbis PAL supplies
+  `clock_nanosleep` and `pthread_setname_np` for Rust's standard library.
+
 - `switch1`: guest memory works on hosts whose pages are larger than Horizon's 4 KiB (16 KiB on
   the PS4 and Apple arm64): a host page is mapped while it backs a guest page, MapMemory copies
   instead of moving pages, and shared memory the host cannot map as itself is a copy kept current

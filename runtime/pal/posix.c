@@ -31,6 +31,8 @@ size_t pal_page_size(void) {
     return page;
 }
 
+size_t pal_thread_stack_size(void) { return 64u << 20; }
+
 int pal_map_fixed(uint64_t addr, uint64_t size) {
     void *p = mmap((void *)addr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (p == MAP_FAILED) return errno;

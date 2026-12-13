@@ -25,6 +25,11 @@ size_t pal_page_size(void);
 // error number (for strerror).
 int pal_map_fixed(uint64_t addr, uint64_t size);
 
+// The host stack size for threads that run guest code (guest calls are host calls, so guest
+// recursion runs on it): large where address space costs nothing until touched (64 MiB on Linux),
+// smaller where reserving it counts against the process's memory (8 MiB on the PS4).
+size_t pal_thread_stack_size(void);
+
 // Maps size bytes read-write and zero-filled anywhere; NULL when it cannot.
 void *pal_map(size_t size);
 

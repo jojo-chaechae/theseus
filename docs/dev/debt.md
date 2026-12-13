@@ -396,9 +396,16 @@ AnyPS5's `TechnicalDebt.md`.
   installed tool ([main.rs](../../crates/cli/src/main.rs)). [builder]
 - The native libraries the Rust runtime needs are a fixed Linux list in the builder, not taken from
   the target ([main.rs](../../crates/cli/src/main.rs)). [builder] [portability]
-- `switch1` does not build for `ps4`: its guest memory
-  ([horizon.c](../../packs/source/switch1/runtime/horizon.c)) uses Linux mapping calls outside
-  the PAL ([main.rs](../../crates/cli/src/main.rs) `rtlib`). [portability]
+- `switch1` on `ps4` runs as an ELF-loader payload only, whose process has about 1.47 GB in all:
+  the reference game presents its first frame and then fails to map physical memory (it maps
+  about 1.5 GB in its first 40 s on Linux). An installed application (fpkg) has more; the builder
+  does not make one ([dev/ps4.md](ps4.md)). [portability]
+- `ps4`: the files a Switch title's build writes beside the image are read from
+  `/data/theseus/<exe name>/` on the console, a fixed path, and get there through
+  [ps4-run.py](../../tools/ps4-run.py) ([main.rs](../../crates/cli/src/main.rs)). [builder]
+- Host threads that run guest code get 8 MiB stacks on `ps4` (64 MiB on Linux), as reserved
+  address space counts against its memory; deep guest recursion overflows sooner there
+  ([orbis.c](../../runtime/pal/orbis.c)). [portability]
 - Shared libraries are not loaded on `ps4` (`pal_dlopen` fails), so Opus audio is silent and
   movies stay blank there; write watches are Linux-only, so elsewhere every texture check hashes
   ([orbis.c](../../runtime/pal/orbis.c),

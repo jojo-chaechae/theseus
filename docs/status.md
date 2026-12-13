@@ -161,6 +161,6 @@ the front end on real code.
 ## Then
 
 0.4.0, the `switch1` OS layer on `linux-x64` and `ps4` ([roadmap.md](roadmap.md#milestones)). On
-`ps4` that starts with the `switch1` runtime: its `__thread` state and Linux calls move behind the
-platform layer, and its memory layout fits the console's budget (a 2 GiB reservation fails there,
-[dev/ps4.md](dev/ps4.md#memory)).
+`ps4` the `switch1` runtime builds and the reference game reaches its first frame headless in an
+ELF-loader payload, where it runs out of memory; it needs an installed application's budget
+([dev/ps4.md](dev/ps4.md#memory)).

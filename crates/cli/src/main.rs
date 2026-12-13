@@ -519,7 +519,7 @@ fn rtlib(pack: &str, t: Target) -> Result<(PathBuf, &'static [&'static str]), St
     let (name, libs): (_, &[&str]) = match (pack, t) {
         ("switch1", Target::LinuxX64) => ("libtheseus_switch1_rt.a", &["-lSDL3"]),
         (_, Target::LinuxX64) => ("libtheseus_rt.a", &[]),
-        ("switch1", Target::Ps4) => return Err("the switch1 platform pack does not run on ps4 yet".into()),
+        ("switch1", Target::Ps4) => ("x86_64-theseus-ps4/release/libtheseus_switch1_rt.a", &[]),
         (_, Target::Ps4) => ("x86_64-theseus-ps4/release/libtheseus_rt.a", &[]),
     };
     let p = match std::env::var_os("THESEUS_RTLIB") {
@@ -650,15 +650,20 @@ fn build(args: &[String]) -> Result<(), String> {
         switch1::sysdata::write(&work).map_err(|e| e.to_string())?;
         switch1_fonts(&a, &work)?;
     }
+    let exe_name = out.file_name().map_or("".into(), |n| n.to_string_lossy().into_owned());
     let meta = llvm::ModuleMeta {
         entry: img.entry,
-        image_path: image_path.display().to_string(),
+        // Where the runtime looks for the files written beside the image (romfs.bin, fonts.bin,
+        // save data). The ps4 build embeds the image itself; the rest goes to the console by hand
+        // (tools/ps4-run.py).
+        image_path: match t {
+            Target::LinuxX64 => image_path.display().to_string(),
+            Target::Ps4 => format!("/data/theseus/{exe_name}/guest.elf"),
+        },
         miss_log: match (a.value("--miss-log"), t) {
             (Some(m), _) => m.to_string(),
             (None, Target::LinuxX64) => format!("{}.misses", out_abs.display()),
-            (None, Target::Ps4) => {
-                format!("/data/theseus/{}.misses", out.file_name().map_or("".into(), |n| n.to_string_lossy()))
-            }
+            (None, Target::Ps4) => format!("/data/theseus/{exe_name}.misses"),
         },
         sync: sync_policy(&a),
         platform_config: config,

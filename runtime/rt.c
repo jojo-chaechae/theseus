@@ -293,7 +293,7 @@ void rt_thread_spawn(const ThCtx *init, void *data) {
     pthread_attr_t a;
     pthread_attr_init(&a);
     // Guest calls are host calls, so guest recursion runs on this stack.
-    pthread_attr_setstacksize(&a, 64u << 20);
+    pthread_attr_setstacksize(&a, pal_thread_stack_size());
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     pthread_t th;
     int e = pthread_create(&th, &a, thread_main, t);

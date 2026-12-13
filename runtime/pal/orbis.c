@@ -31,6 +31,7 @@ enum {
     FB_SEEK_END = 2,
     FB_EEXIST = 17,
     FB_EINTR = 4,
+    FB_EINVAL = 22,
     FB_ETIMEDOUT = 60,
     FB_CLOCK_REALTIME = 0,
     FB_CLOCK_MONOTONIC = 4,
@@ -103,6 +104,8 @@ size_t pal_page_size(void) {
     return page;
 }
 
+size_t pal_thread_stack_size(void) { return 8u << 20; }
+
 int pal_map_fixed(uint64_t addr, uint64_t size) {
     // As a hint, which FreeBSD honors when the range is free: MAP_FIXED would replace a mapping.
     void *p = mmap((void *)addr, size, FB_PROT_READ | FB_PROT_WRITE, FB_MAP_PRIVATE | FB_MAP_ANON, -1, 0);
@@ -123,7 +126,7 @@ void pal_unmap(uint64_t addr, uint64_t size) { munmap((void *)addr, size); }
 
 // shm_open(SHM_ANON): an object no other process can open (docs/dev/ps4.md).
 int pal_shm_new(uint64_t size) {
-    int fd = shm_open((const char *)1, FB_O_RDWR | FB_O_CLOEXEC, 0600);
+    int fd = shm_open((const char *)1, FB_O_RDWR, 0600); // FreeBSD 9 refuses O_CLOEXEC here
     if (fd < 0) return -1;
     if (ftruncate(fd, (int64_t)size) != 0) {
         int e = *__error();
@@ -251,6 +254,21 @@ void pal_sleep_until_ns(uint64_t deadline_ns) {
         struct fb_timespec ts = timespec_of(deadline_ns - now);
         nanosleep(&ts, NULL);
     }
+}
+
+// Rust's standard library is built for FreeBSD 12 or later (tools/ps4/x86_64-theseus-ps4.json) and
+// calls these, which FreeBSD 9 lacks: clock_nanosleep for thread::sleep (relative, on the
+// monotonic clock), pthread_setname_np for named threads (names are not kept).
+int clock_nanosleep(int clock, int flags, const struct fb_timespec *t, struct fb_timespec *left) {
+    (void)left;
+    if (clock != FB_CLOCK_MONOTONIC || flags) return FB_EINVAL;
+    pal_sleep_ns((uint64_t)t->tv_sec * 1000000000u + (uint64_t)t->tv_nsec);
+    return 0;
+}
+
+int pthread_setname_np(void *thread, const char *name) {
+    (void)thread, (void)name;
+    return 0;
 }
 
 void pal_cond_init(void *cond) {

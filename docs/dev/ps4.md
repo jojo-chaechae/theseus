@@ -20,9 +20,15 @@ console's address and ports are in `local.toml` (`[consoles.ps4]`, see `local.ex
 `OO_PS4_TOOLCHAIN` pointing at its `PS4Toolchain` directory) for its headers and the stub
 libraries it links against, and the runtime's Rust half built for the console first:
 `tools/ps4-rtlib.sh` (nightly with `rust-src`; the standard library is rebuilt for
-[x86_64-theseus-ps4.json](../../tools/ps4/x86_64-theseus-ps4.json)). `switch1` does not build for
-`ps4` yet. `tools/difftest.py --target ps4` runs the test programs on the console;
-`--build-only` builds them without one, as CI does.
+[x86_64-theseus-ps4.json](../../tools/ps4/x86_64-theseus-ps4.json)). `tools/difftest.py --target
+ps4` runs the test programs on the console; `--build-only` builds them without one, as CI does.
+
+A Switch title builds for `ps4` with the `switch1` runtime's null renderer (no GNM back end yet):
+nothing is shown, played or read from a controller. The payload carries the guest image; the
+RomFS, fonts and system data stay files, which the runtime reads from `/data/theseus/<exe
+name>/`. `tools/ps4-run.py <exe>` uploads them there over FTP (once; 1.3 GB for the reference
+game at about 6 MiB/s), sends the payload and prints its output. The reference game starts its
+services and threads and presents its first frame, then runs out of memory (see Memory).
 
 - The loader binds imports by symbol name, through the module names in `DT_NEEDED`:
   `libkernel_sys.sprx` (system calls, pthreads) and `libSceLibcInternal.sprx` (the C library)
@@ -54,6 +60,8 @@ Measured in an ELF-loader process. An installed application (fpkg) has a larger 
 - A fixed mapping at an address that is 4 KiB but not 16 KiB aligned fails (EINVAL). Horizon maps
   in 4 KiB pages, so the `switch1` runtime counts the guest pages each host page backs and maps a
   host page while it backs any; `THESEUS_HOST_PAGE=16384` does the same on Linux, to try it there.
+- A guest thread's host stack is 8 MiB here, not 64 MiB: about 20 threads at 64 MiB do not fit.
+- `shm_open` refuses `O_CLOEXEC` (EINVAL).
 - Address space counts against the budget even when reserved `PROT_NONE`: 1 GiB maps, 2 GiB does
   not (ENOMEM), anonymous or fixed. The `switch1` runtime cannot reserve its whole 39-bit layout.
 - Anonymous shared memory (`shm_open(SHM_ANON)`) maps twice and the views alias, the stand-in for
