@@ -90,6 +90,9 @@ AnyPS5's `TechnicalDebt.md`.
 - On the PS4 the exit code reaches the sender only as a last stderr line from the PAL, and stdout
   and stderr arrive merged: a program whose own stderr output matters cannot be told apart
   ([orbis.c](../../runtime/pal/orbis.c)). [correctness]
+- On the PS4 the runtime's allocator ([orbis.c](../../runtime/pal/orbis.c)) never returns small
+  blocks' memory to the system, rounds them up to a power of two, and takes one lock for every
+  thread. [perf]
 - On the PS4 the guest image is embedded in the payload: the runtime cannot load another image,
   and every image change means a new build. [builder]
 - Guest thread exit longjmps to the thread's start, skipping the lifted and interpreted frames:

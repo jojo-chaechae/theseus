@@ -33,6 +33,8 @@ libraries it links against, and the runtime's Rust half built for the console fi
 - The OpenOrbis headers are musl's, with Linux constants and structures, while the system
   libraries are FreeBSD's. The Orbis PAL ([orbis.c](../../runtime/pal/orbis.c)) includes none of
   them and declares the FreeBSD calls and values it uses.
+- The C library's heap in an ELF-loader process is about 3 MB; a 192 KiB request already fails.
+  The Orbis PAL defines `malloc` and the rest itself, on `mmap`.
 - The payload's stdout and stderr, merged, come back on the TCP connection it was sent on; the
   exit code does not, so the PAL writes it last, as a line `\x1etheseus-exit N` on stderr.
 - The guest image is embedded in the payload; `THESEUS_IMAGE` cannot be set. The miss log goes to

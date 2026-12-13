@@ -155,6 +155,137 @@ _Noreturn void pal_exit(int code) {
     _exit(code);
 }
 
+// The C library's allocator, replaced: its heap in an ELF-loader process is about 3 MB. Defined
+// here, these bind the runtime's own calls (C and Rust); the console's libraries keep theirs.
+//
+// Blocks up to 128 KiB come from power-of-two size classes carved from 1 MiB mappings, with freed
+// blocks kept on a list per class; larger ones are mappings of their own. Every block starts with
+// a 16-byte header; an over-aligned block points back to the block it was cut from.
+
+enum { HEAP_CLASSES = 13, HEAP_MIN = 32, HEAP_CHUNK = 1 << 20, HEAP_LARGE = 0xff, HEAP_ALIGNED = 0xfe };
+
+typedef struct {
+    uint64_t size; // usable bytes; for HEAP_ALIGNED, the address of the outer block
+    uint64_t kind; // size class, HEAP_LARGE or HEAP_ALIGNED
+} HeapHdr;
+
+static struct {
+    int lock;
+    void *free[HEAP_CLASSES];
+    char *bump, *end;
+} heap;
+
+int sched_yield(void);
+void *memset(void *s, int c, uint64_t n);
+void *memcpy(void *d, const void *s, uint64_t n);
+
+static void heap_lock(void) {
+    while (__atomic_exchange_n(&heap.lock, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&heap.lock, __ATOMIC_RELAXED)) sched_yield();
+}
+static void heap_unlock(void) { __atomic_store_n(&heap.lock, 0, __ATOMIC_RELEASE); }
+
+void *malloc(uint64_t n) {
+    uint64_t need = n + sizeof(HeapHdr);
+    if (need < n) return NULL;
+    HeapHdr *h;
+    if (need > (uint64_t)HEAP_MIN << (HEAP_CLASSES - 1)) {
+        uint64_t page = pal_page_size(), len = (need + page - 1) & ~(page - 1);
+        if (len < need) return NULL;
+        h = mmap(NULL, len, FB_PROT_READ | FB_PROT_WRITE, FB_MAP_PRIVATE | FB_MAP_ANON, -1, 0);
+        if (h == (void *)-1) return NULL;
+        *h = (HeapHdr){len - sizeof(HeapHdr), HEAP_LARGE};
+        return h + 1;
+    }
+    unsigned c = 0;
+    while ((uint64_t)HEAP_MIN << c < need) c++;
+    uint64_t size = (uint64_t)HEAP_MIN << c;
+    heap_lock();
+    if ((h = heap.free[c])) {
+        heap.free[c] = *(void **)h;
+    } else {
+        if ((uint64_t)(heap.end - heap.bump) < size) { // the rest of the old chunk is dropped
+            char *p = mmap(NULL, HEAP_CHUNK, FB_PROT_READ | FB_PROT_WRITE, FB_MAP_PRIVATE | FB_MAP_ANON, -1, 0);
+            if (p == (void *)-1) {
+                heap_unlock();
+                return NULL;
+            }
+            heap.bump = p, heap.end = p + HEAP_CHUNK;
+        }
+        h = (HeapHdr *)heap.bump;
+        heap.bump += size;
+    }
+    heap_unlock();
+    *h = (HeapHdr){size - sizeof(HeapHdr), c};
+    return h + 1;
+}
+
+static HeapHdr *heap_outer(void *p) {
+    HeapHdr *h = (HeapHdr *)p - 1;
+    return h->kind == HEAP_ALIGNED ? (HeapHdr *)h->size : h;
+}
+
+void free(void *p) {
+    if (!p) return;
+    HeapHdr *h = heap_outer(p);
+    if (h->kind == HEAP_LARGE) {
+        munmap(h, h->size + sizeof(HeapHdr));
+        return;
+    }
+    heap_lock();
+    *(void **)h = heap.free[h->kind];
+    heap.free[h->kind] = h;
+    heap_unlock();
+}
+
+void *calloc(uint64_t count, uint64_t n) {
+    uint64_t total;
+    if (__builtin_mul_overflow(count, n, &total)) return NULL;
+    void *p = malloc(total);
+    if (p) memset(p, 0, total);
+    return p;
+}
+
+// Usable bytes from p to the end of its block.
+static uint64_t heap_usable(void *p) {
+    HeapHdr *h = heap_outer(p);
+    return (uint64_t)((char *)(h + 1) + h->size - (char *)p);
+}
+
+void *realloc(void *p, uint64_t n) {
+    if (!p) return malloc(n);
+    uint64_t have = heap_usable(p);
+    if (n <= have) return p;
+    void *q = malloc(n);
+    if (q) {
+        memcpy(q, p, have);
+        free(p);
+    }
+    return q;
+}
+
+void *memalign(uint64_t align, uint64_t n) {
+    if (align <= 16) return malloc(n);
+    if (align & (align - 1)) return NULL;
+    uint64_t need = n + align + sizeof(HeapHdr);
+    if (need < n) return NULL;
+    char *outer = malloc(need);
+    if (!outer) return NULL;
+    uint64_t at = ((uint64_t)outer + sizeof(HeapHdr) + align - 1) & ~(align - 1);
+    ((HeapHdr *)at)[-1] = (HeapHdr){(uint64_t)((HeapHdr *)outer - 1), HEAP_ALIGNED};
+    return (void *)at;
+}
+
+int posix_memalign(void **out, uint64_t align, uint64_t n) {
+    if (align < sizeof(void *) || (align & (align - 1))) return 22; // EINVAL
+    void *p = memalign(align, n);
+    if (!p) return 12; // ENOMEM
+    *out = p;
+    return 0;
+}
+
+void *aligned_alloc(uint64_t align, uint64_t n) { return memalign(align, n); }
+
 // C library functions the Rust standard library imports and the console's libraries lack.
 
 int sysctl(const int *name, unsigned namelen, void *old, uint64_t *oldlen, const void *new_, uint64_t newlen);
