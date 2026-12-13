@@ -4,7 +4,8 @@
 An installed application has far more memory than an ELF-loader payload (docs/dev/ps4.md). The
 steps, each of which stops the run when it fails:
 
-1. The package goes over FTP to <work_dir>/ on the console.
+1. The package goes over FTP to <work_dir>/ on the console. For <name>.pkg the runtime data
+   goes to /data/theseus/<name>/ as for a payload called <name>.
 2. tools/ps4/ctl.c, run through the ELF loader, ends the running application and uninstalls the
    title: the installer refuses a package whose title is installed.
 3. The installer service (installer_port) installs the package and is polled until it is done.
@@ -16,7 +17,7 @@ steps, each of which stops the run when it fails:
 
 The title ID is read from the package's content ID.
 
-usage: tools/ps4-pkg.py <pkg> [--timeout SECONDS] [--no-upload] [--no-install]
+usage: tools/ps4-pkg.py <pkg> [--work DIR] [--timeout SECONDS] [--no-upload] [--no-install]
 """
 
 import argparse
@@ -36,6 +37,7 @@ TOOLS = pathlib.Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 from difftest import Ps4  # noqa: E402
+from ps4_data import upload_data  # noqa: E402
 
 LOG_PORT = 9026  # THESEUS_LOG_PORT in runtime/pal/orbis.c
 
@@ -189,16 +191,23 @@ def output(ps4, port, timeout):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("pkg", type=pathlib.Path)
+    ap.add_argument("--work", type=pathlib.Path, help="the build's --work folder (default: <pkg>.work)")
     ap.add_argument("--timeout", type=float, default=0, help="stop reading after this many seconds (0: never)")
     ap.add_argument("--no-upload", action="store_true", help="install the package already on the console")
     ap.add_argument("--no-install", action="store_true", help="start the installed title again")
     a = ap.parse_args()
+    if a.pkg.suffix != ".pkg" or a.pkg.stem in (".", ".."):
+        die("expected <name>.pkg")
     cfg = config()
     ps4 = Ps4(1)
     tid = title_id(a.pkg)
     elf = ctl_payload(ps4.work_dir)
     if not a.no_install:
         if not a.no_upload:
+            work = a.work or pathlib.Path(f"{a.pkg}.work")
+            if a.work and not work.is_dir():
+                die(f"missing work directory: {work}")
+            upload_data(ps4, work, a.pkg.stem)
             upload(ps4, a.pkg)
         ctl(ps4, elf, "kill", f"uninstall {tid}")
         install(ps4, cfg["installer_port"], f"{ps4.work_dir}/{a.pkg.name}")

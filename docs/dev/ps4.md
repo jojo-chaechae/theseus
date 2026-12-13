@@ -67,6 +67,13 @@ and five digits from the program's name. The PAL's application variant
 guest memory from direct memory, and exits through `sceSystemServiceLoadExec("exit")`. A test
 program built this way prints on the console what it prints under qemu.
 
+Keep the package's build name. For `<name>.pkg`, the runner reads `<name>.pkg.work/` (or pass
+the builder's `--work DIR` to the runner too). It sends `romfs.bin`, `fonts.bin` and
+`sysdata-*.bin` to `/data/theseus/<name>/`, where the runtime also stores saves. A payload
+called `<name>` shares that directory. Use different names for different titles. Both runners
+skip data files of the same size, so remove stale files on the console after a same-size
+change. The package runner's `--no-upload` and `--no-install` both skip data transfer.
+
 - Packages are built with the OpenOrbis toolchain: the program linked with its `crt1.o` and
   `link.x`, signed by `create-fself` (`--paid 0x3800000000000011`), and packed by `create-gp4`
   and `PkgTool.Core` with `param.sfo` (category `gd`), `sce_sys/about/right.sprx`,

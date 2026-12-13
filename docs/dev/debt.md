@@ -396,10 +396,11 @@ AnyPS5's `TechnicalDebt.md`.
   installed tool ([main.rs](../../crates/cli/src/main.rs)). [builder]
 - The native libraries the Rust runtime needs are a fixed Linux list in the builder, not taken from
   the target ([main.rs](../../crates/cli/src/main.rs)). [builder] [portability]
-- `switch1` on `ps4` runs as an ELF-loader payload only, whose process has about 1.47 GB in all:
+- `switch1` on `ps4` has about 1.47 GB in an ELF-loader process. There,
   the reference game presents its first frame and then fails to map physical memory (it maps
   about 1.5 GB in its first 40 s on Linux). `--target ps4-pkg` builds an installed application
-  instead, with 4.4 GiB of direct memory; the reference game has not run that way yet
+  with 4.4 GiB of direct memory. With 8 MiB stacks the reference game runs out of resources
+  creating a host thread before its first frame
   ([dev/ps4.md](ps4.md)). [portability]
 - `ps4-pkg`: guest memory comes from direct memory in 16 KiB pages that are never given back to
   the system, only reused; shared memory, host stacks and the heap still take flexible memory
@@ -409,7 +410,9 @@ AnyPS5's `TechnicalDebt.md`.
   [main.rs](../../crates/cli/src/main.rs)). [portability]
 - `ps4`: the files a Switch title's build writes beside the image are read from
   `/data/theseus/<exe name>/` on the console, a fixed path, and get there through
-  [ps4-run.py](../../tools/ps4-run.py) ([main.rs](../../crates/cli/src/main.rs)). [builder]
+  [ps4-run.py](../../tools/ps4-run.py) or [ps4-pkg.py](../../tools/ps4-pkg.py) (without the
+  `.pkg` suffix). Both skip files by size alone, so a same-size change can go unnoticed
+  ([ps4_data.py](../../tools/ps4_data.py)). [builder]
 - Host threads that run guest code get 8 MiB stacks on `ps4` (64 MiB on Linux), as reserved
   address space counts against its memory; deep guest recursion overflows sooner there
   ([orbis.c](../../runtime/pal/orbis.c)). [portability]

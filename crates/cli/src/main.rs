@@ -241,6 +241,17 @@ impl Target {
             t => Err(format!("unknown target {t} (linux-x64, ps4 or ps4-pkg)")),
         }
     }
+    // The uploaded package occupies <name>.pkg. Share <name>/ with the payload build.
+    fn data_name(self, exe: &str) -> Result<&str, String> {
+        if self != Target::Ps4Pkg {
+            return Ok(exe);
+        }
+        match exe.strip_suffix(".pkg") {
+            None | Some("" | "." | "..") => Err("ps4-pkg output must be <name>.pkg".into()),
+            Some(name) => Ok(name),
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Target::LinuxX64 => "linux-x64",
@@ -641,6 +652,8 @@ fn build(args: &[String]) -> Result<(), String> {
         eprintln!("theseus: game pack {} for build {}", g.dir.display(), g.build);
     }
     let out = PathBuf::from(a.value("-o").ok_or("build needs -o <exe>")?);
+    let exe_name = out.file_name().map_or("".into(), |n| n.to_string_lossy().into_owned());
+    let data_name = t.data_name(&exe_name)?;
     let work = match a.value("--work") {
         Some(w) => PathBuf::from(w),
         None => PathBuf::from(format!("{}.work", out.display())),
@@ -677,15 +690,14 @@ fn build(args: &[String]) -> Result<(), String> {
         switch1::sysdata::write(&work).map_err(|e| e.to_string())?;
         switch1_fonts(&a, &work)?;
     }
-    let exe_name = out.file_name().map_or("".into(), |n| n.to_string_lossy().into_owned());
     let meta = llvm::ModuleMeta {
         entry: img.entry,
         // Where the runtime looks for the files written beside the image (romfs.bin, fonts.bin,
-        // save data). The ps4 build embeds the image itself; the rest goes to the console by hand
-        // (tools/ps4-run.py).
+        // save data). The ps4 build embeds the image itself; the runner sends the rest
+        // (tools/ps4-run.py or tools/ps4-pkg.py).
         image_path: match t {
             Target::LinuxX64 => image_path.display().to_string(),
-            Target::Ps4 | Target::Ps4Pkg => format!("/data/theseus/{exe_name}/guest.elf"),
+            Target::Ps4 | Target::Ps4Pkg => format!("/data/theseus/{data_name}/guest.elf"),
         },
         miss_log: match (a.value("--miss-log"), t) {
             (Some(m), _) => m.to_string(),
@@ -849,4 +861,13 @@ fn ps4_package(work: &Path, out: &Path, exe_name: &str) -> Result<(), String> {
     std::fs::rename(&built, out).map_err(|e| format!("{} to {}: {e}", built.display(), out.display()))?;
     eprintln!("theseus: {} is title {title_id}", out.display());
     Ok(())
+}
+
+#[test]
+fn package_and_payload_share_data_directory() {
+    assert_eq!(Target::Ps4Pkg.data_name("test.v1.pkg").unwrap(), Target::Ps4.data_name("test.v1").unwrap());
+    assert_eq!(Target::Ps4.data_name("test.pkg").unwrap(), "test.pkg");
+    for bad in ["test", ".pkg", "..pkg", "...pkg"] {
+        assert!(Target::Ps4Pkg.data_name(bad).is_err());
+    }
 }

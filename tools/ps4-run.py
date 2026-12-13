@@ -2,7 +2,7 @@
 """Runs a program built with `theseus build --target ps4` on the PS4 in local.toml.
 
 The files the build wrote beside the guest image that the runtime reads (a Switch title's
-romfs.bin, fonts.bin and sysdata-*.bin) are uploaded over FTP to <work_dir>/<exe name>/ on the
+romfs.bin, fonts.bin and sysdata-*.bin) are uploaded over FTP to /data/theseus/<exe name>/ on the
 console, where the program looks for them (save data is written there too); a file already there
 with the same size is not sent again. Then the payload goes to the ELF loader and its output
 (stdout and stderr together) is printed as it arrives, until the program exits, the connection
@@ -21,43 +21,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from difftest import Ps4  # noqa: E402
-
-BESIDE_IMAGE = ["romfs.bin", "fonts.bin", "sysdata-*.bin"]
-
-
-def upload(ps4, local_dir, remote_dir):
-    files = sorted({p for pat in BESIDE_IMAGE for p in local_dir.glob(pat)})
-
-    def op(f):
-        for part in remote_dir.strip("/").split("/"):
-            try:
-                f.cwd(part)
-            except Exception:
-                f.mkd(part)
-                f.cwd(part)
-        f.voidcmd("TYPE I")
-        for p in files:
-            size = p.stat().st_size
-            try:
-                there = f.size(p.name)
-            except Exception:
-                there = None
-            if there == size:
-                continue
-            print(f"ps4-run: sending {p.name} ({size >> 20} MiB)", file=sys.stderr)
-            sent, start = 0, time.monotonic()
-
-            def progress(block):
-                nonlocal sent
-                sent += len(block)
-                if sent % (64 << 20) < len(block):
-                    rate = sent / max(time.monotonic() - start, 1e-3) / (1 << 20)
-                    print(f"ps4-run:   {sent >> 20} MiB, {rate:.1f} MiB/s", file=sys.stderr)
-
-            with p.open("rb") as fh:
-                f.storbinary(f"STOR {p.name}", fh, blocksize=1 << 20, callback=progress)
-
-    ps4.ftp(op)
+from ps4_data import upload_data  # noqa: E402
 
 
 def main():
@@ -70,7 +34,7 @@ def main():
     ps4 = Ps4(1)
     work = a.work or pathlib.Path(f"{a.exe}.work")
     if not a.no_upload:
-        upload(ps4, work, f"{ps4.work_dir}/{a.exe.name}")
+        upload_data(ps4, work, a.exe.name)
 
     print(f"ps4-run: starting {a.exe.name} ({a.exe.stat().st_size >> 20} MiB)", file=sys.stderr)
     deadline = time.monotonic() + a.timeout if a.timeout else None

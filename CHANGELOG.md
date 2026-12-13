@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `ps4-pkg`: the runner uploads Switch runtime data from the build's work directory. A package
+  and a payload with the same base name share data and saves on the console.
+
 - `ps4`: `--target ps4-pkg` builds a program as a fake package, which `tools/ps4-pkg.py` installs
   and runs. The Orbis PAL's application variant starts from OpenOrbis's crt1, sends the output to
   a TCP connection the PC makes, maps guest memory from direct memory (4.4 GiB, against the

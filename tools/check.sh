@@ -21,6 +21,9 @@ cargo clippy --release --quiet -p theseus-switch1-rt --no-default-features -- -D
 step "unit tests"
 cargo test --release --quiet
 
+step "PS4 runner tests"
+python3 -B tools/test_ps4_data.py
+
 step "NVN adapter tests"
 packs/source/switch1/tests/nvn.sh
 
