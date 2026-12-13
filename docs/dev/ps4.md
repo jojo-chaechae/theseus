@@ -52,8 +52,8 @@ Measured in an ELF-loader process. An installed application (fpkg) has a larger 
 - Fixed mappings work at the addresses the `switch1` layout uses (0x8000000, 0x1000000000,
   0x2000000000, 0x2200000000, 0x2300000000) and up to at least 0x7f00000000.
 - A fixed mapping at an address that is 4 KiB but not 16 KiB aligned fails (EINVAL). Horizon maps
-  and protects in 4 KiB pages, so guest regions smaller than or misaligned to 16 KiB need their
-  own handling.
+  in 4 KiB pages, so the `switch1` runtime counts the guest pages each host page backs and maps a
+  host page while it backs any; `THESEUS_HOST_PAGE=16384` does the same on Linux, to try it there.
 - Address space counts against the budget even when reserved `PROT_NONE`: 1 GiB maps, 2 GiB does
   not (ENOMEM), anonymous or fixed. The `switch1` runtime cannot reserve its whole 39-bit layout.
 - Anonymous shared memory (`shm_open(SHM_ANON)`) maps twice and the views alias, the stand-in for

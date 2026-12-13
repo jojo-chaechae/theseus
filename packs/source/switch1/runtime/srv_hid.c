@@ -206,8 +206,10 @@ static void record(uint64_t frame, uint64_t buttons, const int32_t stick[4]) {
         rt_fatal("switch1: hid: cannot write THESEUS_INPUT_RECORD");
 }
 
-static void w32(uint64_t off, uint32_t v) { memcpy(hid.view + off, &v, 4); }
-static void w64(uint64_t off, uint64_t v) { memcpy(hid.view + off, &v, 8); }
+// Writes go through shmem_store, which copies them to the title's mapping when it is not shared.
+static void w8(uint64_t off, uint8_t v) { shmem_store(hid.shmem, off, &v, 1); }
+static void w32(uint64_t off, uint32_t v) { shmem_store(hid.shmem, off, &v, 4); }
+static void w64(uint64_t off, uint64_t v) { shmem_store(hid.shmem, off, &v, 8); }
 
 static void lifo_init(uint64_t off) { w64(off + 8, LIFO_ENTRIES); }
 
@@ -217,11 +219,11 @@ static void lifo_push(uint64_t off, const void *state, uint32_t size, uint64_t s
     memcpy(&tail, hid.view + off + 0x10, 8);
     memcpy(&count, hid.view + off + 0x18, 8);
     uint64_t next = (tail + 1) % LIFO_ENTRIES, e = off + LIFO_HEADER + next * (8 + size);
-    memcpy(hid.view + e + 8, state, size);
-    __atomic_store_n((uint64_t *)(hid.view + e), sampling << 1, __ATOMIC_RELEASE);
+    shmem_store(hid.shmem, e + 8, state, size);
+    w64(e, sampling << 1);
     w64(off, tick());
     if (count < LIFO_ENTRIES - 1) w64(off + 0x18, count + 1);
-    __atomic_store_n((uint64_t *)(hid.view + off + 0x10), next, __ATOMIC_RELEASE);
+    w64(off + 0x10, next);
 }
 
 static int npad_index(uint32_t id) {
@@ -258,13 +260,13 @@ static void connect_player1(void) {
     w32(n + NP_ASSIGNMENT, 0);
     static const uint8_t body[4] = {0x2d, 0x2d, 0x2d, 0xff}, buttons[4] = {0xe6, 0xe6, 0xe6, 0xff};
     w32(n + NP_FULLKEY_COLOR, COLOR_OK);
-    memcpy(hid.view + n + NP_FULLKEY_COLOR + 4, body, 4);
-    memcpy(hid.view + n + NP_FULLKEY_COLOR + 8, buttons, 4);
+    shmem_store(hid.shmem, n + NP_FULLKEY_COLOR + 4, body, 4);
+    shmem_store(hid.shmem, n + NP_FULLKEY_COLOR + 8, buttons, 4);
     w32(n + NP_DEVICE_TYPE, 1);                          // fullkey
     w64(n + NP_SYSTEM_PROPERTIES, 1u << 11 | 1u << 13 | 1u << 14); // vertical, uses + and -
     w32(n + NP_BATTERY, BATTERY_FULL);
-    hid.view[n + NP_FOOTER_TYPE] = FOOTER_PRO;
-    hid.view[n + NP_SIXAXIS_PROPERTIES] = 1;             // newly assigned
+    w8(n + NP_FOOTER_TYPE, FOOTER_PRO);
+    w8(n + NP_SIXAXIS_PROPERTIES, 1); // newly assigned
     w32(n + NP_STYLE, STYLE_FULLKEY);
     hid.connected = 1;
     pthread_mutex_lock(&klock);

@@ -1,14 +1,10 @@
 // Source platform pack "switch1": the Horizon OS layer the title's code runs on (see horizon.h
 // for the files). Supervisor calls not implemented yet are named and refused.
-#define _GNU_SOURCE // mremap
 #include "horizon.h"
 
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <time.h>
 #include <unistd.h>
 
 const char *const svc_names[0x80] = {
@@ -213,13 +209,99 @@ int gpu_copy_normal(void *dst, uint64_t addr, uint64_t size) {
     return copied;
 }
 
-static void *map_fixed(uint64_t addr, uint64_t size) {
-    void *p = mmap((void *)addr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-                   -1, 0);
-    if (p == MAP_FAILED || (uint64_t)p != addr)
-        rt_fatal("switch1: cannot map %#llx+%#llx: %s", (unsigned long long)addr, (unsigned long long)size,
-                 strerror(errno));
-    return p;
+// ---- host pages --------------------------------------------------------------------------
+// Horizon maps in 4 KiB pages; a host page can be larger (16 KiB on the PS4 and Apple arm64) and
+// then backs several guest pages. Per host page of the address space, host_pages holds how many
+// guest pages it backs (HP_COUNT) and whether it is mapped (HP_MAPPED; mapped while it backs
+// none: what an unmap left to the GPU, or the rest of an image segment's last page), or HP_SHARED
+// for a page of a shared memory object mapped as itself. A host page is mapped while it backs a
+// guest page; a guest page mapped into a host page already there is zeroed. THESEUS_HOST_PAGE (a
+// larger power of two, up to 64 KiB) makes a host with smaller pages work in that size, to try
+// this handling on it. Written with mem_lock held.
+enum { HP_COUNT = 0x7f, HP_MAPPED = 0x80, HP_SHARED = 0xff };
+static uint64_t host_page;
+static uint8_t *host_pages;
+
+static void host_pages_init(void) {
+    host_page = pal_page_size();
+    const char *e = getenv("THESEUS_HOST_PAGE");
+    if (e) {
+        uint64_t v = strtoull(e, NULL, 0);
+        if (v < host_page || v > 0x10000 || (v & (v - 1))) rt_fatal("switch1: THESEUS_HOST_PAGE=%s is not a power of two from the host's page size to 64 KiB", e);
+        host_page = v;
+    }
+    if (host_page < 0x1000 || host_page > 0x10000) rt_fatal("switch1: host pages of %#llx bytes", (unsigned long long)host_page);
+    host_pages = pal_map(ASPACE_END / host_page);
+    if (!host_pages) rt_fatal("switch1: out of memory");
+}
+
+static uint8_t *hp_entry(uint64_t addr) { return &host_pages[addr / host_page]; }
+
+// How many guest pages of [a, end) lie in the host page at p.
+static uint8_t hp_guest_pages(uint64_t p, uint64_t a, uint64_t end) {
+    uint64_t lo = p > a ? p : a, hi = p + host_page < end ? p + host_page : end;
+    return (uint8_t)((hi - lo) >> 12);
+}
+
+static void map_fixed(uint64_t addr, uint64_t size) {
+    int e = pal_map_fixed(addr, size);
+    if (e) rt_fatal("switch1: cannot map %#llx+%#llx: %s", (unsigned long long)addr, (unsigned long long)size, strerror(e));
+}
+
+// Notes guest pages [a, a + n) mapped by someone else (the image), so their host pages stay.
+static void guest_mapped(uint64_t a, uint64_t n) {
+    for (uint64_t p = a & ~(host_page - 1); p < a + n; p += host_page) *hp_entry(p) = HP_MAPPED | ((*hp_entry(p) & HP_COUNT) + hp_guest_pages(p, a, a + n));
+}
+
+// Maps the guest pages [a, a + n), free until now, read-write and zero-filled.
+static void guest_map(uint64_t a, uint64_t n) {
+    uint64_t end = a + n;
+    for (uint64_t p = a & ~(host_page - 1); p < end;) {
+        uint64_t q = p;
+        while (q < end && !*hp_entry(q)) q += host_page; // unmapped host pages: one mapping
+        if (q > p) {
+            map_fixed(p, q - p);
+            for (; p < q; p += host_page) *hp_entry(p) = HP_MAPPED | hp_guest_pages(p, a, end);
+            continue;
+        }
+        uint8_t *s = hp_entry(p), k = hp_guest_pages(p, a, end);
+        if (*s == HP_SHARED || (*s & HP_COUNT) + k > host_page >> 12)
+            rt_fatal("switch1: guest memory at %#llx is mapped already", (unsigned long long)(p > a ? p : a));
+        memset((void *)(uintptr_t)(p > a ? p : a), 0, (size_t)k << 12);
+        *s += k;
+        p += host_page;
+    }
+}
+
+// Unmaps the guest pages [a, a + n); a host page goes with the last guest page it backs, unless
+// keep (the GPU may still read it).
+static void guest_unmap(uint64_t a, uint64_t n, int keep) {
+    uint64_t end = a + n, run = 0, run_end = 0;
+    for (uint64_t p = a & ~(host_page - 1); p < end; p += host_page) {
+        uint8_t *s = hp_entry(p), k = hp_guest_pages(p, a, end);
+        if (*s == HP_SHARED || (*s & HP_COUNT) < k)
+            rt_fatal("switch1: guest memory at %#llx is not mapped", (unsigned long long)(p > a ? p : a));
+        *s -= k;
+        if (*s != HP_MAPPED || keep) continue;
+        *s = 0;
+        if (run_end != p) {
+            if (run_end) pal_unmap(run, run_end - run);
+            run = p;
+        }
+        run_end = p + host_page;
+    }
+    if (run_end) pal_unmap(run, run_end - run);
+}
+
+// Whether [a, a + n) is whole host pages backing no guest page; those an unmap left mapped are
+// unmapped, so shared memory can be mapped there.
+static int host_pages_free(uint64_t a, uint64_t n) {
+    if ((a | n) & (host_page - 1)) return 0;
+    for (uint64_t p = a; p < a + n; p += host_page)
+        if (*hp_entry(p) & HP_COUNT) return 0; // HP_SHARED too
+    for (uint64_t p = a; p < a + n; p += host_page)
+        if (*hp_entry(p)) pal_unmap(p, host_page), *hp_entry(p) = 0;
+    return 1;
 }
 
 // Each thread's thread local region (0x200 bytes, TPIDRRO_EL0): the IPC message buffer at 0,
@@ -229,7 +311,7 @@ static uint64_t tls_next = TLS_BASE;
 uint64_t new_tls(void) {
     pthread_mutex_lock(&mem_lock);
     if ((tls_next & 0xfff) == 0) {
-        map_fixed(tls_next, 0x1000);
+        guest_map(tls_next, 0x1000);
         region_add(tls_next, 0x1000, MS_THREAD_LOCAL, PERM_R | PERM_W);
     }
     uint64_t t = tls_next;
@@ -246,14 +328,16 @@ void plat_start(ThCtx *c, uint64_t stack_top) {
     memcpy(&cfg, theseus_platform_config, sizeof cfg);
     if (memcmp(cfg.magic, "TSW1", 4) != 0 || cfg.version != 3) rt_fatal("switch1: title settings of another version");
 
+    host_pages_init();
     uint64_t va, sz;
     uint32_t fl;
     for (int i = 0; rt_image_segment(i, &va, &sz, &fl); i++) {
         uint32_t perm = (fl & 4 ? PERM_R : 0) | (fl & 2 ? PERM_W : 0) | (fl & 1 ? PERM_X : 0);
         region_add(va, (sz + 0xfff) & ~0xfffull, fl & 2 ? MS_CODE_DATA : MS_CODE, perm);
+        guest_mapped(va, (sz + 0xfff) & ~0xfffull);
     }
     uint64_t ssize = (cfg.main_stack_size + 0xfffull) & ~0xfffull;
-    map_fixed(STACK_BASE, ssize);
+    guest_map(STACK_BASE, ssize);
     region_add(STACK_BASE, ssize, MS_STACK, PERM_R | PERM_W);
 
     nvn_start();
@@ -309,11 +393,11 @@ static void svc_set_heap_size(ThCtx *c) {
     }
     pthread_mutex_lock(&mem_lock);
     if (size > heap_size) {
-        map_fixed(HEAP_BASE + heap_size, size - heap_size);
+        guest_map(HEAP_BASE + heap_size, size - heap_size);
         write_watch_add(HEAP_BASE + heap_size, size - heap_size);
         pages_changed(HEAP_BASE + heap_size, size - heap_size);
     } else if (size < heap_size) {
-        munmap((void *)(HEAP_BASE + size), heap_size - size);
+        guest_unmap(HEAP_BASE + size, heap_size - size, 0);
         pages_changed(HEAP_BASE + size, heap_size - size);
     }
     region_set(HEAP_BASE, heap_size > size ? heap_size : size, MS_FREE, 0, 0);
@@ -324,8 +408,9 @@ static void svc_set_heap_size(ThCtx *c) {
     c->x[1] = HEAP_BASE;
 }
 
-// MapMemory / UnmapMemory: the source's pages move to the destination in the stack region and
-// back; meanwhile the source is reserved, locked and inaccessible, as on the console.
+// MapMemory / UnmapMemory: the source's contents move to the destination in the stack region and
+// back; meanwhile the source is locked. They are copied, as host pages can be larger than the
+// guest's; the source stays accessible to the host.
 static uint32_t check_map(uint64_t dst, uint64_t src, uint64_t size, int unmap) {
     if ((dst | src) & 0xfff) return RC_INVALID_ADDRESS;
     if (!size || size & 0xfff) return RC_INVALID_SIZE;
@@ -337,15 +422,6 @@ static uint32_t check_map(uint64_t dst, uint64_t src, uint64_t size, int unmap) 
     return RC_SUCCESS;
 }
 
-static void move_pages(uint64_t from, uint64_t to, uint64_t size) {
-    pages_changed(from, size);
-    pages_changed(to, size);
-    write_watch_remove(from, size);
-    void *p = mremap((void *)from, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)to);
-    if (p == MAP_FAILED) rt_fatal("switch1: cannot move %#llx+%#llx to %#llx: %s", (unsigned long long)from,
-                                  (unsigned long long)size, (unsigned long long)to, strerror(errno));
-    write_watch_add(to, size);
-}
 
 static void svc_map_memory(ThCtx *c, int unmap) {
     uint64_t dst = c->x[0], src = c->x[1], size = c->x[2];
@@ -353,14 +429,19 @@ static void svc_map_memory(ThCtx *c, int unmap) {
     uint32_t rc = check_map(dst, src, size, unmap);
     if (rc == RC_SUCCESS && !unmap) {
         Region s = query(src);
-        move_pages(src, dst, size);
-        if (mmap((void *)src, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
-            rt_fatal("switch1: cannot reserve %#llx: %s", (unsigned long long)src, strerror(errno));
+        guest_map(dst, size);
+        memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, size);
+        write_watch_add(dst, size);
+        pages_changed(src, size);
         region_set(dst, size, MS_STACK, 0, PERM_R | PERM_W);
         region_set(src, size, s.state, ATTR_LOCKED | (s.attr & ATTR_PHYS), 0);
     } else if (rc == RC_SUCCESS) {
         Region s = query(src);
-        move_pages(dst, src, size); // replaces the reservation
+        memcpy((void *)(uintptr_t)src, (const void *)(uintptr_t)dst, size);
+        write_watch_remove(dst, size);
+        guest_unmap(dst, size, 0);
+        pages_changed(dst, size);
+        pages_changed(src, size);
         region_set(dst, size, MS_FREE, 0, 0);
         region_set(src, size, s.state, s.attr & ATTR_PHYS, PERM_R | PERM_W);
     }
@@ -395,16 +476,13 @@ static void svc_map_physical_memory(ThCtx *c, int unmap) {
         Region r = query(a);
         uint64_t n = r.addr + r.size < end ? r.addr + r.size - a : end - a;
         if (!unmap && r.state == MS_FREE) {
-            munmap((void *)a, n); // what an earlier unmap left to the GPU, if anything
-            pages_changed(a, n);
-            map_fixed(a, n);
+            pages_changed(a, n); // what an earlier unmap left to the GPU is zeroed
+            guest_map(a, n);
             write_watch_add(a, n);
             region_set(a, n, MS_NORMAL, ATTR_PHYS, PERM_R | PERM_W);
         } else if (unmap && r.state != MS_FREE && (r.attr & ATTR_PHYS)) {
-            if (!keep) {
-                munmap((void *)a, n);
-                pages_changed(a, n);
-            }
+            guest_unmap(a, n, keep);
+            if (!keep) pages_changed(a, n);
             region_set(a, n, MS_FREE, 0, 0);
         }
         a += n;
@@ -470,8 +548,8 @@ static void svc_set_memory_attribute(ThCtx *c) {
 }
 
 // ---- shared memory ---------------------------------------------------------------------------
-// Backed by a memfd: services write through their own view, the title maps the same pages where
-// it chooses.
+// Backed by a host shared memory object: services write through their own view (shmem_store),
+// the title maps the same pages where it chooses, or a copy where they cannot be shared.
 
 KObj *shmem_new(uint64_t size, void **view) {
     KObj *o = calloc(1, sizeof *o);
@@ -479,12 +557,38 @@ KObj *shmem_new(uint64_t size, void **view) {
     o->type = K_SHARED_MEMORY;
     o->refs = 1;
     o->size = size;
-    o->memfd = memfd_create("switch1-shared", MFD_CLOEXEC);
-    if (o->memfd < 0 || ftruncate(o->memfd, (off_t)size) != 0) rt_fatal("switch1: cannot create shared memory: %s", strerror(errno));
-    o->view = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, o->memfd, 0);
-    if (o->view == MAP_FAILED) rt_fatal("switch1: cannot map shared memory: %s", strerror(errno));
+    uint64_t host_size = (size + host_page - 1) & ~(host_page - 1), at = 0;
+    o->shm = pal_shm_new(host_size);
+    if (o->shm < 0) rt_fatal("switch1: cannot create shared memory: %s", strerror(pal_errno()));
+    int e = pal_map_shared(o->shm, host_size, &at);
+    if (e) rt_fatal("switch1: cannot map shared memory: %s", strerror(e));
+    o->view = (void *)(uintptr_t)at;
     *view = o->view;
     return o;
+}
+
+static void store(uint8_t *at, const void *src, size_t len) {
+    if (len == 8 && !((uintptr_t)at & 7)) {
+        uint64_t v;
+        memcpy(&v, src, 8);
+        __atomic_store_n((uint64_t *)at, v, __ATOMIC_RELEASE);
+    } else if (len == 4 && !((uintptr_t)at & 3)) {
+        uint32_t v;
+        memcpy(&v, src, 4);
+        __atomic_store_n((uint32_t *)at, v, __ATOMIC_RELEASE);
+    } else {
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        memcpy(at, src, len);
+    }
+}
+
+// mem_lock keeps a store and the copy made when the title maps the object in one order.
+void shmem_store(KObj *o, uint64_t off, const void *src, size_t len) {
+    if (off > o->size || len > o->size - off) rt_fatal("switch1: shared memory store at %#llx+%#llx", (unsigned long long)off, (unsigned long long)len);
+    pthread_mutex_lock(&mem_lock);
+    store((uint8_t *)o->view + off, src, len);
+    if (o->mirror) store((uint8_t *)(uintptr_t)o->mirror + off, src, len);
+    pthread_mutex_unlock(&mem_lock);
 }
 
 static void svc_map_shared_memory(ThCtx *c, int unmap) {
@@ -506,13 +610,28 @@ static void svc_map_shared_memory(ThCtx *c, int unmap) {
     if (r.addr + r.size < addr + size || r.state != (unmap ? MS_SHARED : MS_FREE)) {
         rc = RC_INVALID_CURRENT_MEMORY;
     } else if (unmap) {
-        munmap((void *)addr, size);
+        if (o->mirror == addr) {
+            o->mirror = 0;
+            guest_unmap(addr, size, 0);
+        } else {
+            pal_unmap(addr, size);
+            for (uint64_t p = addr; p < addr + size; p += host_page) *hp_entry(p) = 0;
+        }
         pages_changed(addr, size);
         region_set(addr, size, MS_FREE, 0, 0);
     } else {
-        void *p = mmap((void *)addr, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, o->memfd, 0);
-        if (p == MAP_FAILED || (uint64_t)p != addr)
-            rt_fatal("switch1: cannot map shared memory at %#llx: %s", (unsigned long long)addr, strerror(errno));
+        if (host_pages_free(addr, size)) {
+            uint64_t at = addr;
+            int e = pal_map_shared(o->shm, size, &at);
+            if (e) rt_fatal("switch1: cannot map shared memory at %#llx: %s", (unsigned long long)addr, strerror(e));
+            for (uint64_t p = addr; p < addr + size; p += host_page) *hp_entry(p) = HP_SHARED;
+        } else if (o->mirror) {
+            rt_fatal("switch1: shared memory mapped a second time where the host cannot share its pages (%#llx)", (unsigned long long)addr);
+        } else {
+            guest_map(addr, size);
+            memcpy((void *)(uintptr_t)addr, o->view, size);
+            o->mirror = addr;
+        }
         region_set(addr, size, MS_SHARED, 0, (uint32_t)c->x[3] & (PERM_R | PERM_W));
     }
     pthread_mutex_unlock(&mem_lock);
@@ -583,7 +702,7 @@ static void svc_dispatch(ThCtx *c, uint32_t imm) {
     case 0x04: svc_map_memory(c, 0); return;
     case 0x05: svc_map_memory(c, 1); return;
     case 0x06: svc_query_memory(c); return;
-    case 0x07: _exit(0);
+    case 0x07: pal_exit(0);
     case 0x08: svc_create_thread(c); return;
     case 0x09: svc_start_thread(c); return;
     case 0x0a: svc_exit_thread();

@@ -46,6 +46,32 @@ void *pal_map(size_t size) {
     return p == MAP_FAILED ? NULL : p;
 }
 
+void pal_unmap(uint64_t addr, uint64_t size) { munmap((void *)addr, size); }
+
+int pal_shm_new(uint64_t size) {
+    int fd = memfd_create("theseus-shared", MFD_CLOEXEC);
+    if (fd < 0) return -1;
+    if (ftruncate(fd, (off_t)size) != 0) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return -1;
+    }
+    return fd;
+}
+
+int pal_map_shared(int shm, uint64_t size, uint64_t *addr) {
+    uint64_t want = *addr;
+    void *p = mmap((void *)want, size, PROT_READ | PROT_WRITE, MAP_SHARED | (want ? MAP_FIXED_NOREPLACE : 0), shm, 0);
+    if (p == MAP_FAILED) return errno;
+    if (want && (uint64_t)p != want) {
+        munmap(p, size);
+        return EEXIST;
+    }
+    *addr = (uint64_t)p;
+    return 0;
+}
+
 int pal_map_file(const char *path, const uint8_t **data, size_t *size) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return errno;

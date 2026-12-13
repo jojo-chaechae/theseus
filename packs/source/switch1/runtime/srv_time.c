@@ -31,9 +31,8 @@ static void shm_write(uint32_t off, const void *v, uint32_t size) {
     uint32_t counter;
     memcpy(&counter, tm.view + off, 4);
     counter++;
-    memcpy(tm.view + off + 8 + (counter % 2) * size, v, size);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_store_n((uint32_t *)(tm.view + off), counter, __ATOMIC_RELAXED);
+    shmem_store(tm.shmem, off + 8 + (counter % 2) * size, v, size);
+    shmem_store(tm.shmem, off, &counter, 4);
 }
 
 static void time_init(void) {

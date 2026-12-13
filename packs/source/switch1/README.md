@@ -56,6 +56,10 @@ The address space is fixed: code from `0x8000000`, alias region `0x1000000000` (
 `0x2000000000` (6 GiB), stacks `0x2200000000` (2 GiB, the main stack at its base), thread local
 regions from `0x2300000000`, up to 2^39. The process starts with x0 = 0, x1 = the main thread's
 handle, TPIDRRO_EL0 = its 0x200-byte thread local region.
+Host pages can be larger than Horizon's 4 KiB (16 KiB on the PS4): a host page is mapped while it
+backs a guest page, MapMemory copies, and shared memory the host cannot map as itself (a size or
+address not a multiple of the host page) is a copy that `shmem_store` keeps current.
+`THESEUS_HOST_PAGE=16384` works in 16 KiB pages on a 4 KiB host.
 
 Handles are `serial << 15 | index`; `0xffff8000` and `0xffff8001` are the current thread and
 process. Guest threads are host threads (`rt_thread_spawn`); kernel waits follow Horizon's
@@ -148,7 +152,7 @@ GPU write is on its way there; `THESEUS_NO_ZERO_COPY=1` copies them instead.
 Heap and physical memory are registered with userfaultfd for asynchronous write protection.
 A texture check scans its range with PAGEMAP_SCAN, which also protects the pages again. It
 hashes the memory only if a 64 KiB block saw a write. Writes from system calls count too.
-Moving pages requires unregistering them first. `THESEUS_NO_WRITE_WATCH=1` hashes as before.
+`THESEUS_NO_WRITE_WATCH=1` hashes as before.
 `THESEUS_DUMP_SHADERS=<dir>` writes each new program a draw uses as `<stage>-<offset>-<hash>.bin`
 (stage 0 VertexA ... 5 Fragment, the offset from 0x582; local data, never committed).
 `cargo run --release -p theseus-switch1-gpu --example dis -- <file>` lists its instructions.

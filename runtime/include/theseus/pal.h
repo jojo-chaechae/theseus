@@ -28,6 +28,17 @@ int pal_map_fixed(uint64_t addr, uint64_t size);
 // Maps size bytes read-write and zero-filled anywhere; NULL when it cannot.
 void *pal_map(size_t size);
 
+// Unmaps [addr, addr + size) (page multiples); what in it was not mapped stays unmapped.
+void pal_unmap(uint64_t addr, uint64_t size);
+
+// Anonymous shared memory: pal_shm_new makes size bytes (a page multiple), zero-filled, and returns
+// a handle or -1 (pal_errno says why); pal_map_shared maps all of it read-write, at exactly *addr
+// (failing instead of replacing a mapping, as pal_map_fixed) or, when *addr is 0, anywhere, which
+// it stores in *addr. Every mapping of one object shows the same bytes. Returns 0 or the host's
+// error number.
+int pal_shm_new(uint64_t size);
+int pal_map_shared(int shm, uint64_t size, uint64_t *addr);
+
 // Maps a file read-only for the life of the program. Returns 0 or the host's error number.
 int pal_map_file(const char *path, const uint8_t **data, size_t *size);
 

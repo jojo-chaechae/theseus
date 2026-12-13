@@ -17,6 +17,7 @@ typedef long fb_ssize_t;
 enum {
     FB_PROT_READ = 1,
     FB_PROT_WRITE = 2,
+    FB_MAP_SHARED = 1,
     FB_MAP_PRIVATE = 2,
     FB_MAP_ANON = 0x1000,
     FB_O_RDONLY = 0,
@@ -66,6 +67,8 @@ int lstat(const char *path, void *st);
 int fstat(int fd, void *st);
 void *mmap(void *addr, uint64_t len, int prot, int flags, int fd, int64_t off);
 int munmap(void *addr, uint64_t len);
+int shm_open(const char *path, int flags, int mode);
+int ftruncate(int fd, int64_t len);
 int open(const char *path, int flags, ...);
 int64_t lseek(int fd, int64_t off, int whence);
 int close(int fd);
@@ -114,6 +117,33 @@ int pal_map_fixed(uint64_t addr, uint64_t size) {
 void *pal_map(size_t size) {
     void *p = mmap(NULL, size, FB_PROT_READ | FB_PROT_WRITE, FB_MAP_PRIVATE | FB_MAP_ANON, -1, 0);
     return p == (void *)-1 ? NULL : p;
+}
+
+void pal_unmap(uint64_t addr, uint64_t size) { munmap((void *)addr, size); }
+
+// shm_open(SHM_ANON): an object no other process can open (docs/dev/ps4.md).
+int pal_shm_new(uint64_t size) {
+    int fd = shm_open((const char *)1, FB_O_RDWR | FB_O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    if (ftruncate(fd, (int64_t)size) != 0) {
+        int e = *__error();
+        close(fd);
+        *__error() = e;
+        return -1;
+    }
+    return fd;
+}
+
+int pal_map_shared(int shm, uint64_t size, uint64_t *addr) {
+    uint64_t want = *addr; // a hint, as in pal_map_fixed
+    void *p = mmap((void *)want, size, FB_PROT_READ | FB_PROT_WRITE, FB_MAP_SHARED, shm, 0);
+    if (p == (void *)-1) return *__error();
+    if (want && (uint64_t)p != want) {
+        munmap(p, size);
+        return FB_EEXIST;
+    }
+    *addr = (uint64_t)p;
+    return 0;
 }
 
 int pal_map_file(const char *path, const uint8_t **data, size_t *size) {

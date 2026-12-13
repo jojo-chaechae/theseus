@@ -4,6 +4,12 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1`: guest memory works on hosts whose pages are larger than Horizon's 4 KiB (16 KiB on
+  the PS4 and Apple arm64): a host page is mapped while it backs a guest page, MapMemory copies
+  instead of moving pages, and shared memory the host cannot map as itself is a copy kept current
+  by the services' stores. `THESEUS_HOST_PAGE=16384` tries this on Linux; the reference game runs
+  the same with it. PAL: unmapping and anonymous shared memory (`memfd_create`, `shm_open`).
+
 - PAL: a user signal handler (SIGUSR1, for the switch1 wait dump) and loading shared libraries
   (none on `ps4`); `rt_once` in place of `pthread_once`, whose type differs between the OpenOrbis
   headers and the console's C library. The switch1 runtime keeps its per-request IPC state under a

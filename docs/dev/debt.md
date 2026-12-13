@@ -168,7 +168,12 @@ AnyPS5's `TechnicalDebt.md`.
 - Thread objects and service objects are never freed; closing a session or a domain object
   drops the reference only. [correctness]
 - Transfer memory does not restrict the owner's access while lent out; MapMemory only maps into
-  the stack region (not the alias region). [correctness]
+  the stack region (not the alias region), and copies the source's contents there and back, so
+  the source stays accessible while it is locked. [correctness]
+- Shared memory mapped where its pages cannot be shared (host pages over 4 KiB, a guest address
+  or size not a multiple of them, as with the time service's 4 KiB object) is a copy the services'
+  stores keep current; the title's writes to it do not reach the services
+  ([horizon.c](../../packs/source/switch1/runtime/horizon.c)). [portability]
 - IPC: no exchange (W) buffers, no TIPC, no SendAsyncRequestWithUserBuffer; replies carry no
   static descriptors for what they wrote to C buffers; the pointer buffer size is a fixed 0x8000
   ([ipc.c](../../packs/source/switch1/runtime/ipc.c)). [correctness]

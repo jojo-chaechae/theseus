@@ -121,11 +121,13 @@ struct KObj {
     int signaled;
     KObj *peer;
 
-    // K_TRANSFER_MEMORY: addr (above) and size; K_SHARED_MEMORY: size, the backing memfd and
-    // the services' view of it
+    // K_TRANSFER_MEMORY: addr (above) and size; K_SHARED_MEMORY: size, the host's shared memory
+    // object (pal_shm_new), the services' view of it, and where the title maps a copy of it, if it
+    // maps one (0: it maps none, or maps the object itself)
     uint64_t size;
-    int memfd;
+    int shm;
     void *view;
+    uint64_t mirror;
 
     // K_SESSION: the object a plain session talks to, or its domain (shared by its clones)
     SObj *obj;
@@ -144,6 +146,13 @@ void obj_release(KObj *o);
 uint32_t handle_open(KObj *o); // handle_new, taking klock
 // A new shared memory object (one reference, no handle) and the services' zeroed view of it.
 KObj *shmem_new(uint64_t size, void **view);
+// Writes len bytes at off into a shared memory object. Services write only through here (they read
+// their view directly): where the title's mapping of the object cannot share the host's pages
+// (larger host pages than Horizon's 4 KiB, and an address or size not a multiple of them), it is a
+// copy, which this keeps current. An aligned 4- or 8-byte store is a single store; every store is
+// ordered after the writes before it (release), as the counters and sequence numbers the services
+// publish need.
+void shmem_store(KObj *o, uint64_t off, const void *src, size_t len);
 // Readable end of a new event (one reference, no handle). event_signal and event_clear are
 // called with klock held.
 KObj *event_new(const char *label);
