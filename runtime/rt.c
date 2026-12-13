@@ -1,5 +1,7 @@
 // Core runtime: guest image mapping, function lookup, traps, and the process entry.
+#if defined(__x86_64__)
 #include <xmmintrin.h>
+#endif
 #include "theseus/pal.h"
 #include "theseus/rt.h"
 
@@ -147,7 +149,16 @@ void rt_svc(ThCtx *c, uint32_t imm, uint64_t pc) {
 // The host FP mode for a guest FPCR: the GIR mode (round to nearest even, exceptions masked), with
 // FTZ and DAZ for FZ. Set in full when a guest thread starts: a host's initial mode need not be
 // the GIR one (on the PS4 it is not).
-static void host_fp_mode(uint32_t fpcr) { _mm_setcsr(0x1f80u | (fpcr >> 24 & 1 ? 0x8040u : 0u)); }
+static void host_fp_mode(uint32_t fpcr) {
+#if defined(__x86_64__)
+    _mm_setcsr(0x1f80u | (fpcr >> 24 & 1 ? 0x8040u : 0u));
+#elif defined(__aarch64__)
+    // The host's own FPCR: FZ as the guest's, everything else the GIR mode (all zero).
+    __asm__ volatile("msr fpcr, %0" ::"r"((uint64_t)(fpcr & (1u << 24))));
+#else
+#error "runtime: no host FP mode for this architecture"
+#endif
+}
 
 uint64_t rt_sysread(ThCtx *c, uint32_t reg) {
     uint64_t v;
