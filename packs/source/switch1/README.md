@@ -127,10 +127,11 @@ changed. `THESEUS_DOCKED=1` reports docked mode (operation and performance mode 
 display) to the game; Breath of the Wild then renders at 1600x900 instead of 1280x720, which
 removes the stepped edges around small glowing objects that the handheld resolution shows.
 
-The runtime's Rust half (`rt/`) builds without its default `host` feature for hosts with no
-Vulkan or SDL (`ps4` until its own graphics): the GPU's command processor still runs, with its
-semaphores, syncpoints and copies, but nothing is rendered, shown, heard or read from a controller
-(`rt/src/null.rs`). Every 600th frame is counted on stderr.
+Without the desktop `host` feature, the command processor still handles semaphores,
+syncpoints and copies. [portable.rs](rt/src/portable.rs) uses platform devices in installed
+applications for display, player one and PCM output. It performs color clears and matching
+RGBA8 or BGRA8 blits on the CPU. It skips shader draws, compute and depth operations. Loader
+payloads stay headless and report every 600th frame.
 
 Library applets (`srv_am.c`): the software keyboard (0x11) is created by `ILibraryAppletCreator`,
 takes the config storage (0x3d4 bytes, then the initial text) and replies with the name: the

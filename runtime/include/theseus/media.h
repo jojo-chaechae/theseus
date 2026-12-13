@@ -10,3 +10,9 @@ int pal_video_present(const uint8_t *rgba, uint32_t width, uint32_t height, uint
 // stick clicks L/R, shoulders L/R, triggers L/R, start, back, left, up, right, down.
 // Axes LX, LY, RX, RY are signed, up positive, with full deflection at +/-32767.
 uint32_t pal_pad_read(int32_t axes[4]);
+
+// Interleaved signed 16-bit samples. Counts are frames at the stream's input rate.
+// A null stream asks the caller to use its timed sink instead.
+void *pal_audio_open(uint32_t rate, uint32_t channels);
+void pal_audio_put(void *stream, const int16_t *samples, uint32_t frames, uint32_t channels);
+uint32_t pal_audio_queued(void *stream);

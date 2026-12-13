@@ -144,3 +144,94 @@ uint32_t pal_pad_read(int32_t axes[4]) {
     return 0;
 }
 #endif
+
+#ifdef THESEUS_PAL_ORBIS_APP
+#include "pcm.h"
+#include <orbis/AudioOut.h>
+#include <pthread.h>
+#include <stdlib.h>
+
+static pthread_mutex_t audio_lock = PTHREAD_MUTEX_INITIALIZER;
+static Pcm *streams;
+static int audio_once, port = -1;
+
+static void *play(void *unused) {
+    (void)unused;
+    int16_t samples[PCM_BLOCK * 2];
+    int heard = 0;
+    for (;;) {
+        pthread_mutex_lock(&audio_lock);
+        pcm_mix(streams, samples, PCM_BLOCK);
+        pthread_mutex_unlock(&audio_lock);
+        // AudioOut paces the device thread. Producers never wait for the device.
+        int rc = sceAudioOutOutput(port, samples);
+        if (rc < 0) rt_fatal("audio: output failed (%#x)", (unsigned)rc);
+        if (!heard) {
+            for (unsigned i = 0; i < PCM_BLOCK * 2; i++) {
+                if (!samples[i]) continue;
+                heard = 1;
+                rt_log("audio: first non-silent block submitted\n");
+                break;
+            }
+        }
+    }
+}
+
+static void audio_init(void) {
+    int rc = sceAudioOutInit();
+    if (rc < 0 && (uint32_t)rc != ORBIS_AUDIO_OUT_ERROR_ALREADY_INIT) {
+        rt_log("audio: init failed (%#x), using timed sink\n", (unsigned)rc);
+        return;
+    }
+    port = sceAudioOutOpen(ORBIS_USER_SERVICE_USER_ID_SYSTEM, ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0,
+                           PCM_BLOCK, PCM_RATE, ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
+    if (port < 0) {
+        rt_log("audio: open failed (%#x), using timed sink\n", (unsigned)port);
+        return;
+    }
+    pthread_t thread;
+    int e = pthread_create(&thread, NULL, play, NULL);
+    if (e) rt_fatal("audio: cannot start device thread (%d)", e);
+    pthread_detach(thread);
+    rt_log("audio: AudioOut stereo at 48000 Hz\n");
+}
+
+void *pal_audio_open(uint32_t rate, uint32_t channels) {
+    if ((rate != 32000 && rate != PCM_RATE) || (channels != 1 && channels != 2 && channels != 6)) {
+        rt_log("audio: unsupported %u Hz, %u channels, using timed sink\n", rate, channels);
+        return NULL;
+    }
+    rt_once(&audio_once, audio_init);
+    if (port < 0) return NULL;
+    Pcm *s = calloc(1, sizeof *s);
+    if (!s) rt_fatal("audio: cannot allocate PCM queue");
+    s->rate = rate;
+    s->channels = channels;
+    pthread_mutex_lock(&audio_lock);
+    s->next = streams;
+    streams = s;
+    pthread_mutex_unlock(&audio_lock);
+    return s;
+}
+
+void pal_audio_put(void *stream, const int16_t *samples, uint32_t frames, uint32_t channels) {
+    Pcm *s = stream;
+    if (s->channels != channels) rt_fatal("audio: channel count changed within a stream");
+    pthread_mutex_lock(&audio_lock);
+    if (!pcm_push(s, samples, frames)) rt_fatal("audio: PCM queue overflow adding %u frames", frames);
+    pthread_mutex_unlock(&audio_lock);
+}
+
+uint32_t pal_audio_queued(void *stream) {
+    pthread_mutex_lock(&audio_lock);
+    uint32_t n = ((Pcm *)stream)->count;
+    pthread_mutex_unlock(&audio_lock);
+    return n;
+}
+#else
+void *pal_audio_open(uint32_t rate, uint32_t channels) { return NULL; }
+void pal_audio_put(void *stream, const int16_t *samples, uint32_t frames, uint32_t channels) {
+    rt_fatal("audio: no output stream");
+}
+uint32_t pal_audio_queued(void *stream) { rt_fatal("audio: no output stream"); }
+#endif

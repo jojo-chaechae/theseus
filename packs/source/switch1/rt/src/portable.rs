@@ -175,26 +175,30 @@ fn available() -> bool {
     unsafe { pal_media_available() != 0 }
 }
 
-/// No audio device: the services time audio and do not play it.
-#[unsafe(no_mangle)]
-pub extern "C" fn switch1_audio_open(_rate: u32, _channels: u32) -> *mut c_void {
-    std::ptr::null_mut()
+unsafe extern "C" {
+    fn pal_audio_open(rate: u32, channels: u32) -> *mut c_void;
+    fn pal_audio_put(stream: *mut c_void, samples: *const i16, frames: u32, channels: u32);
+    fn pal_audio_queued(stream: *mut c_void) -> u32;
 }
 
-/// Never called: there are no streams.
-///
-/// # Safety
-/// None needed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn switch1_audio_put(_stream: *mut c_void, _samples: *const i16, _frames: u32, _channels: u32) {
-    crate::fatal("audio queued to a stream that was not opened".into())
+pub extern "C" fn switch1_audio_open(rate: u32, channels: u32) -> *mut c_void {
+    // SAFETY: the device validates the requested format.
+    unsafe { pal_audio_open(rate, channels) }
 }
 
-/// Never called: there are no streams.
-///
 /// # Safety
-/// None needed.
+/// The stream is open and samples contains frames * channels interleaved samples.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn switch1_audio_queued(_stream: *mut c_void) -> u32 {
-    crate::fatal("audio queue read from a stream that was not opened".into())
+pub unsafe extern "C" fn switch1_audio_put(stream: *mut c_void, samples: *const i16, frames: u32, channels: u32) {
+    // SAFETY: the caller owns the samples until the synchronous copy returns.
+    unsafe { pal_audio_put(stream, samples, frames, channels) }
+}
+
+/// # Safety
+/// The stream came from switch1_audio_open and is non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn switch1_audio_queued(stream: *mut c_void) -> u32 {
+    // SAFETY: the caller supplies a live stream.
+    unsafe { pal_audio_queued(stream) }
 }

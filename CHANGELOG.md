@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `ps4-pkg`: play PCM through AudioOut. Mix mono, stereo and six-channel sources into stereo,
+  with conversion from 32 to 48 kHz.
+
 - `ps4-pkg`: use the initial user's controller for player one, including both sticks, the d-pad,
   shoulders, triggers, Options and touchpad click.
 

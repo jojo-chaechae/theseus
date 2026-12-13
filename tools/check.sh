@@ -29,6 +29,10 @@ llvm-objcopy --keep-global-symbol=main target/ps4-tools/test-heap.o
 clang -Wl,--gc-sections target/ps4-tools/test-heap.o -o target/ps4-tools/test-heap
 target/ps4-tools/test-heap
 
+step "Stereo mixer"
+clang -O2 -Wall -Wextra -Werror tools/ps4/test_pcm.c -o target/ps4-tools/test-pcm
+target/ps4-tools/test-pcm
+
 step "PS4 runner tests"
 python3 -B tools/test_ps4_data.py
 

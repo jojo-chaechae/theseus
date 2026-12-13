@@ -607,6 +607,7 @@ fn ps4_link_args(cmd: &mut Command, t: Target, work: &Path, image: &Path) -> Res
             "-lSceSystemService",
             "-lSceVideoOut",
             "-lScePad",
+            "-lSceAudioOut",
             "-lSceUserService",
         ]);
     }

@@ -23,7 +23,7 @@ libraries it links against, and the runtime's Rust half built for the console fi
 [x86_64-theseus-ps4.json](../../tools/ps4/x86_64-theseus-ps4.json)). `tools/difftest.py --target
 ps4` runs the test programs on the console; `--build-only` builds them without one, as CI does.
 
-A Switch title builds for `ps4` with the `switch1` runtime's null renderer (no GNM back end yet):
+A Switch title builds for `ps4` as a headless loader payload:
 nothing is shown, played or read from a controller. The payload carries the guest image; the
 RomFS, fonts and system data stay files, which the runtime reads from `/data/theseus/<exe
 name>/`. `tools/ps4-run.py <exe>` uploads them there over FTP (once; 1.3 GB for the reference
@@ -161,6 +161,18 @@ returned a connected pad at rest with both sticks centered. Match buttons by pos
 is A, Cross B, Triangle X, Square Y, Options Plus and touchpad click Minus. The d-pad, stick
 clicks, shoulders and digital triggers map directly. Both sticks use a radial 12% dead zone.
 Disconnected pads return neutral samples. Loader payloads do not open a pad.
+
+## Audio
+
+Installed apps open one AudioOut main port for the system user. It consumes 256 stereo frames
+at 48 kHz per output call. [pcm.h](../../runtime/pal/pcm.h) keeps separate queues in source
+frames so the guest renderer and PCM output service can pace themselves independently. It
+mixes signed 16-bit mono, stereo and six-channel streams, interpolates 32 kHz inputs and clips
+the stereo sum. The hardware test submitted a quiet 200 ms mono tone, observed a non-silent
+block accepted by the port and verified that the queue drained while video flips continued.
+The log cannot verify speaker volume or audible quality. In a separate 45-second reference
+run the port opened and the pad connected, but no non-silent block was logged through
+frame 1,440. Game audio remains unverified.
 
 ## Write watch
 

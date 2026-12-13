@@ -425,7 +425,11 @@ AnyPS5's `TechnicalDebt.md`.
   copies handle matching four-byte RGBA and BGRA surfaces. Linear filtering interpolates stored
   bytes, without sRGB conversion. Installed PS4 apps can present guest memory, but titles that
   rely on shader draws can display a blank frame. Loader payloads stay headless. Installed apps read one pad, with no motion or
-  rumble support. Neither path has audio output yet. [graphics] [portability]
+  rumble support. [graphics] [portability]
+- Installed PS4 apps mix to stereo only. Six-channel input assumes front L/R, center, LFE,
+  surround L/R and omits LFE. The device accepts 32 and 48 kHz source queues. Other formats
+  use the timed sink. Streams remain allocated until process exit, including old queues after
+  channel-count changes ([orbis_media.c](../../runtime/pal/orbis_media.c)). [audio]
 - [ps4-pkg.py](../../tools/ps4-pkg.py) depends on nexHEN's package installer service (port
   12800) and on undocumented system calls in [ctl.c](../../tools/ps4/ctl.c) (the module handle
   scan, `sceSysmoduleLoadModuleInternal`, opening `psgm:play` through ShellUIUtil); it waits a
