@@ -894,13 +894,6 @@ impl<'o> T<'o> {
             }
             a = next(a);
         }
-        if every {
-            let mut a = 8;
-            while a < end {
-                leaders.insert(a);
-                a = next(a);
-            }
-        }
         leaders.retain(|&l| l < end && l % 32 != 0);
         let leaders: Vec<u32> = leaders.into_iter().collect();
 
@@ -930,8 +923,19 @@ impl<'o> T<'o> {
         }
         self.m.label(default);
         let done = self.cu(DONE);
-        self.m.emit(OP_STORE, &[self.pc, done]);
-        self.m.emit(OP_BRANCH, &[self.sw_merge]);
+        if every {
+            let mut multi = Vec::new();
+            for (i, &l) in leaders.iter().enumerate() {
+                let stop = leaders.get(i + 1).copied().unwrap_or(end);
+                if next(l) < stop {
+                    multi.push((l, stop));
+                }
+            }
+            self.fallback_dispatch(&multi, pc, self.sw_merge)?;
+        } else {
+            self.m.emit(OP_STORE, &[self.pc, done]);
+            self.m.emit(OP_BRANCH, &[self.sw_merge]);
+        }
         self.m.label(self.sw_merge);
         self.m.emit(OP_BRANCH, &[cont]);
         self.m.label(cont);
@@ -955,50 +959,132 @@ impl<'o> T<'o> {
         Ok(())
     }
 
+    /// Emits one instruction at `a`; returns `true` if control flow ended the block.
+    fn step(&mut self, a: u32) -> Result<bool, String> {
+        self.at = a;
+        let insn = self.insn(a);
+        let op = decode(insn).unwrap();
+        let (p, neg) = (bits(insn, 16, 3), bit(insn, 19));
+        if p == PT && neg && !matches!(op, Op::SSY | Op::PBK | Op::PCNT) {
+            return Ok(false); // never runs
+        }
+        // Pushes are not predicated (Eden's control flow analysis ignores the field).
+        let push = matches!(op, Op::SSY | Op::PBK | Op::PCNT);
+        let mut cond = if p == PT || push { None } else { Some(self.pred(p, neg)) };
+        // The flow control instructions also test the condition codes.
+        if matches!(op, Op::BRA | Op::EXIT | Op::KIL | Op::SYNC | Op::BRK | Op::CONT) && bits(insn, 0, 5) != 0xf {
+            let t = self.cc_test(bits(insn, 0, 5))?;
+            cond = Some(match cond {
+                None => t,
+                Some(c) => self.m.op(OP_LOGICAL_AND, self.b, &[c, t]),
+            });
+        }
+        if self.flow(op, insn, cond, next(a))? {
+            return Ok(true);
+        }
+        match cond {
+            None => self.inst(op, insn)?,
+            Some(c) => {
+                let (then, after) = (self.m.id(), self.m.id());
+                self.m.emit(OP_SELECTION_MERGE, &[after, 0]);
+                self.m.emit(OP_BRANCH_CONDITIONAL, &[c, then, after]);
+                self.m.label(then);
+                self.inst(op, insn)?;
+                self.m.emit(OP_BRANCH, &[after]);
+                self.m.label(after);
+            }
+        }
+        Ok(false)
+    }
+
     /// The instructions from `start` up to `stop`, then on to the next block.
     fn block(&mut self, start: u32, stop: u32) -> Result<(), String> {
         self.known.clear();
         let mut a = start;
         while a < stop {
-            self.at = a;
-            let insn = self.insn(a);
-            let op = decode(insn).unwrap();
-            let (p, neg) = (bits(insn, 16, 3), bit(insn, 19));
-            if p == PT && neg && !matches!(op, Op::SSY | Op::PBK | Op::PCNT) {
-                a = next(a);
-                continue; // never runs
-            }
-            // Pushes are not predicated (Eden's control flow analysis ignores the field).
-            let push = matches!(op, Op::SSY | Op::PBK | Op::PCNT);
-            let mut cond = if p == PT || push { None } else { Some(self.pred(p, neg)) };
-            // The flow control instructions also test the condition codes.
-            if matches!(op, Op::BRA | Op::EXIT | Op::KIL | Op::SYNC | Op::BRK | Op::CONT) && bits(insn, 0, 5) != 0xf {
-                let t = self.cc_test(bits(insn, 0, 5))?;
-                cond = Some(match cond {
-                    None => t,
-                    Some(c) => self.m.op(OP_LOGICAL_AND, self.b, &[c, t]),
-                });
-            }
-            if self.flow(op, insn, cond, next(a))? {
+            if self.step(a)? {
                 return Ok(());
-            }
-            match cond {
-                None => self.inst(op, insn)?,
-                Some(c) => {
-                    let (then, after) = (self.m.id(), self.m.id());
-                    self.m.emit(OP_SELECTION_MERGE, &[after, 0]);
-                    self.m.emit(OP_BRANCH_CONDITIONAL, &[c, then, after]);
-                    self.m.label(then);
-                    self.inst(op, insn)?;
-                    self.m.emit(OP_BRANCH, &[after]);
-                    self.m.label(after);
-                }
             }
             a = next(a);
         }
         let n = self.cu(stop);
         self.m.emit(OP_STORE, &[self.pc, n]);
         self.m.emit(OP_BRANCH, &[self.sw_merge]);
+        Ok(())
+    }
+
+    /// Runs from a mid-block indirect jump (`start < pc < stop`) without splitting the fast path.
+    fn fallback_block(&mut self, start: u32, stop: u32, pc: Id, merge_target: Id) -> Result<(), String> {
+        let mut insns = Vec::new();
+        let mut a = next(start);
+        while a < stop {
+            insns.push(a);
+            a = next(a);
+        }
+        let last = insns.len() - 1;
+        for &a in &insns[..last] {
+            self.known.clear();
+            let ca = self.cu(a);
+            let le = self.m.op(OP_U_LESS_THAN_EQUAL, self.b, &[pc, ca]);
+            let (do_it, after) = (self.m.id(), self.m.id());
+            self.m.emit(OP_SELECTION_MERGE, &[after, 0]);
+            self.m.emit(OP_BRANCH_CONDITIONAL, &[le, do_it, after]);
+            self.m.label(do_it);
+            let _ = self.step(a)?;
+            self.m.emit(OP_BRANCH, &[after]);
+            self.m.label(after);
+        }
+        self.known.clear();
+        let old_merge = self.sw_merge;
+        self.sw_merge = merge_target;
+        let ended = self.step(insns[last])?;
+        self.sw_merge = old_merge;
+        if !ended {
+            let n = self.cu(stop);
+            self.m.emit(OP_STORE, &[self.pc, n]);
+            self.m.emit(OP_BRANCH, &[merge_target]);
+        }
+        Ok(())
+    }
+
+    fn fallback_dispatch(&mut self, multi: &[(u32, u32)], pc: Id, merge_target: Id) -> Result<(), String> {
+        if multi.is_empty() {
+            let done = self.cu(DONE);
+            self.m.emit(OP_STORE, &[self.pc, done]);
+            self.m.emit(OP_BRANCH, &[merge_target]);
+            return Ok(());
+        }
+        let sub_merge = self.m.id();
+        if multi.len() == 1 {
+            let (start, stop) = multi[0];
+            let s = self.cu(start);
+            let e = self.cu(stop);
+            let gt = self.m.op(OP_U_GREATER_THAN, self.b, &[pc, s]);
+            let lt = self.m.op(OP_U_LESS_THAN, self.b, &[pc, e]);
+            let in_blk = self.m.op(OP_LOGICAL_AND, self.b, &[gt, lt]);
+            let (hit, miss) = (self.m.id(), self.m.id());
+            self.m.emit(OP_SELECTION_MERGE, &[sub_merge, 0]);
+            self.m.emit(OP_BRANCH_CONDITIONAL, &[in_blk, hit, miss]);
+            self.m.label(hit);
+            self.fallback_block(start, stop, pc, sub_merge)?;
+            self.m.label(miss);
+            let done = self.cu(DONE);
+            self.m.emit(OP_STORE, &[self.pc, done]);
+            self.m.emit(OP_BRANCH, &[sub_merge]);
+        } else {
+            let mid = multi.len() / 2;
+            let pivot = self.cu(multi[mid].0);
+            let left_cond = self.m.op(OP_U_LESS_THAN, self.b, &[pc, pivot]);
+            let (left, right) = (self.m.id(), self.m.id());
+            self.m.emit(OP_SELECTION_MERGE, &[sub_merge, 0]);
+            self.m.emit(OP_BRANCH_CONDITIONAL, &[left_cond, left, right]);
+            self.m.label(left);
+            self.fallback_dispatch(&multi[..mid], pc, sub_merge)?;
+            self.m.label(right);
+            self.fallback_dispatch(&multi[mid..], pc, sub_merge)?;
+        }
+        self.m.label(sub_merge);
+        self.m.emit(OP_BRANCH, &[merge_target]);
         Ok(())
     }
 
@@ -1215,7 +1301,17 @@ impl<'o> T<'o> {
         if let Some(&v) = self.outputs.get(&i) {
             return v;
         }
-        let v = self.io_var(SC_OUTPUT, self.v4, &[&[DEC_LOCATION, i]]);
+        let v = if self.stage == Stage::Vertex {
+            // Components a vertex shader never writes read as (0, 0, 0, 1) on the hardware.
+            let (z, o) = (self.m.const_f32(0.0), self.m.const_f32(1.0));
+            let init = self.m.const_vec(self.v4, &[z, z, z, o]);
+            let v = self.m.global_init(SC_OUTPUT, self.v4, init);
+            self.m.decorate(v, &[DEC_LOCATION, i]);
+            self.interface.push(v);
+            v
+        } else {
+            self.io_var(SC_OUTPUT, self.v4, &[&[DEC_LOCATION, i]])
+        };
         self.outputs.insert(i, v);
         v
     }
@@ -2628,6 +2724,32 @@ impl<'o> T<'o> {
                 let v = self.abs_neg(v, bit(insn, 49), bit(insn, 45));
                 self.set_f(dest, v);
             }
+            Op::HSETP2_reg => {
+                if bit(insn, 6) {
+                    return Err(self.err("HSETP2.FTZ"));
+                }
+                let av = self.reg8(insn);
+                let bv = self.reg20(insn);
+                let (a0, a1) = self.half_pair(av, bits(insn, 47, 2));
+                let (b0, b1) = self.half_pair(bv, bits(insn, 28, 2));
+                let (a0, a1) =
+                    (self.abs_neg(a0, bit(insn, 44), bit(insn, 43)), self.abs_neg(a1, bit(insn, 44), bit(insn, 43)));
+                let (b0, b1) =
+                    (self.abs_neg(b0, bit(insn, 30), bit(insn, 31)), self.abs_neg(b1, bit(insn, 30), bit(insn, 31)));
+                let cmp0 = self.fcompare(a0, b0, bits(insn, 35, 4));
+                let cmp1 = self.fcompare(a1, b1, bits(insn, 35, 4));
+                let p = self.pred(bits(insn, 39, 3), bit(insn, 42));
+                let r0 = self.combine(cmp0, p, bits(insn, 45, 2))?;
+                let r1 = self.combine(cmp1, p, bits(insn, 45, 2))?;
+                let (r0, r1) = if bit(insn, 49) {
+                    let both = self.m.op(OP_LOGICAL_AND, self.b, &[r0, r1]);
+                    (both, self.m.op(OP_LOGICAL_NOT, self.b, &[both]))
+                } else {
+                    (r0, r1)
+                };
+                self.set_pred(bits(insn, 3, 3), r0);
+                self.set_pred(bits(insn, 0, 3), r1);
+            }
             Op::FSETP_reg | Op::FSETP_cbuf | Op::FSETP_imm => {
                 let a = self.fx(bits(insn, 8, 8));
                 let a = self.abs_neg(a, bit(insn, 7), bit(insn, 43));
@@ -3711,10 +3833,63 @@ mod tests {
     }
 
     #[test]
+    fn half_set_predicate_register() {
+        // Synthetic comparison of two registers, with all source swizzles and both result modes.
+        for swizzle in 0..4u64 {
+            for and_lanes in 0..2u64 {
+                let instruction = 0x5d20_0000_0000_0000u64
+                    | (swizzle << 28)
+                    | (swizzle << 47)
+                    | (and_lanes << 49)
+                    | (2 << 35)
+                    | (7 << 39)
+                    | (7 << 16)
+                    | 1;
+                let code = [instruction, EXIT, SELF_BRANCH];
+                let s = translate(Stage::Compute, &program(&code), &Options::default()).unwrap();
+                validate(&s.spirv);
+            }
+        }
+    }
+
+    #[test]
     fn unsupported_is_an_error() {
         // MOV32I with lane mask 2.
         let code = [mov32i(0, 0) & !(0xf << 12) | 2 << 12, EXIT, SELF_BRANCH];
         let e = translate(Stage::Fragment, &program(&code), &Options::default()).unwrap_err();
         assert!(e.contains("lane mask"), "{e}");
+    }
+
+    #[test]
+    fn brx_keeps_static_blocks_and_validates() {
+        const BRX: u64 = 0xe250_0000_0007_000f;
+        let one = 1.0f32.to_bits();
+        let code = [mov32i(0, one), mov32i(1, 0), BRX, mov32i(2, 0), mov32i(3, one), mov32i(4, one), EXIT, SELF_BRANCH];
+        let s = translate(Stage::Fragment, &program(&code), &Options::default()).unwrap();
+        validate(&s.spirv);
+    }
+
+    #[test]
+    fn vertex_output_initializes_to_zero_zero_zero_one() {
+        // AST a[0x80], R0 (writes Location 0.x only; .yzw must default to 0, 0, 1).
+        const AST_A80_R0: u64 = 0xeff0_0000_0807_ff00;
+        let one = 1.0f32.to_bits();
+        let code = [mov32i(0, one), AST_A80_R0, EXIT, SELF_BRANCH];
+        let s = translate(Stage::Vertex, &program(&code), &Options::default()).unwrap();
+        assert_eq!(s.outputs, 1);
+        // OpVariable (opcode 59) for Output storage class (3) must carry an initializer (word count 5).
+        let mut i = 5;
+        let mut init_outputs = 0;
+        while i < s.spirv.len() {
+            let len = (s.spirv[i] >> 16) as usize;
+            let op = s.spirv[i] & 0xffff;
+            if op == 59 && s.spirv[i + 3] == SC_OUTPUT {
+                assert_eq!(len, 5, "vertex output OpVariable must have a (0,0,0,1) initializer");
+                init_outputs += 1;
+            }
+            i += len;
+        }
+        assert!(init_outputs >= 1);
+        validate(&s.spirv);
     }
 }
