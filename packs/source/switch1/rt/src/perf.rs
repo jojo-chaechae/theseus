@@ -18,6 +18,7 @@ pub static HALF_DEPTH_NS: AtomicU64 = AtomicU64::new(0);
 pub static PRESENT_READ_NS: AtomicU64 = AtomicU64::new(0);
 pub static PRESENT_SHOW_NS: AtomicU64 = AtomicU64::new(0);
 pub static SLOT_WAITS_NS: AtomicU64 = AtomicU64::new(0);
+pub static GPU_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 pub static HASHES: AtomicU64 = AtomicU64::new(0);
 /// Texture checks that found no write to the memory since the last hash.
 pub static HASHES_SKIPPED: AtomicU64 = AtomicU64::new(0);
@@ -106,8 +107,9 @@ pub fn frame() {
     let wb_ms = ms(g(&WRITEBACK_NS));
     let pread_ms = ms(g(&PRESENT_READ_NS));
     let pshow_ms = ms(g(&PRESENT_SHOW_NS));
+    let gpu_ms = ms(g(&GPU_WAIT_NS));
     eprintln!(
-        "[perf] t={:.0}s fps {:.1} | draws {} passes {} barriers {} dispatches {} submits {} | finish {}x {:.0}ms (fence {:.0}ms wb {:.0}ms; readback {} writeback {} sync {} flush {}) | blitC {}x {:.0}ms halfD {}x {:.0}ms | present read {:.0}ms show {:.0}ms | writebacks {} dropped {} zero-copy waits {} | slot wait {:.0}ms | draw {:.0}ms shader {:.0}ms | hash {}x {}MB {:.0}ms unwritten {}x | upload {}x {:.0}ms | {frames} frames {:.2}ms/frame draw {:.2}ms/frame",
+        "[perf] t={:.0}s fps {:.1} | draws {} passes {} barriers {} dispatches {} submits {} | finish {}x {:.0}ms (fence {:.0}ms wb {:.0}ms; readback {} writeback {} sync {} flush {}) | blitC {}x {:.0}ms halfD {}x {:.0}ms | present read {:.0}ms show {:.0}ms | writebacks {} dropped {} zero-copy waits {} | slot wait {:.0}ms gpu {:.0}ms | draw {:.0}ms shader {:.0}ms | hash {}x {}MB {:.0}ms unwritten {}x | upload {}x {:.0}ms | {frames} frames {:.2}ms/frame draw {:.2}ms/frame gpu {:.2}ms/frame",
         now.duration_since(start).as_secs_f64(),
         frames as f64 / dt,
         g(&DRAWS),
@@ -133,6 +135,7 @@ pub fn frame() {
         g(&WRITEBACKS_DROPPED),
         g(&ZERO_COPY_WAITS),
         ms(g(&SLOT_WAITS_NS)),
+        gpu_ms,
         draw_ms,
         ms(g(&SHADER_NS)),
         g(&HASHES),
@@ -143,5 +146,6 @@ pub fn frame() {
         ms(g(&UPLOAD_NS)),
         dt * 1000.0 / frames as f64,
         draw_ms / frames as f64,
+        gpu_ms / frames as f64,
     );
 }

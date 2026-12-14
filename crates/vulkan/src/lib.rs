@@ -267,6 +267,12 @@ impl Gpu {
         self.with_queue(|q| unsafe { self.device.queue_submit(q, submits, fence) }).map_err(vkerr("vkQueueSubmit"))
     }
 
+    /// Presents a swapchain image on the graphics queue.
+    pub fn present(&self, swapchain: &khr::swapchain::Device, info: &vk::PresentInfoKHR) -> Result<bool> {
+        // SAFETY: the queue is used under its lock; the caller's present info is valid.
+        self.with_queue(|q| unsafe { swapchain.queue_present(q, info) }).map_err(vkerr("vkQueuePresentKHR"))
+    }
+
     /// Runs `f` with the queue locked.
     fn with_queue<T>(&self, f: impl FnOnce(vk::Queue) -> T) -> T {
         f(*self.queue.lock().unwrap_or_else(|e| e.into_inner()))

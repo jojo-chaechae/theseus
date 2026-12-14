@@ -264,7 +264,9 @@ red, green, blue, and white in the four sampled quadrants.
 The driver puts command buffers and shader code in GPU-visible memory. Shader code needs
 256-byte alignment. The descriptor tables live below 4 GiB because the shader's table
 pointers are 32-bit. Storage-buffer descriptors need a writable memory type for shader
-atomics, and fence completion flushes GPU writes before CPU readback.
+atomics, and fence completion flushes GPU writes before CPU readback. Single-mip, single-layer
+2D color render targets with 4-, 8-, or 16-byte pixels use `1D_THIN` micro-tiled memory; uploads
+and readbacks use the tile compute shader, and draws/clears go through the hardware color block.
 
 Texture uploads use linear-aligned color surfaces. The copy gets the padded row pitch and
 mip offset from the image layout. The staging pitch comes from `bufferRowLength` and
@@ -279,7 +281,8 @@ samples inside the rectangle were red and both adjacent samples kept the backgro
 
 The optional PS4 application build uses the Switch Vulkan renderer with a statically
 linked driver. Audio, controller and VideoOut still go through the platform devices.
-Presentation reads the GPU target back into guest memory before the VideoOut copy.
+Presentation blits the GPU color target into a VideoOut swapchain image and submits the flip
+asynchronously from a worker thread after an EOP completion label, without a CPU readback.
 The renderer binds 18 constant buffers, 32 textures and 16 storage buffers per stage.
 The driver needs at least 66 bindings per set. Depth and stencil use separate read and
 write addresses in one allocation sized by `sceGnmDrtCalcByteSize`.

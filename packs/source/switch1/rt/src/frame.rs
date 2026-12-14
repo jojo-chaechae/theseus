@@ -94,5 +94,5 @@ pub unsafe extern "C" fn switch1_display_frame(
     #[cfg(feature = "host")]
     crate::display::present(mem as usize, [x as u32, y as u32, cw as u32, ch as u32], flip_v, read);
     #[cfg(not(feature = "host"))]
-    crate::portable::present(cw as u32, ch as u32, read);
+    crate::portable::present(mem as usize, [x as u32, y as u32, cw as u32, ch as u32], flip_v, read);
 }

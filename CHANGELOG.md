@@ -4,6 +4,15 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- PS4 performance (`vulkan-ps4`, `crates/vulkan`, `switch1/rt`): present rendered GPU color targets
+  directly through the display swapchain (GPU blit plus asynchronous VideoOut flip worker) instead
+  of CPU readback and software scaling; deduplicate adjacent full GPU barriers; write descriptor-set
+  entries and precomputed vertex-input tables directly in O(1); store single-mip, single-layer 2D
+  color render targets in `1D_THIN` micro-tiled memory with GPU tile/untile compute copies,
+  descriptor-table-based draw clears, and matching copy/blit paths; add GPU completion-wait timing
+  to `THESEUS_TRACE_PERF`. During outdoor 3D gameplay the per-frame GPU wait fell from about 16.5 ms
+  to 12.5 ms with unchanged visual parity against desktop Vulkan.
+
 - `switch1` shader translator & PS4 graphics parity (`packs/source/switch1/gpu`,
   `tools/ps4_shaders.py`, experimental `vulkan-ps4` & `opengnm-psbc`): initialize generic
   `Stage::Vertex` outputs to `(0, 0, 0, 1)` to match Maxwell hardware defaults (fixing `NaN`

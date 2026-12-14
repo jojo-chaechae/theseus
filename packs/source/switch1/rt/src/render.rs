@@ -251,11 +251,13 @@ impl Completion {
             // SAFETY: a timeline semaphore of the device; a host wait may come before the signal
             // is submitted (the renderer submits the work an entry follows by the end of the guest
             // submission that queued it).
+            let tw = perf::start();
             match unsafe { self.gpu.device.wait_semaphores(&info, 10_000_000_000) } {
                 Ok(()) => {}
                 Err(vk::Result::TIMEOUT) => fatal(format!("the host GPU has not reached submission {want} in 10 s")),
                 Err(e) => fatal(format!("vkWaitSemaphores: {e}")),
             }
+            perf::since(&perf::GPU_WAIT_NS, tw);
             with(&mut |r| r.retire());
         }
     }
@@ -617,10 +619,21 @@ struct DrawScratch {
     bindings: Box<[Bindings; 2]>,
 }
 
+#[cfg(not(feature = "host"))]
+struct DirectSwapchain {
+    loader: vulkan::ash::khr::swapchain::Device,
+    swapchain: vk::SwapchainKHR,
+    images: Vec<vk::Image>,
+    extent: (u32, u32),
+    upload: Option<Image>,
+}
+
 pub struct Renderer {
     /// Taken for the length of a draw (a placeholder would be built and dropped each time).
     scratch: Option<Box<DrawScratch>>,
     gpu: Arc<Gpu>,
+    #[cfg(not(feature = "host"))]
+    swapchain: Option<DirectSwapchain>,
     pool: vk::CommandPool,
     slots: Vec<Slot>,
     /// Signalled with the count of submissions so far as each completes.
@@ -809,6 +822,8 @@ impl Renderer {
             completion,
             scratch: None,
             pipelines: Pipelines::new(&gpu),
+            #[cfg(not(feature = "host"))]
+            swapchain: None,
             gpu,
             pool,
             slots,
@@ -1582,6 +1597,163 @@ impl Renderer {
         self.read_pool.push(buf);
         trim_buffers(&mut self.read_pool, BUFFER_POOL);
         true
+    }
+
+    #[cfg(not(feature = "host"))]
+    fn ensure_swapchain(&mut self) -> Option<&mut DirectSwapchain> {
+        if self.swapchain.is_none() {
+            let loader = vulkan::ash::khr::swapchain::Device::new(&self.gpu.instance, &self.gpu.device);
+            let extent = vk::Extent2D { width: 1920, height: 1080 };
+            let info = vk::SwapchainCreateInfoKHR::default()
+                .min_image_count(3)
+                .image_format(vk::Format::R8G8B8A8_UNORM)
+                .image_color_space(vk::ColorSpaceKHR::SRGB_NONLINEAR)
+                .image_extent(extent)
+                .image_array_layers(1)
+                .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST)
+                .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
+                .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+                .present_mode(vk::PresentModeKHR::FIFO);
+            // SAFETY: valid device and swapchain create info on direct-display Vulkan driver.
+            let Ok(swapchain) = (unsafe { loader.create_swapchain(&info, None) }) else {
+                return None;
+            };
+            // SAFETY: swapchain just created.
+            let Ok(images) = (unsafe { loader.get_swapchain_images(swapchain) }) else {
+                // SAFETY: swapchain is unused.
+                unsafe { loader.destroy_swapchain(swapchain, None) };
+                return None;
+            };
+            if images.is_empty() {
+                // SAFETY: swapchain is unused.
+                unsafe { loader.destroy_swapchain(swapchain, None) };
+                return None;
+            }
+            self.swapchain = Some(DirectSwapchain {
+                loader,
+                swapchain,
+                images,
+                extent: (extent.width, extent.height),
+                upload: None,
+            });
+        }
+        self.swapchain.as_mut()
+    }
+
+    #[cfg(not(feature = "host"))]
+    fn blit_and_present(&mut self, src: vk::Image, area: [u32; 4], flip_v: bool) -> bool {
+        let Some((sc_handle, sc_img, (dw, dh))) = self.ensure_swapchain().and_then(|sc| {
+            // SAFETY: valid swapchain; GPU-side WaitUntilSafeForRendering synchronizes scanout.
+            let (idx, _) = unsafe {
+                sc.loader.acquire_next_image(sc.swapchain, u64::MAX, vk::Semaphore::null(), vk::Fence::null())
+            }
+            .ok()?;
+            Some((sc.swapchain, (idx, sc.images[idx as usize]), sc.extent))
+        }) else {
+            return false;
+        };
+        let (idx, dst) = sc_img;
+        let [x, y, cw, ch] = area;
+        let (sy0, sy1) = if flip_v { ((y + ch) as i32, y as i32) } else { (y as i32, (y + ch) as i32) };
+        let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        let region = vk::ImageBlit::default()
+            .src_subresource(sub)
+            .src_offsets([
+                vk::Offset3D { x: x as i32, y: sy0, z: 0 },
+                vk::Offset3D { x: (x + cw) as i32, y: sy1, z: 1 },
+            ])
+            .dst_subresource(sub)
+            .dst_offsets([vk::Offset3D { x: 0, y: 0, z: 0 }, vk::Offset3D { x: dw as i32, y: dh as i32, z: 1 }]);
+        let c = self.cmd();
+        // SAFETY: recording, valid source and swapchain destination images.
+        unsafe {
+            self.gpu.device.cmd_blit_image(
+                c,
+                src,
+                vk::ImageLayout::GENERAL,
+                dst,
+                vk::ImageLayout::GENERAL,
+                &[region],
+                vk::Filter::LINEAR,
+            );
+        }
+        self.submit();
+        let sc = self.swapchain.as_ref().unwrap();
+        let swapchains = [sc_handle];
+        let indices = [idx];
+        let present = vk::PresentInfoKHR::default().swapchains(&swapchains).image_indices(&indices);
+        self.gpu.present(&sc.loader, &present).unwrap_or_else(|e| fatal(e));
+        true
+    }
+
+    /// Presents `area` of a newer GPU color target directly to the display swapchain via a GPU
+    /// blit and asynchronous flip, avoiding CPU readback, GPU stalls, and software scaling.
+    #[cfg(not(feature = "host"))]
+    pub fn present_frame(&mut self, host: usize, area: [u32; 4], flip_v: bool) -> bool {
+        let Some(t) = self.targets.get(&host) else {
+            return false;
+        };
+        let rgba = matches!(t.image.format, vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB);
+        let [x, y, cw, ch] = area;
+        if !t.newer || t.surface.depth || !rgba || x + cw > t.image.width || y + ch > t.image.height {
+            return false;
+        }
+        let img = t.image.image;
+        self.blit_and_present(img, area, flip_v)
+    }
+
+    /// Uploads CPU RGBA8 pixels and presents them through the display swapchain so display
+    /// ownership stays unified with GPU frames.
+    #[cfg(not(feature = "host"))]
+    pub fn present_pixels(&mut self, pixels: &[u8], width: u32, height: u32) -> bool {
+        let bytes = width as u64 * height as u64 * 4;
+        if bytes == 0 || pixels.len() < bytes as usize {
+            return false;
+        }
+        let need_new = self
+            .ensure_swapchain()
+            .is_some_and(|sc| sc.upload.as_ref().is_none_or(|i| i.width != width || i.height != height));
+        if self.swapchain.is_none() {
+            return false;
+        }
+        if need_new {
+            let img = Image::with(
+                &self.gpu,
+                &ImageInfo {
+                    format: vk::Format::R8G8B8A8_UNORM,
+                    aspect: vk::ImageAspectFlags::COLOR,
+                    width,
+                    height,
+                    depth: 1,
+                    levels: 1,
+                    layers: 1,
+                    usage: vk::ImageUsageFlags::TRANSFER_DST
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::SAMPLED,
+                    flags: vk::ImageCreateFlags::empty(),
+                },
+            )
+            .unwrap_or_else(|e| fatal(e));
+            let c = self.cmd();
+            self.to_general(c, &img);
+            self.swapchain.as_mut().unwrap().upload = Some(img);
+        }
+        let mut stage = pooled(&mut self.stage_pool, &self.gpu.clone(), bytes, false);
+        stage.bytes()[..bytes as usize].copy_from_slice(&pixels[..bytes as usize]);
+        let dst = self.swapchain.as_ref().unwrap().upload.as_ref().unwrap().image;
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1),
+            )
+            .image_extent(vk::Extent3D { width, height, depth: 1 });
+        let c = self.cmd();
+        // SAFETY: recording, staging buffer kept in current slot until submission completes.
+        unsafe {
+            self.gpu.device.cmd_copy_buffer_to_image(c, stage.buffer, dst, vk::ImageLayout::GENERAL, &[region]);
+        }
+        self.slots[self.current].stage.push(stage);
+        self.blit_and_present(dst, [0, 0, width, height], false)
     }
 
     /// Runs `f` inside dynamic rendering to `image` (a color or depth attachment) over `rect`.

@@ -417,13 +417,14 @@ AnyPS5's `TechnicalDebt.md`.
   renderer depends on local driver and compiler forks ([PS4](ps4.md#linked-renderer)).
   Missing modules skip the affected draws or dispatches until the next launch. Presentation
   still reads back the image into guest memory. [portability] [perf]
-- The experimental vulkan-ps4 driver uses linear-aligned uncompressed color images for DMA
-  copies (rows and addresses must be four-byte aligned) and `1D_THIN` compute-tiled images for
-  `BC1`–`BC7` textures. Tiled depth copies handle matching full surfaces via a private entry
-  point; arbitrary GPU color/depth blits still rely on embedded shaders for common 2D cases,
-  and sub-rect/mipmapped BC edge cases, array/3D views, and multi-layer dynamic rendering
-  still need broader hardware coverage ([PS4 draw test](ps4.md#native-draw-test)).
-  [portability] [perf] [test-gap]
+- The experimental vulkan-ps4 driver uses linear-aligned uncompressed color images for multi-mip,
+  multi-layer, compressed, or non-4/8/16-byte color targets, `1D_THIN` micro-tiled images for
+  single-mip/single-layer 2D color targets and `BC1`–`BC7` textures, and linear memory for DMA
+  copies (rows and addresses must be four-byte aligned). Tiled depth copies handle matching full
+  surfaces via a private entry point; arbitrary GPU color/depth blits still rely on embedded
+  shaders for common 2D cases, and sub-rect/mipmapped BC edge cases, array/3D views, and
+  multi-layer dynamic rendering still need broader hardware coverage
+  ([PS4 draw test](ps4.md#native-draw-test)). [portability] [perf] [test-gap]
 - `ps4-pkg`: guest memory comes from direct memory in 16 KiB pages that are never given back to
   the system, only reused. The heap competes for direct memory and falls back to the
   440 MiB flexible pool shared with host stacks and shared memory. Only the runtime's own

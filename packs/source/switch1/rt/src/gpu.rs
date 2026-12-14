@@ -96,6 +96,22 @@ pub fn read_frame(host: usize, area: [u32; 4], flip_v: bool, out: &mut Vec<u8>) 
     r.as_mut().is_some_and(|r| r.read_frame(host, area, flip_v, out))
 }
 
+#[cfg(all(feature = "renderer", not(feature = "host")))]
+/// Presents `area` of a newer GPU color target directly through the display swapchain.
+pub fn present_frame(host: usize, area: [u32; 4], flip_v: bool) -> bool {
+    let _maps = MapsRead::new();
+    let mut r = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    r.as_mut().is_some_and(|r| r.present_frame(host, area, flip_v))
+}
+
+#[cfg(all(feature = "renderer", not(feature = "host")))]
+/// Uploads CPU RGBA8 pixels and presents them through the display swapchain.
+pub fn present_pixels(pixels: &[u8], width: u32, height: u32) -> bool {
+    let _maps = MapsRead::new();
+    let mut r = renderer();
+    r.as_mut().is_some_and(|r| r.present_pixels(pixels, width, height))
+}
+
 /// Lets the guest see `d` (a semaphore or report written, a syncpoint increment reached) once the
 /// work before it is done: now, or from the completion thread.
 pub(crate) fn complete(d: render::Done) {

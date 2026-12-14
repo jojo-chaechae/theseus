@@ -187,7 +187,8 @@ fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3))
 }
 
-pub(crate) fn present(width: u32, height: u32, read: impl FnOnce(&mut Vec<u8>)) {
+pub(crate) fn present(mem: usize, area: [u32; 4], flip_v: bool, read: impl FnOnce(&mut Vec<u8>)) {
+    let [_, _, width, height] = area;
     static FRAMES: AtomicU64 = AtomicU64::new(0);
     static PIXELS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
     let n = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -199,12 +200,56 @@ pub(crate) fn present(width: u32, height: u32, read: impl FnOnce(&mut Vec<u8>)) 
     }
     // Since the last report: when it was, and the time spent reading frames and handing them on.
     static STATS: std::sync::Mutex<Option<(std::time::Instant, f64, f64)>> = std::sync::Mutex::new(None);
+    struct ShotState {
+        started: std::time::Instant,
+        last: Option<(u64, u64)>,
+    }
+    static SHOT: std::sync::Mutex<Option<ShotState>> = std::sync::Mutex::new(None);
     let t0 = std::time::Instant::now();
+    #[cfg(not(feature = "renderer"))]
+    let _ = (mem, flip_v);
+    #[cfg(feature = "renderer")]
+    let shot_due = shots_dir().is_some_and(|_| {
+        let mut guard = SHOT.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.get_or_insert(ShotState { started: t0, last: None });
+        let second = t0.duration_since(state.started).as_secs();
+        state.last.is_none_or(|(s, _)| s != second)
+    });
+
+    #[cfg(feature = "renderer")]
+    if !shot_due && crate::gpu::present_frame(mem, area, flip_v) {
+        let t2 = std::time::Instant::now();
+        crate::perf::add(&crate::perf::PRESENT_SHOW_NS, (t2 - t0).as_nanos() as u64);
+        crate::perf::frame();
+        let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
+        let (since, reading, showing) = stats.get_or_insert((t0, 0., 0.));
+        *showing += (t2 - t0).as_secs_f64();
+        if n == 1 || n.is_multiple_of(120) {
+            let secs = (t2 - *since).as_secs_f64();
+            let frames = if n == 1 { 1. } else { 120. };
+            eprintln!(
+                "theseus: switch1: frame {n} ({width}x{height}) direct GPU present; {:.1} frames/s, \
+                 {:.1} ms reading and {:.1} ms showing each",
+                frames / secs.max(1e-3),
+                *reading * 1e3 / frames,
+                *showing * 1e3 / frames
+            );
+            *stats = Some((t2, 0., 0.));
+        }
+        return;
+    }
+
     let mut pixels = PIXELS.lock().unwrap_or_else(|e| e.into_inner());
     read(&mut pixels);
     let t1 = std::time::Instant::now();
-    // SAFETY: tightly packed RGBA8, valid until the synchronous copy returns.
-    unsafe { pal_video_present(pixels.as_ptr(), width, height, width * 4) };
+    #[cfg(feature = "renderer")]
+    let shown_gpu = crate::gpu::present_frame(mem, area, flip_v) || crate::gpu::present_pixels(&pixels, width, height);
+    #[cfg(not(feature = "renderer"))]
+    let shown_gpu = false;
+    if !shown_gpu {
+        // SAFETY: tightly packed RGBA8, valid until the synchronous copy returns.
+        unsafe { pal_video_present(pixels.as_ptr(), width, height, width * 4) };
+    }
     let t2 = std::time::Instant::now();
     #[cfg(feature = "renderer")]
     {
@@ -224,11 +269,6 @@ pub(crate) fn present(width: u32, height: u32, read: impl FnOnce(&mut Vec<u8>)) 
         eprintln!("theseus: switch1: frame {n} ({width}x{height}) first sampled RGB variation");
     }
     if let Some(dir) = shots_dir() {
-        struct ShotState {
-            started: std::time::Instant,
-            last: Option<(u64, u64)>,
-        }
-        static SHOT: std::sync::Mutex<Option<ShotState>> = std::sync::Mutex::new(None);
         let mut guard = SHOT.lock().unwrap_or_else(|e| e.into_inner());
         let state = guard.get_or_insert(ShotState { started: t0, last: None });
         let second = t2.duration_since(state.started).as_secs();
