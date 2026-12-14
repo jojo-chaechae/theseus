@@ -80,6 +80,10 @@ the builder's `--work DIR` to the runner too). It sends `romfs.bin`, `fonts.bin`
 called `<name>` shares that directory. Use different names for different titles. Both runners
 skip data files of the same size, so remove stale files on the console after a same-size
 change. The package runner's `--no-upload` and `--no-install` both skip data transfer.
+Pass `--shots DIR` to capture 1 fps PNG screenshots from the console into `DIR` (it creates
+`shots/` beside the title's data before launch, downloads `frame-*.png` after the run, and
+removes `shots/` so normal runs stay overhead-free), and `--input SCRIPT` to upload a temporary
+`input.txt` (`THESEUS_INPUT` syntax) beside the title's data for scripted player 1 presses.
 
 - Packages are built with the OpenOrbis toolchain: the program linked with its `crt1.o` and
   `link.x`, signed by `create-fself` (`--paid 0x3800000000000011`), and packed by `create-gp4`
@@ -301,15 +305,25 @@ same SPIR-V. Keep the stamp with the binaries when backing up a cache.
 On hardware the first linked title run with the new layout initialized GNM, connected
 the pad and opened stereo output at 48 kHz. It skipped a compute program using
 `HSETP2_reg` and exited with code 70 at a `D24_UNORM_S8_UINT` depth/stencil blit.
-The driver provides a guarded whole-surface tiled depth copy and synchronous CPU fallbacks
-for full-surface 2:1 D24/S8 nearest blits and filtered B10G11R11 and RGBA8 color blits.
+The driver provides a guarded whole-surface tiled depth copy and GPU shader-based blits
+for common 2D D24/S8 nearest downscales and filtered color scaling/conversion.
 A standalone hardware test checked whole-depth bytes, scaled depth and stencil, color
-conversion, downscaling and upscaling. The CPU fallbacks wait for the GPU and are slow.
-The title reached its first VideoOut flip, but the sampled frame was uniform. After about
-13 seconds a device memory allocation failed. At failure, the decoded-video queue had
-leaked about 843 MiB of pixel buffers when dropping frames. Queue overflow now frees them.
-The driver also skipped an incompatible
-B10G11R11-to-RGBA16F image copy and an unsupported clear. Its drawing is not yet verified.
+conversion, downscaling and upscaling on the GPU. After eliminating CPU image fallbacks,
+moving images to write-combined GPU memory (`WC_GARLIC`), optimizing `BRX` static-block
+translation, and parallelizing `vic` YUV conversion/deswizzling across four threads, the
+reference title runs at ~50 FPS pre-video and ~29–33 FPS across its intro movie and
+real-time 3D title screen (0 audio underruns). Note some mid-block dynamic `BRX` jumps
+still fall back to a structured dispatcher in `translate.rs`.
+
+Setting `VGT_INSTANCE_STEP_RATE_0`/`1` to `1` fixed instanced glyph/UI draws on `VGPR1`
+(`InstanceIndex`), and compute-tiling `BC1`–`BC7` uploads into `1D_THIN` micro-tiles
+avoided `TC` linear-overread GPU page faults when entering the file select and difficulty
+screens. Adding `2_10_10_10` (`SNORM`/`SINT`/scaled) and scaled vertex formats, allowing
+single-mip single-layer `2D` views of multi-mip arrays/cubemaps, and writing sub-4-byte-aligned
+vertex attribute base addresses directly into `GnmBuffer` (`table[i]`) carried execution past
+save creation and into outdoor 3D gameplay on hardware at ~22–32 FPS with zero GPU faults
+(though some geometry/lighting surfaces still appear dark). Live controller rising edges in
+`srv_hid.c` are latched across two presented frames so brief taps survive slower frame periods.
 
 ## Write watch
 

@@ -9,3 +9,6 @@ publish.workspace = true
 # it is tested on its own; the runtime (rt/) drives it.
 [lib]
 name = "switch1_gpu"
+
+[dependencies]
+theseus-shaders.workspace = true

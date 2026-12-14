@@ -23,7 +23,6 @@ mod host;
 mod perf;
 #[cfg(feature = "renderer")]
 mod pipeline;
-#[cfg(feature = "renderer")]
 mod png;
 #[cfg(feature = "renderer")]
 mod render;
@@ -34,7 +33,7 @@ use display::{DUMP_ON, host_gpu};
 
 #[cfg(not(feature = "host"))]
 mod portable;
-#[cfg(not(feature = "host"))]
+#[cfg(any(not(feature = "host"), feature = "renderer"))]
 mod shader_cache;
 #[cfg(not(feature = "renderer"))]
 use portable::render;

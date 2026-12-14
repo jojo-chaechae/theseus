@@ -99,8 +99,14 @@ macro_rules! env_flag {
 
 /// Bytes of transfer buffers each pool keeps. Breath of the Wild returns about 120 small compute
 /// readbacks a frame (each at least 64 KiB), so a limit by count freed and remade most of them.
+#[cfg(feature = "host")]
 const BUFFER_POOL: u64 = 256 << 20;
+#[cfg(not(feature = "host"))]
+const BUFFER_POOL: u64 = 32 << 20;
+#[cfg(feature = "host")]
 const IMAGE_POOL: usize = 96;
+#[cfg(not(feature = "host"))]
+const IMAGE_POOL: usize = 8;
 /// Draws recorded before sending a command buffer to the queue.
 const SPLIT: u32 = 300;
 
@@ -281,7 +287,10 @@ struct Slot {
 }
 
 /// A stream buffer's size; what is larger gets a buffer of its own.
+#[cfg(feature = "host")]
 const CHUNK: u64 = 16 << 20;
+#[cfg(not(feature = "host"))]
+const CHUNK: u64 = 4 << 20;
 /// Alignment of what goes into a stream buffer (the most a device may ask for storage buffers).
 const ALIGN: u64 = 256;
 /// Descriptor sets per pool.
@@ -627,8 +636,7 @@ pub struct Renderer {
     shaders: Vec<Compiled>,
     /// Programs by address.
     programs: HashMap<u64, Vec<usize>>,
-    /// Programs that did not translate, with THESEUS_SKIP_BAD_SHADERS set.
-    #[cfg(not(feature = "host"))]
+    /// Compiled or AOT-cached shader store and miss fallback policy.
     binaries: crate::shader_cache::Cache,
     bad_programs: HashSet<u64>,
     uploads: Uploads,
@@ -810,7 +818,6 @@ impl Renderer {
             target_ranges: vec![],
             shaders: vec![],
             programs: HashMap::default(),
-            #[cfg(not(feature = "host"))]
             binaries: Default::default(),
             bad_programs: Default::default(),
             uploads: Uploads::default(),
@@ -940,7 +947,9 @@ impl Renderer {
                     (lo, Self::mem(lo, hi - lo).to_vec())
                 })
                 .collect();
+            let tw = perf::start();
             p.surface.write(&p.buf.bytes()[..rows], Self::mem(p.host, p.size));
+            perf::since(&perf::WRITEBACK_NS, tw);
             for (lo, bytes) in kept {
                 Self::mem(lo, bytes.len()).copy_from_slice(&bytes);
             }
@@ -1206,8 +1215,10 @@ impl Renderer {
     fn finish_inner(&mut self) {
         self.submit();
         let fences: Vec<_> = self.slots.iter().map(|s| s.fence).collect();
+        let tf = perf::start();
         // SAFETY: valid fences.
         unsafe { check(self.gpu.device.wait_for_fences(&fences, true, u64::MAX), "vkWaitForFences") };
+        perf::since(&perf::FENCE_WAIT_NS, tf);
         crate::host::reached(self.submitted);
         self.apply(|_| true);
         self.apply_writebacks(|_| true);
@@ -1506,7 +1517,9 @@ impl Renderer {
             }
             perf::add(&perf::WRITEBACKS, 1);
             let rows = t.surface.width as usize * t.surface.bpp() as usize * t.surface.height as usize;
+            let tw = perf::start();
             t.surface.write(&buf.bytes()[..rows], Self::mem(t.host, t.size));
+            perf::since(&perf::WRITEBACK_NS, tw);
             t.newer = false;
             self.read_pool.push(buf);
             trim_buffers(&mut self.read_pool, BUFFER_POOL);
@@ -1526,6 +1539,49 @@ impl Renderer {
         let image = t.image.image;
         self.submit();
         Some(image)
+    }
+
+    /// Reads the cropped `area` (x, y, width, height) of an RGBA8 color target directly into
+    /// tightly packed RGBA8 rows in `out` without swizzling to guest memory and back. Returns
+    /// false when no newer GPU target covers `area`.
+    #[cfg(not(feature = "host"))]
+    pub fn read_frame(&mut self, host: usize, area: [u32; 4], flip_v: bool, out: &mut Vec<u8>) -> bool {
+        let Some(t) = self.targets.get(&host) else {
+            return false;
+        };
+        let rgba = matches!(t.image.format, vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB);
+        let [x, y, cw, ch] = area;
+        if !t.newer || t.surface.depth || !rgba || x + cw > t.image.width || y + ch > t.image.height {
+            return false;
+        }
+        let (img, aspect) = (t.image.image, t.image.aspect);
+        let bytes = cw as u64 * ch as u64 * 4;
+        let mut buf = pooled(&mut self.read_pool, &self.gpu, bytes, true);
+        self.barrier();
+        let c = self.cmd();
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
+            .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 })
+            .image_extent(vk::Extent3D { width: cw, height: ch, depth: 1 });
+        // SAFETY: recording; the buffer is read once the work is done.
+        unsafe { self.gpu.device.cmd_copy_image_to_buffer(c, img, vk::ImageLayout::GENERAL, buf.buffer, &[region]) };
+        self.barrier();
+        perf::add(&perf::WHY[3], 1);
+        self.finish();
+        let row = cw as usize * 4;
+        let src = &buf.bytes()[..bytes as usize];
+        out.resize(bytes as usize, 0);
+        if !flip_v {
+            out.copy_from_slice(src);
+        } else {
+            for (i, line) in out.chunks_exact_mut(row).enumerate() {
+                let from = (ch as usize - 1 - i) * row;
+                line.copy_from_slice(&src[from..from + row]);
+            }
+        }
+        self.read_pool.push(buf);
+        trim_buffers(&mut self.read_pool, BUFFER_POOL);
+        true
     }
 
     /// Runs `f` inside dynamic rendering to `image` (a color or depth attachment) over `rect`.
@@ -1670,9 +1726,21 @@ impl Renderer {
             } else {
                 vk::FormatFeatureFlags::empty()
             };
-        if !self.gpu.format_features(sformat).contains(f)
-            || !self.gpu.format_features(dformat).contains(vk::FormatFeatureFlags::BLIT_DST)
-        {
+        let full_from = from == [0, 0, sw as i32, sh as i32];
+        let flip_y = from == [0, sh as i32, sw as i32, 0] && to == [0, 0, dw as i32, dh as i32];
+        let packed_to_srgb_subrect = sformat == vk::Format::B10G11R11_UFLOAT_PACK32
+            && dformat == vk::Format::R8G8B8A8_SRGB
+            && full_from
+            && to == from
+            && dw >= sw
+            && dh >= sh;
+        let convert_packed = (sformat == vk::Format::B10G11R11_UFLOAT_PACK32
+            && matches!(dformat, vk::Format::R16G16B16A16_SFLOAT | vk::Format::R8G8B8A8_UNORM)
+            && (linear || (sw, sh) == (dw, dh)))
+            || packed_to_srgb_subrect;
+        let missing_features = !self.gpu.format_features(sformat).contains(f)
+            || !self.gpu.format_features(dformat).contains(vk::FormatFeatureFlags::BLIT_DST);
+        if missing_features {
             // Some linked drivers provide a whole-surface copy for tiled depth images.
             // It accepts only matching layouts and returns false without recording on failure.
             let whole = aspect.contains(vk::ImageAspectFlags::DEPTH)
@@ -1718,38 +1786,69 @@ impl Renderer {
                     // SAFETY: the driver defines this entry point with the signature above.
                     let half: Half = unsafe { std::mem::transmute(proc) };
                     self.finish();
+                    let th = perf::start();
                     // SAFETY: GPU work has finished and the driver validates the image layouts.
-                    if unsafe { half(simg, dimg) } != 0 {
+                    let ok = unsafe { half(simg, dimg) } != 0;
+                    perf::add(&perf::HALF_DEPTH_CALLS, 1);
+                    perf::since(&perf::HALF_DEPTH_NS, th);
+                    if ok {
                         return;
                     }
                 }
             }
-            // An optional driver fallback can filter this complete color image on the CPU.
+            // An optional driver fallback can filter or convert this complete color image on the CPU.
             if matches!(sformat, vk::Format::B10G11R11_UFLOAT_PACK32 | vk::Format::R8G8B8A8_UNORM)
-                && matches!(dformat, vk::Format::B10G11R11_UFLOAT_PACK32 | vk::Format::R8G8B8A8_UNORM)
-                && linear
-                && from == [0, 0, sw as i32, sh as i32]
-                && to == [0, 0, dw as i32, dh as i32]
+                && matches!(
+                    dformat,
+                    vk::Format::B10G11R11_UFLOAT_PACK32
+                        | vk::Format::R8G8B8A8_UNORM
+                        | vk::Format::R8G8B8A8_SRGB
+                        | vk::Format::R16G16B16A16_SFLOAT
+                )
+                && (linear || convert_packed || flip_y)
+                && (full_from || flip_y)
+                && (to == [0, 0, dw as i32, dh as i32] || (full_from && packed_to_srgb_subrect))
             {
-                // SAFETY: the device is live and this is an optional private entry point.
-                let proc = unsafe {
-                    self.gpu.instance.get_device_proc_addr(self.gpu.device.handle(), c"vkTheseusHalfColor".as_ptr())
+                // SAFETY: the device is live and these are optional private entry points.
+                let blit = unsafe {
+                    self.gpu.instance.get_device_proc_addr(self.gpu.device.handle(), c"vkTheseusBlitColor".as_ptr())
                 };
-                if let Some(proc) = proc {
-                    type Half = unsafe extern "system" fn(vk::Image, vk::Image) -> vk::Bool32;
+                if let Some(proc) = blit {
+                    type Blit = unsafe extern "system" fn(vk::Image, vk::Image, vk::Bool32) -> vk::Bool32;
                     // SAFETY: the driver defines this entry point with the signature above.
-                    let half: Half = unsafe { std::mem::transmute(proc) };
+                    let blit: Blit = unsafe { std::mem::transmute(proc) };
                     self.finish();
+                    let tb = perf::start();
                     // SAFETY: GPU work has finished and the driver validates the image layouts.
-                    if unsafe { half(simg, dimg) } != 0 {
+                    let ok = unsafe { blit(simg, dimg, u32::from(flip_y)) } != 0;
+                    perf::add(&perf::BLIT_COLOR_CALLS, 1);
+                    perf::since(&perf::BLIT_COLOR_NS, tb);
+                    if ok {
                         return;
+                    }
+                } else if !flip_y {
+                    // SAFETY: the device is live and this is an optional private entry point.
+                    let proc = unsafe {
+                        self.gpu.instance.get_device_proc_addr(self.gpu.device.handle(), c"vkTheseusHalfColor".as_ptr())
+                    };
+                    if let Some(proc) = proc {
+                        type Half = unsafe extern "system" fn(vk::Image, vk::Image) -> vk::Bool32;
+                        // SAFETY: the driver defines this entry point with the signature above.
+                        let half: Half = unsafe { std::mem::transmute(proc) };
+                        self.finish();
+                        // SAFETY: GPU work has finished and the driver validates the image layouts.
+                        if unsafe { half(simg, dimg) } != 0 {
+                            return;
+                        }
                     }
                 }
             }
-            fatal(format!(
-                "{} cannot blit {sformat:?} {sw}x{sh} {from:?} to {dformat:?} {dw}x{dh} {to:?} (linear: {linear})",
-                self.gpu.name
-            ));
+            if missing_features {
+                fatal(format!(
+                    "{} cannot blit {sformat:?} {sw}x{sh} {from:?} to {dformat:?} {dw}x{dh} {to:?} (linear: {linear})",
+                    self.gpu.name
+                ));
+            }
         }
         let layers = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
         let corners = |r: [i32; 4]| [vk::Offset3D { x: r[0], y: r[1], z: 0 }, vk::Offset3D { x: r[2], y: r[3], z: 1 }];
@@ -2050,9 +2149,10 @@ impl Renderer {
             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{stage:?}-{va:x}.bin")), &code);
         }
         #[cfg(feature = "host")]
-        let words = &shader.spirv;
+        let words_opt = self.binaries.spv_module(stage, &shader.spirv);
         #[cfg(not(feature = "host"))]
-        let Some(ref words) = self.binaries.module(stage, &shader.spirv) else {
+        let words_opt = self.binaries.module(stage, &shader.spirv);
+        let Some(ref words) = words_opt else {
             // A missing binary stays missing until relaunch. Keep its translation so
             // subsequent draws still check for changed code but skip retranslation.
             known.push(self.shaders.len());
@@ -4011,7 +4111,7 @@ impl Renderer {
         let Some(t) = self.targets.get(&host) else { return };
         let (img, format, w, h) = (t.image.image, t.image.format, t.image.width, t.image.height);
         let bpp = match format {
-            vk::Format::D32_SFLOAT => 4,
+            vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT => 4,
             vk::Format::D16_UNORM => 2,
             _ => return,
         };
@@ -4028,7 +4128,14 @@ impl Renderer {
         unsafe { self.gpu.device.cmd_copy_image_to_buffer(c, img, vk::ImageLayout::GENERAL, buf.buffer, &[region]) };
         self.barrier();
         self.finish();
-        let d: Vec<f32> = if bpp == 4 {
+        let d: Vec<f32> = if format == vk::Format::D24_UNORM_S8_UINT {
+            buf.bytes()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| (u32::from_le_bytes(*b) & 0x00ff_ffff) as f32 / 16777215.0)
+                .collect()
+        } else if bpp == 4 {
             buf.bytes().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
         } else {
             buf.bytes().as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b) as f32 / 65535.0).collect()

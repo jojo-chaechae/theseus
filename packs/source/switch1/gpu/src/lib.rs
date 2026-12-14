@@ -3,6 +3,7 @@
 //! to SPIR-V ([`shader`]).
 
 pub mod blit;
+pub mod extract;
 pub mod mme;
 pub mod shader;
 pub mod surface;

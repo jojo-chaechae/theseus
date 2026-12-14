@@ -1,20 +1,26 @@
-//! Programs compiled ahead of time for the console's GPU.
+//! Programs compiled ahead of time for the target GPU, with configurable miss fallback.
 //!
-//! The console translates each program to SPIR-V as the host renderer does, but does not compile
-//! SPIR-V itself: tools/ps4_shaders.py compiles it on the PC, once per GPU mode, into
-//! `shaders/<mode>/<hash>.<stage>.sb` beside the image, where `<hash>` names the SPIR-V. A program
-//! whose binary is not there has its SPIR-V written to `shaders/miss/<hash>.<stage>.spv`, which the
-//! tool fetches and compiles for the next run.
+//! Offline extraction (`theseus shaders` / `theseus build`) populates `<shaders>/spv/<hash>.<stage>.spv`
+//! and target compilers (e.g. `tools/ps4_shaders.py` / `opengnm-psbc`) compile them into
+//! `<shaders>/<mode>/<hash>.<stage>.sb`. `THESEUS_SHADER_FALLBACK` selects runtime behavior on a
+//! cache miss (`compile`, `miss`, or `strict`).
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use switch1_gpu::shader::{self, Options, Stage};
+#[cfg(feature = "host")]
+use shaders::Store;
+pub use shaders::spv_hash as hash;
+use shaders::{FallbackPolicy, Stage as CoreStage, write_creating};
+use switch1_gpu::shader::Stage;
+#[cfg(not(feature = "host"))]
+use switch1_gpu::shader::{self, Options};
 
 use crate::gpu::fatal;
 
 /// A translated program, and its binary for this console's GPU when the cache has it.
+#[cfg(not(feature = "host"))]
 pub struct Program {
     pub shader: shader::Shader,
     pub hash: u64,
@@ -22,6 +28,7 @@ pub struct Program {
 }
 
 /// A program read from guest memory before, with the options it was translated with.
+#[cfg(not(feature = "host"))]
 struct Known {
     opts: Options,
     code: Vec<u8>,
@@ -30,7 +37,9 @@ struct Known {
 
 #[derive(Default)]
 pub struct Cache {
+    #[cfg(not(feature = "host"))]
     known: HashMap<u64, Vec<Known>>,
+    #[cfg(not(feature = "host"))]
     programs: Vec<Program>,
     /// Each SPIR-V seen, by hash: its binary, or none when the cache lacks it. The same code
     /// at another address, or translated again, is looked up and reported once.
@@ -40,24 +49,28 @@ pub struct Cache {
 
 unsafe extern "C" {
     fn beside_image(out: *mut c_char, size: usize, name: *const c_char);
+    #[cfg(not(feature = "host"))]
     fn pal_gpu_neo() -> i32;
 }
 
 /// The name the compiler gives the stage.
+#[cfg(not(feature = "host"))]
 fn stage_name(stage: Stage) -> &'static str {
+    core_stage(stage).as_str()
+}
+
+fn core_stage(stage: Stage) -> CoreStage {
     match stage {
-        Stage::Vertex => "vertex",
-        Stage::Fragment => "fragment",
-        Stage::Compute => "compute",
+        Stage::Vertex => CoreStage::Vertex,
+        Stage::Fragment => CoreStage::Fragment,
+        Stage::Compute => CoreStage::Compute,
     }
 }
 
-/// FNV-1a over the SPIR-V's bytes.
-pub fn hash(spirv: &[u32]) -> u64 {
-    spirv
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+fn fallback_policy() -> FallbackPolicy {
+    let default =
+        if cfg!(feature = "host") { FallbackPolicy::RuntimeCompile } else { FallbackPolicy::RecordMissAndSkip };
+    FallbackPolicy::from_env(default).unwrap_or_else(|e| fatal(e))
 }
 
 impl Cache {
@@ -72,6 +85,7 @@ impl Cache {
     }
 
     /// The program at `va` translated for `stage` with `opts`, from guest memory or as it was.
+    #[cfg(not(feature = "host"))]
     pub fn program(&mut self, stage: Stage, va: u64, opts: &Options) -> &Program {
         if let Some(i) = self.unchanged(va, opts) {
             return &self.programs[i];
@@ -95,8 +109,47 @@ impl Cache {
         &self.programs[program]
     }
 
+    /// Returns SPIR-V words for a host Vulkan module using the AOT store and configured fallback.
+    #[cfg(feature = "host")]
+    pub fn spv_module(&mut self, stage: Stage, spirv: &[u32]) -> Option<Vec<u32>> {
+        let key = hash(spirv);
+        if let Some(cached) = self.binaries.get(&key) {
+            return cached.as_deref().and_then(|b| shaders::bytes_to_words(b).ok());
+        }
+        let store = Store::new(self.dir());
+        if let Ok(Some(words)) = store.load_spv(key, core_stage(stage)) {
+            if self.binaries.values().all(Option::is_none) {
+                eprintln!("theseus: switch1: gpu: AOT SPIR-V shaders from {}", store.spv_dir().display());
+            }
+            let bytes: Arc<[u8]> = shaders::words_to_bytes(&words).into();
+            self.binaries.insert(key, Some(bytes));
+            return Some(words);
+        }
+        let policy = fallback_policy();
+        let miss_path = store.miss_path(key, core_stage(stage));
+        let bytes = shaders::words_to_bytes(spirv);
+        match policy {
+            FallbackPolicy::RuntimeCompile => {
+                let _ = write_creating(&miss_path, &bytes);
+                let arc: Arc<[u8]> = bytes.into();
+                self.binaries.insert(key, Some(arc));
+                Some(spirv.to_vec())
+            }
+            FallbackPolicy::RecordMissAndSkip => {
+                let _ = write_creating(&miss_path, &bytes);
+                eprintln!("theseus: switch1: gpu: skipped uncached {stage:?} shader {key:016x}");
+                self.binaries.insert(key, None);
+                None
+            }
+            FallbackPolicy::StrictAot => {
+                let _ = write_creating(&miss_path, &bytes);
+                fatal(format!("missing AOT {stage:?} shader {key:016x} (wrote {})", miss_path.display()));
+            }
+        }
+    }
+
     /// Return aligned words for a native module. Record a miss only once per run.
-    #[cfg(feature = "renderer")]
+    #[cfg(all(feature = "renderer", not(feature = "host")))]
     pub fn module(&mut self, stage: Stage, spirv: &[u32]) -> Option<Vec<u32>> {
         let key = hash(spirv);
         if !self.binaries.contains_key(&key) {
@@ -113,7 +166,7 @@ impl Cache {
         // SAFETY: the process GPU mode is fixed at launch.
         let mode = if unsafe { pal_gpu_neo() } != 0 { 2 } else { 1 };
         if data.len() < 56
-            || data.len() % 4 != 0
+            || !data.len().is_multiple_of(4)
             || &data[36..40] != b"Shdr"
             || data[44] != kind
             || data[47] != mode
@@ -124,7 +177,8 @@ impl Cache {
         Some(data.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect())
     }
 
-    /// The binary for SPIR-V `hash` from the cache; without one, the SPIR-V goes to `miss/`.
+    /// The binary for SPIR-V `hash` from the cache; without one, handle per [`FallbackPolicy`].
+    #[cfg(not(feature = "host"))]
     fn load(&mut self, hash: u64, name: &str, spirv: &[u32]) -> Option<Arc<[u8]>> {
         // SAFETY: no arguments.
         let mode = if unsafe { pal_gpu_neo() } != 0 { "neo" } else { "base" };
@@ -135,16 +189,24 @@ impl Cache {
             }
             return Some(b.into());
         }
+        let policy = fallback_policy();
+        if policy == FallbackPolicy::RuntimeCompile {
+            fatal("runtime SPIR-V compilation is unavailable on this target".to_string());
+        }
         let path = self.dir().join("miss").join(format!("{hash:016x}.{name}.spv"));
-        let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let bytes = shaders::words_to_bytes(spirv);
         match write_creating(&path, &bytes) {
             Ok(()) => eprintln!("theseus: switch1: gpu: no {mode} binary for {}", path.display()),
             Err(e) => eprintln!("theseus: switch1: gpu: no {mode} binary for {}: {e}", path.display()),
+        }
+        if policy == FallbackPolicy::StrictAot {
+            fatal(format!("missing AOT {mode} binary for {}", path.display()));
         }
         None
     }
 
     /// A program read at `va` before whose code is still there.
+    #[cfg(not(feature = "host"))]
     fn unchanged(&self, va: u64, opts: &Options) -> Option<usize> {
         self.known.get(&va)?.iter().find_map(|k| {
             let len = k.code.len() as u64;
@@ -155,19 +217,5 @@ impl Cache {
             let now = unsafe { std::slice::from_raw_parts(crate::gpu::translate(va, len), len as usize) };
             (now == k.code).then_some(k.program)
         })
-    }
-}
-
-/// Writes `path`, making its folder when it is missing. `create_dir_all` alone fails on the
-/// console when the folder exists (EEXIST, then a directory check that fails).
-fn write_creating(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    match std::fs::write(path, bytes) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            std::fs::write(path, bytes)
-        }
-        r => r,
     }
 }

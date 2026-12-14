@@ -68,7 +68,12 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   views and descriptor slots. The renderer checks the registered slot revision and the
   driver-written descriptor bytes. A new texture registration forces a fresh content check.
 - `switch1` graphics (started): Maxwell shader programs translate to SPIR-V
-  ([gpu/src/shader](../packs/source/switch1/gpu/src/shader/mod.rs)); the 16 programs the reference
+  ([gpu/src/shader](../packs/source/switch1/gpu/src/shader/mod.rs)) and can be extracted and
+  translated ahead of time into the platform-neutral SPIR-V store
+  ([crates/shaders](../crates/shaders/src/lib.rs)) via `theseus shaders` and `theseus build`
+  from `ExeFS` segments and `RomFS` containers (`Yaz0`, `SARC`, external `zstd`, `BNSH`, `BAHS`,
+  `GLSLC`), with optional offline `opengnm-psbc` compilation on PS4 builds and configurable miss
+  handling (`THESEUS_SHADER_FALLBACK`); the 16 programs the reference
   game's intro draws with all translate and pass `spirv-val`. Clears and draws run on the host
   GPU (Vulkan 1.3, dynamic rendering) into images that stand for render targets and depth
   buffers; a frame vi shows is first written back from its image if the GPU rendered to it.
@@ -175,9 +180,16 @@ GPU and looked up there by hash ([dev/ps4.md](dev/ps4.md#shaders)). A standalone
 vulkan-ps4 test draws a textured triangle and clears a rectangle through dynamic rendering
 on hardware. An experimental [linked renderer](dev/ps4.md#linked-renderer) uses the same
 Vulkan draw code as the desktop build and loads precompiled modules from the cache.
-On the console it initialized GNM and reached a VideoOut flip, but the sampled first
-frame was uniform and it later ran out of device memory. The driver skipped an image copy
-and a clear, so game graphics are not yet verified. With the CPU renderer the game's audio plays without underruns once its interpreted code is lifted
+On the console it initialized GNM, ran all cached shaders without GPU faults, and
+rendered full-screen, full-color intro movie frames and the 3D title screen of the
+reference game through VideoOut at 28–50 FPS (about 50 FPS before video playback and
+29–33 FPS during the intro movie and title screen, with zero audio underruns, GPU blits,
+and parallelized `vic` scaling). With `VGT_INSTANCE_STEP_RATE`, `1D_THIN` `BC1`–`BC7` textures,
+`2_10_10_10` / scaled vertex formats, multi-mip array/cube `2D` default views, and unaligned
+vertex attribute base addresses in `vulkan-ps4`, the reference game now passes save creation,
+persists save files, and runs into indoor and outdoor 3D gameplay on the PS4 at ~22–32 FPS
+without GPU faults, matching desktop Vulkan lighting, cast shadows, colors, and tilt-shift
+post-processing (HDR/tonemap mean RGB within ~1% of desktop). With the CPU renderer the game's audio plays without underruns once its interpreted code is lifted
 ([dev/ps4.md](dev/ps4.md#audio)). It runs at 25 frames per second, limited by CPU work on the
 render path ([dev/ps4.md](dev/ps4.md#frame-rate)). Its VP9 movies are decoded with FFmpeg linked
 into the build ([dev/ps4.md](dev/ps4.md#movies)) but are not seen until draws are.

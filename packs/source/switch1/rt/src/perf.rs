@@ -9,6 +9,14 @@ pub static DISPATCHES: AtomicU64 = AtomicU64::new(0);
 pub static SUBMITS: AtomicU64 = AtomicU64::new(0);
 pub static FINISHES: AtomicU64 = AtomicU64::new(0);
 pub static FINISH_NS: AtomicU64 = AtomicU64::new(0);
+pub static FENCE_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+pub static WRITEBACK_NS: AtomicU64 = AtomicU64::new(0);
+pub static BLIT_COLOR_CALLS: AtomicU64 = AtomicU64::new(0);
+pub static BLIT_COLOR_NS: AtomicU64 = AtomicU64::new(0);
+pub static HALF_DEPTH_CALLS: AtomicU64 = AtomicU64::new(0);
+pub static HALF_DEPTH_NS: AtomicU64 = AtomicU64::new(0);
+pub static PRESENT_READ_NS: AtomicU64 = AtomicU64::new(0);
+pub static PRESENT_SHOW_NS: AtomicU64 = AtomicU64::new(0);
 pub static SLOT_WAITS_NS: AtomicU64 = AtomicU64::new(0);
 pub static HASHES: AtomicU64 = AtomicU64::new(0);
 /// Texture checks that found no write to the memory since the last hash.
@@ -47,7 +55,26 @@ pub fn since(c: &AtomicU64, t: Option<Instant>) {
 
 fn enabled() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var_os("THESEUS_TRACE_PERF").is_some())
+    *E.get_or_init(|| {
+        if std::env::var_os("THESEUS_TRACE_PERF").is_some() {
+            return true;
+        }
+        #[cfg(not(feature = "host"))]
+        {
+            use std::ffi::{CStr, c_char};
+            unsafe extern "C" {
+                fn beside_image(out: *mut c_char, size: usize, name: *const c_char);
+            }
+            let mut out = [0 as c_char; 4096];
+            // SAFETY: the buffer's size is passed; the name is a C string.
+            unsafe { beside_image(out.as_mut_ptr(), out.len(), c"perf.enabled".as_ptr()) };
+            // SAFETY: beside_image wrote a terminated string.
+            let path = unsafe { CStr::from_ptr(out.as_ptr()) }.to_string_lossy().into_owned();
+            std::fs::read(path).is_ok()
+        }
+        #[cfg(feature = "host")]
+        false
+    })
 }
 
 /// Called once per presented frame: prints the counters each second.
@@ -71,8 +98,16 @@ pub fn frame() {
     let ms = |ns: u64| ns as f64 / 1e6;
     let frames = g(&FRAMES);
     let draw_ms = ms(g(&DRAW_NS));
+    let blit_c = g(&BLIT_COLOR_CALLS);
+    let blit_ms = ms(g(&BLIT_COLOR_NS));
+    let hd_c = g(&HALF_DEPTH_CALLS);
+    let hd_ms = ms(g(&HALF_DEPTH_NS));
+    let fence_ms = ms(g(&FENCE_WAIT_NS));
+    let wb_ms = ms(g(&WRITEBACK_NS));
+    let pread_ms = ms(g(&PRESENT_READ_NS));
+    let pshow_ms = ms(g(&PRESENT_SHOW_NS));
     eprintln!(
-        "[perf] t={:.0}s fps {:.1} | draws {} passes {} barriers {} dispatches {} submits {} | finish {}x {:.0}ms (readback {} writeback {} sync {} flush {}) | writebacks {} dropped {} zero-copy waits {} | slot wait {:.0}ms | draw {:.0}ms shader {:.0}ms | hash {}x {}MB {:.0}ms unwritten {}x | upload {}x {:.0}ms | {frames} frames {:.2}ms/frame draw {:.2}ms/frame",
+        "[perf] t={:.0}s fps {:.1} | draws {} passes {} barriers {} dispatches {} submits {} | finish {}x {:.0}ms (fence {:.0}ms wb {:.0}ms; readback {} writeback {} sync {} flush {}) | blitC {}x {:.0}ms halfD {}x {:.0}ms | present read {:.0}ms show {:.0}ms | writebacks {} dropped {} zero-copy waits {} | slot wait {:.0}ms | draw {:.0}ms shader {:.0}ms | hash {}x {}MB {:.0}ms unwritten {}x | upload {}x {:.0}ms | {frames} frames {:.2}ms/frame draw {:.2}ms/frame",
         now.duration_since(start).as_secs_f64(),
         frames as f64 / dt,
         g(&DRAWS),
@@ -82,10 +117,18 @@ pub fn frame() {
         g(&SUBMITS),
         g(&FINISHES),
         ms(g(&FINISH_NS)),
+        fence_ms,
+        wb_ms,
         g(&WHY[0]),
         g(&WHY[1]),
         g(&WHY[2]),
         g(&WHY[3]),
+        blit_c,
+        blit_ms,
+        hd_c,
+        hd_ms,
+        pread_ms,
+        pshow_ms,
         g(&WRITEBACKS),
         g(&WRITEBACKS_DROPPED),
         g(&ZERO_COPY_WAITS),

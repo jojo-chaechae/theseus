@@ -114,7 +114,9 @@ dependencies = [
  "theseus-gir",
  "theseus-image",
  "theseus-llvm",
+ "theseus-shaders",
  "theseus-switch1",
+ "theseus-switch1-gpu",
 ]
 
 [[package]]
@@ -154,6 +156,10 @@ name = "theseus-sdl"
 version = "0.1.0"
 
 [[package]]
+name = "theseus-shaders"
+version = "0.1.0"
+
+[[package]]
 name = "theseus-switch1"
 version = "0.1.0"
 dependencies = [
@@ -164,6 +170,9 @@ dependencies = [
 [[package]]
 name = "theseus-switch1-gpu"
 version = "0.1.0"
+dependencies = [
+ "theseus-shaders",
+]
 
 [[package]]
 name = "theseus-switch1-rt"
@@ -173,6 +182,7 @@ dependencies = [
  "astc-decode",
  "theseus-rt",
  "theseus-sdl",
+ "theseus-shaders",
  "theseus-switch1-gpu",
  "theseus-vulkan",
 ]

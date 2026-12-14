@@ -66,6 +66,10 @@ pub unsafe extern "C" fn switch1_display_frame(
         fatal(format!("a {width}x{height} frame of pitch {pitch} does not fit its {size:#x} bytes"));
     }
     let read = |pixels: &mut Vec<u8>| {
+        #[cfg(all(feature = "renderer", not(feature = "host")))]
+        if gpu::read_frame(mem as usize, [x as u32, y as u32, cw as u32, ch as u32], flip_v, pixels) {
+            return;
+        }
         gpu::flush(mem as usize, need);
         // SAFETY: the caller's memory, `size` >= `need` bytes.
         let src = unsafe { std::slice::from_raw_parts(mem, need) };

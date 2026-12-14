@@ -88,6 +88,14 @@ pub fn with_frame<R>(host: usize, area: [u32; 4], f: impl FnOnce(vulkan::ash::vk
     Some(f(image))
 }
 
+#[cfg(all(feature = "renderer", not(feature = "host")))]
+/// Reads `area` directly from a newer GPU color target into `out` (skipping guest swizzle/deswizzle).
+pub fn read_frame(host: usize, area: [u32; 4], flip_v: bool, out: &mut Vec<u8>) -> bool {
+    let _maps = MapsRead::new();
+    let mut r = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    r.as_mut().is_some_and(|r| r.read_frame(host, area, flip_v, out))
+}
+
 /// Lets the guest see `d` (a semaphore or report written, a syncpoint increment reached) once the
 /// work before it is done: now, or from the completion thread.
 pub(crate) fn complete(d: render::Done) {

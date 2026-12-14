@@ -1,5 +1,6 @@
 //! `theseus`: the builder's command line.
 
+mod aot_shaders;
 mod gamepack;
 
 use std::path::{Path, PathBuf};
@@ -19,7 +20,8 @@ usage:
   theseus title  <nsp> [--update <nsp>]       a Switch title's program ID and modules
   theseus dump   <image> -o <dir>              each segment's bytes (<vaddr>.bin) and the symbols,
                                                for reading with other tools; nothing is lifted
-  theseus stats  <image> [--roots <file>] [--all]   functions, instructions, unsupported words
+  theseus stats   <image> [--roots <file>] [--all]   functions, instructions, unsupported words
+  theseus shaders <image> [-o <dir>] [--target <t>]  extract and compile shaders ahead of time
   theseus package <elf> -o <pkg> [--work <dir>]  a PS4 program linked as an application (for
                                                test programs; `build --target ps4-pkg` does this)
   theseus --version
@@ -36,6 +38,7 @@ build options:
   --keys <file>    console keys for Switch titles (default: ~/.switch/prod.keys)
   --update <nsp>   a Switch title's update, whose code replaces the base NSP's
   --firmware <dir> a folder of the console's system NCAs, for the shared fonts Switch titles use
+  --no-aot-shaders skip build-time shader extraction and target compilation
   --interp-only    lift nothing: every guest function runs in the runtime's interpreter
   --full-sync      sync every guest register with the context around calls and at returns,
                    for code that does not follow the source ABI (AAPCS64)
@@ -57,6 +60,7 @@ fn main() -> ExitCode {
         Some("lift") => lift(&args[1..]),
         Some("build") => build(&args[1..]),
         Some("stats") => stats(&args[1..]),
+        Some("shaders") => shaders_cmd(&args[1..]),
         Some("title") => title(&args[1..]),
         Some("dump") => dump(&args[1..]),
         Some("package") => package(&args[1..]),
@@ -581,6 +585,44 @@ fn stats(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn shader_stamp_for(a: &Args, base: &Path, romfs_stamp: Option<&Path>) -> String {
+    let mut s = romfs_stamp.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    if s.is_empty() {
+        let update = a.value("--update").map(PathBuf::from);
+        for p in std::iter::once(base).chain(update.as_deref()) {
+            if let Ok(m) = std::fs::metadata(p) {
+                let t = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs());
+                s.push_str(&format!("{} {} {t}\n", p.display(), m.len()));
+            }
+        }
+    }
+    s.push_str(&format!("theseus={}\n", env!("CARGO_PKG_VERSION")));
+    s
+}
+
+fn shaders_cmd(args: &[String]) -> Result<(), String> {
+    let a = Args::parse(args, &["-o", "--work", "--target", LOAD_OPTS[0], LOAD_OPTS[1]]);
+    let t = Target::of(&a)?;
+    let Guest { path, img, pack, .. } = load_guest(&a, t)?;
+    let work = a.value("--work").map_or_else(|| path.with_extension("shaders.work"), PathBuf::from);
+    let out = a.value("-o").map_or_else(|| work.join("shaders"), PathBuf::from);
+    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let romfs_bin = if pack == "switch1" {
+        std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+        switch1_romfs(&a, &path, &work)?;
+        Some(work.join("romfs.bin"))
+    } else {
+        None
+    };
+    let stamp = shader_stamp_for(&a, &path, romfs_bin.as_deref().map(|p| p.with_extension("bin.stamp")).as_deref());
+    aot_shaders::extract(pack, &img, romfs_bin.as_deref(), &out, &stamp)?;
+    aot_shaders::compile_target(t, &out)
+}
+
 fn runtime_dir() -> PathBuf {
     match std::env::var_os("THESEUS_RUNTIME") {
         Some(p) => PathBuf::from(p),
@@ -759,6 +801,12 @@ fn build(args: &[String]) -> Result<(), String> {
         switch1_romfs(&a, &path, &work)?;
         switch1::sysdata::write(&work).map_err(|e| e.to_string())?;
         switch1_fonts(&a, &work)?;
+        if !a.flag("--no-aot-shaders") {
+            let shader_stamp = shader_stamp_for(&a, &path, Some(&work.join("romfs.bin.stamp")));
+            let shader_dir = work.join("shaders");
+            aot_shaders::extract(pack, &img, Some(&work.join("romfs.bin")), &shader_dir, &shader_stamp)?;
+            aot_shaders::compile_target(t, &shader_dir)?;
+        }
     }
     let meta = llvm::ModuleMeta {
         entry: img.entry,

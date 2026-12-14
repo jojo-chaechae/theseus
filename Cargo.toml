@@ -12,6 +12,7 @@ publish = false
 theseus-gir = { path = "crates/gir" }
 theseus-a64 = { path = "crates/a64" }
 theseus-llvm = { path = "crates/llvm" }
+theseus-shaders = { path = "crates/shaders" }
 theseus-image = { path = "crates/image" }
 theseus-interp = { path = "crates/interp" }
 theseus-rt = { path = "crates/rt" }

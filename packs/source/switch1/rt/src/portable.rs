@@ -1,5 +1,7 @@
 //! CPU rendering and display through the target devices, without the desktop libraries.
-use std::ffi::c_void;
+use std::ffi::{CStr, c_char, c_void};
+use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(not(feature = "renderer"))]
@@ -154,9 +156,35 @@ pub unsafe extern "C" fn switch1_input(sticks: *mut i32) -> u64 {
 }
 
 unsafe extern "C" {
+    fn beside_image(out: *mut c_char, size: usize, name: *const c_char);
     fn pal_pad_read(axes: *mut i32) -> u32;
     fn pal_video_present(pixels: *const u8, width: u32, height: u32, pitch: u32) -> i32;
     fn pal_media_available() -> i32;
+}
+
+/// Screenshot directory when enabled: `THESEUS_SCREENSHOT=<dir>`, or a `shots/.enabled` marker
+/// beside the image (created by the runner for `--shots`; uses a regular-file read because `stat`
+/// directory checks fail on the console).
+pub(crate) fn shots_dir() -> Option<&'static PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        if let Some(dir) = std::env::var_os("THESEUS_SCREENSHOT").filter(|v| !v.is_empty()) {
+            let path = PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&path);
+            return Some(path);
+        }
+        let mut out = [0 as c_char; 4096];
+        // SAFETY: the buffer's size is passed; the name is a C string.
+        unsafe { beside_image(out.as_mut_ptr(), out.len(), c"shots".as_ptr()) };
+        // SAFETY: beside_image wrote a terminated string.
+        let path = PathBuf::from(unsafe { CStr::from_ptr(out.as_ptr()) }.to_string_lossy().into_owned());
+        std::fs::read(path.join(".enabled")).is_ok().then_some(path)
+    })
+    .as_ref()
+}
+
+fn fnv(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3))
 }
 
 pub(crate) fn present(width: u32, height: u32, read: impl FnOnce(&mut Vec<u8>)) {
@@ -178,17 +206,51 @@ pub(crate) fn present(width: u32, height: u32, read: impl FnOnce(&mut Vec<u8>)) 
     // SAFETY: tightly packed RGBA8, valid until the synchronous copy returns.
     unsafe { pal_video_present(pixels.as_ptr(), width, height, width * 4) };
     let t2 = std::time::Instant::now();
+    #[cfg(feature = "renderer")]
+    {
+        crate::perf::add(&crate::perf::PRESENT_READ_NS, (t1 - t0).as_nanos() as u64);
+        crate::perf::add(&crate::perf::PRESENT_SHOW_NS, (t2 - t1).as_nanos() as u64);
+        crate::perf::frame();
+    }
     let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
     let (since, reading, showing) = stats.get_or_insert((t0, 0., 0.));
     *reading += (t1 - t0).as_secs_f64();
     *showing += (t2 - t1).as_secs_f64();
+    static REPORTED_VARIATION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !REPORTED_VARIATION.load(Ordering::Relaxed)
+        && pixels.as_chunks::<4>().0.iter().step_by(97).any(|p| p[..3] != pixels[..3])
+    {
+        REPORTED_VARIATION.store(true, Ordering::Relaxed);
+        eprintln!("theseus: switch1: frame {n} ({width}x{height}) first sampled RGB variation");
+    }
+    if let Some(dir) = shots_dir() {
+        struct ShotState {
+            started: std::time::Instant,
+            last: Option<(u64, u64)>,
+        }
+        static SHOT: std::sync::Mutex<Option<ShotState>> = std::sync::Mutex::new(None);
+        let mut guard = SHOT.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.get_or_insert(ShotState { started: t0, last: None });
+        let second = t2.duration_since(state.started).as_secs();
+        if state.last.is_none_or(|(s, _)| s != second) {
+            let hash = fnv(&pixels);
+            if state.last.is_none_or(|(_, h)| h != hash) {
+                let path = dir.join(format!("frame-{second:05}.png"));
+                if let Err(e) = std::fs::write(&path, crate::png::encode(&pixels, width, height)) {
+                    eprintln!("theseus: switch1: {}: {e}", path.display());
+                }
+            }
+            state.last = Some((second, hash));
+        }
+    }
     if n == 1 || n.is_multiple_of(120) {
         let varied = pixels.as_chunks::<4>().0.iter().step_by(97).any(|p| p[..3] != pixels[..3]);
         let secs = (t2 - *since).as_secs_f64();
         let frames = if n == 1 { 1. } else { 120. };
         eprintln!(
-            "theseus: switch1: frame {n} ({width}x{height}), sampled RGB varies: {varied}; {:.1} frames/s, \
+            "theseus: switch1: frame {n} ({width}x{height}), sampled RGB varies: {varied}, first pixel {:02x?}; {:.1} frames/s, \
              {:.1} ms reading and {:.1} ms showing each",
+            &pixels[..4],
             frames / secs.max(1e-3),
             *reading * 1e3 / frames,
             *showing * 1e3 / frames

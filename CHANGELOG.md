@@ -4,11 +4,57 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `switch1` shader translator & PS4 graphics parity (`packs/source/switch1/gpu`,
+  `tools/ps4_shaders.py`, experimental `vulkan-ps4` & `opengnm-psbc`): initialize generic
+  `Stage::Vertex` outputs to `(0, 0, 0, 1)` to match Maxwell hardware defaults (fixing `NaN`
+  shadow-map reference coordinates when a vertex shader leaves `.w` unwritten); switch
+  `opengnm-psbc` fragment shaders to `SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS(0)` to match Mesa 25
+  ACO `load_front_face` (`0.0 < front_face`), fixing inverted two-sided surface normals; map
+  `D24_UNORM_S8_UINT` sampling to `IMG_DATA_FORMAT_8_24` (low 24-bit depth), fix `lodbias`
+  fixed-point scaling (`s5.8`, `* 256.0f`), depth-bias format/slope registers, and `1D_THIN`
+  cubemap layout in `vulkan-ps4`; parallelize offline `ps4_shaders.py` compilation across CPU
+  cores. Outdoor 3D gameplay on PS4 hardware now matches desktop Vulkan lighting, cast shadows,
+  colors, and post-processing.
+
+- Generalized AOT shader pipeline (`crates/shaders`, `crates/cli`, `packs/source/switch1/gpu`,
+  `packs/source/switch1/rt`): extract and translate static `BNSH`, `BAHS`, and `GLSLC` Maxwell
+  shaders from Switch executable segments and RomFS containers (`Yaz0`, `SARC`, and `zstd` via
+  external `zstd`) into `<work>/shaders/spv/*.spv` + `index.tsv` via `theseus shaders` and
+  `theseus build` (with automatic `opengnm-psbc` compilation for PS4 targets when configured).
+  Added `THESEUS_SHADER_FALLBACK` (`compile`, `miss`, `strict`) for runtime miss policy.
+
+- `ps4-pkg` / `switch1` (`ps4-pkg.py`, `srv_hid.c`, experimental `vulkan-ps4`): add `--input`
+  (`input.txt` beside image data) for scripted PS4 runs and latch live button rising edges
+  across two presented frames; set `VGT_INSTANCE_STEP_RATE` to `1` for instanced UI/font
+  glyphs; compute-tile `BC1`–`BC7` textures as `1D_THIN`; add `2_10_10_10` / scaled vertex
+  formats, single-mip single-layer `2D` views of multi-mip arrays/cubemaps, and byte-aligned
+  vertex attribute base addresses in `vk_ps4_command.c`. The reference title now passes save
+  creation and enters indoor and outdoor 3D gameplay on PS4 hardware without GPU faults.
+
+- `switch1` shader translator: optimize `BRX` translation to execute static basic blocks in
+  a single `OpSwitch` case with a balanced-binary `default` dispatcher for mid-block dynamic
+  jumps instead of single-instruction stepping. Eliminated a ~350x GPU stall (~44.8 ms to
+  0.13 ms on a hotspot draw in the reference Switch title on PS4 hardware).
+
+- `switch1` video & PS4 display (`video.c`, `orbis_media.c`): parallelize `vic` frame
+  blending and block-linear ABGR swizzle across a 3-worker pthread pool (4 threads total)
+  with aligned LUTs and hoisted SSE2 shifts (18.5 ms to ~6.5 ms per frame on PS4), and
+  optimize `orbis_media` software scaling. Combined with linear `read_frame`, GPU blits,
+  and `BRX` shader translation, the linked PS4 renderer reaches ~50 FPS pre-video and
+  28–33 FPS through the reference title's intro movie and 3D title screen.
+
 - Release the pixel buffer when the decoded-video queue drops its oldest frame.
 
-- The linked renderer can request guarded whole-surface depth copies and CPU fallbacks for
-  selected depth and color blits. A PS4 run reached a VideoOut flip and later failed a device
-  allocation. The sampled first frame was uniform.
+- The linked PS4 renderer now renders full-screen, full-color intro movie frames of the
+  reference Switch title on PS4 hardware without GPU faults, using guarded whole-surface
+  depth copies and CPU fallbacks for selected depth and color blits (including packed
+  B10G11R11 to RGBA8 sRGB conversion).
+
+- `ps4-pkg`: `tools/ps4-pkg.py --shots DIR` captures 1 fps PNG screenshots from portable
+  Switch builds (via `shots/` beside the title data or `THESEUS_SCREENSHOT`) and pulls them
+  back after the run.
+
+- Switch shader translation now handles register-form `HSETP2` half-float comparisons.
 
 - Renderer errors for unsupported blits include surface sizes, rectangles and filtering.
 

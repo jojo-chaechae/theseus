@@ -173,22 +173,21 @@ impl RomFs {
     /// entries {parent, sibling, data offset, size, hash link, name size, name}, 4-byte aligned.
     pub fn files(&mut self) -> Result<Vec<(String, u64, u64)>> {
         let h = self.read(0, 0x50)?;
-        if u64le(&h, 0) != 0x50 {
-            return err("RomFS header size is not 0x50");
-        }
-        let (meta_off, meta_size, data_off) = (u64le(&h, 0x38), u64le(&h, 0x40), u64le(&h, 0x48));
-        let t = self.read(meta_off, meta_size as usize)?;
-        let mut v = Vec::new();
-        let mut at = 0;
-        while at + 0x20 <= t.len() {
-            let name_size = u32le(&t, at + 0x1c) as usize;
-            let Some(name) = t.get(at + 0x20..at + 0x20 + name_size) else {
-                return err("RomFS file entry past the end of its table");
-            };
-            v.push((String::from_utf8_lossy(name).into_owned(), data_off + u64le(&t, at + 8), u64le(&t, at + 0x10)));
-            at += (0x20 + name_size).next_multiple_of(4);
-        }
-        Ok(v)
+        parse_file_table(&h, |off, len| self.read(off, len))
+    }
+
+    /// Lists every file inside an already-decrypted flat RomFS image on disk (such as `romfs.bin`).
+    pub fn files_in_image(f: &mut std::fs::File) -> Result<Vec<(String, u64, u64)>> {
+        use std::io::{Read, Seek, SeekFrom};
+        f.seek(SeekFrom::Start(0)).map_err(|e| crate::Error(format!("seeking RomFS image: {e}")))?;
+        let mut h = [0u8; 0x50];
+        f.read_exact(&mut h).map_err(|e| crate::Error(format!("reading RomFS header: {e}")))?;
+        parse_file_table(&h, |off, len| {
+            f.seek(SeekFrom::Start(off)).map_err(|e| crate::Error(format!("seeking RomFS table: {e}")))?;
+            let mut buf = vec![0u8; len];
+            f.read_exact(&mut buf).map_err(|e| crate::Error(format!("reading RomFS table: {e}")))?;
+            Ok(buf)
+        })
     }
 
     /// Bytes of the (patched) section.
@@ -243,4 +242,26 @@ impl RomFs {
         }
         Ok(())
     }
+}
+
+fn parse_file_table(
+    h: &[u8],
+    mut read_at: impl FnMut(u64, usize) -> Result<Vec<u8>>,
+) -> Result<Vec<(String, u64, u64)>> {
+    if h.len() < 0x50 || u64le(h, 0) != 0x50 {
+        return err("RomFS header size is not 0x50");
+    }
+    let (meta_off, meta_size, data_off) = (u64le(h, 0x38), u64le(h, 0x40), u64le(h, 0x48));
+    let t = read_at(meta_off, meta_size as usize)?;
+    let mut v = Vec::new();
+    let mut at = 0;
+    while at + 0x20 <= t.len() {
+        let name_size = u32le(&t, at + 0x1c) as usize;
+        let Some(name) = t.get(at + 0x20..at + 0x20 + name_size) else {
+            return err("RomFS file entry past the end of its table");
+        };
+        v.push((String::from_utf8_lossy(name).into_owned(), data_off + u64le(&t, at + 8), u64le(&t, at + 0x10)));
+        at += (0x20 + name_size).next_multiple_of(4);
+    }
+    Ok(v)
 }

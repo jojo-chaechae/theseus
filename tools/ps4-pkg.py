@@ -21,7 +21,7 @@ steps, each of which stops the run when it fails:
 
 The title ID is read from the package's content ID.
 
-usage: tools/ps4-pkg.py <pkg> [--work DIR] [--shaders DIR] [--timeout SECONDS] [--no-upload] [--no-install]
+usage: tools/ps4-pkg.py <pkg> [--work DIR] [--shaders DIR] [--shots DIR] [--timeout SECONDS] [--no-upload] [--no-install]
 """
 
 import argparse
@@ -219,11 +219,116 @@ def fetch_roots(ps4, name, roots):
         say(f"{len(new)} interpreted functions added to {roots}: build again with --roots {roots}")
 
 
+def _ftp_names(f):
+    try:
+        return [n.rsplit("/", 1)[-1] for n in f.nlst()]
+    except ftplib.error_perm:
+        return []
+
+
+def _ftp_cd(f, remote_dir, make):
+    f.cwd("/")
+    for part in remote_dir.strip("/").split("/"):
+        try:
+            f.cwd(part)
+        except ftplib.error_perm:
+            if not make:
+                return False
+            f.mkd(part)
+            f.cwd(part)
+    return True
+
+
+def prepare_shots(ps4, name, enable):
+    """Creates or removes /data/theseus/<name>/shots/.enabled on the console to toggle PNG capture."""
+    remote = f"/data/theseus/{name}/shots"
+
+    def op(f):
+        if not _ftp_cd(f, remote, enable):
+            return
+        for n in [n for n in _ftp_names(f) if n.endswith(".png") or n == ".enabled"]:
+            f.delete(n)
+        if enable:
+            f.storbinary("STOR .enabled", io.BytesIO(b"1\n"))
+        else:
+            f.cwd("..")
+            try:
+                f.rmd("shots")
+            except ftplib.error_perm:
+                pass
+
+    ps4.ftp(op)
+
+
+def fetch_shots(ps4, name, out_dir):
+    """Downloads captured PNG screenshots from the console into out_dir and cleans up."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    remote = f"/data/theseus/{name}/shots"
+    got = []
+
+    def op(f):
+        if not _ftp_cd(f, remote, False):
+            return
+        f.voidcmd("TYPE I")
+        for n in sorted(n for n in _ftp_names(f) if n.endswith(".png")):
+            with (out_dir / n).open("wb") as out:
+                f.retrbinary(f"RETR {n}", out.write)
+            f.delete(n)
+            got.append(n)
+        try:
+            f.delete(".enabled")
+        except ftplib.error_perm:
+            pass
+        f.cwd("..")
+        try:
+            f.rmd("shots")
+        except ftplib.error_perm:
+            pass
+
+    ps4.ftp(op)
+    if got:
+        say(f"saved {len(got)} screenshots to {out_dir}")
+    return got
+
+
+def prepare_perf(ps4, name, enable):
+    """Creates or removes /data/theseus/<name>/perf.enabled on the console to toggle [perf] logging."""
+    remote = f"/data/theseus/{name}"
+
+    def op(f):
+        if not _ftp_cd(f, remote, enable):
+            return
+        if "perf.enabled" in _ftp_names(f):
+            f.delete("perf.enabled")
+        if enable:
+            f.storbinary("STOR perf.enabled", io.BytesIO(b"1\n"))
+
+    ps4.ftp(op)
+
+
+def prepare_input(ps4, name, script):
+    """Creates or removes /data/theseus/<name>/input.txt on the console for scripted HID input."""
+    remote = f"/data/theseus/{name}"
+
+    def op(f):
+        if not _ftp_cd(f, remote, script is not None):
+            return
+        if "input.txt" in _ftp_names(f):
+            f.delete("input.txt")
+        if script is not None:
+            f.storbinary("STOR input.txt", io.BytesIO(script.encode()))
+
+    ps4.ftp(op)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("pkg", type=pathlib.Path)
     ap.add_argument("--work", type=pathlib.Path, help="the build's --work folder (default: <pkg>.work)")
     ap.add_argument("--shaders", type=pathlib.Path, help="the shader store (default: <work>/shaders)")
+    ap.add_argument("--shots", type=pathlib.Path, help="capture 1 fps PNG screenshots from the console into DIR")
+    ap.add_argument("--perf", action="store_true", help="enable per-second [perf] renderer timing on the console")
+    ap.add_argument("--input", help="scripted player 1 input passed to the console (same syntax as THESEUS_INPUT)")
     ap.add_argument("--timeout", type=float, default=0, help="stop reading after this many seconds (0: never)")
     ap.add_argument("--no-upload", action="store_true", help="install the package already on the console")
     ap.add_argument("--no-install", action="store_true", help="start the installed title again")
@@ -240,6 +345,9 @@ def main():
     store = a.shaders or work / "shaders"
     compile_store(store)
     send_binaries(ps4, a.pkg.stem, store)
+    prepare_shots(ps4, a.pkg.stem, a.shots is not None)
+    prepare_perf(ps4, a.pkg.stem, a.perf)
+    prepare_input(ps4, a.pkg.stem, a.input)
     if not a.no_install:
         if not a.no_upload:
             upload_data(ps4, work, a.pkg.stem)
@@ -250,6 +358,12 @@ def main():
     else:
         ctl(ps4, elf, "kill", f"uri psgm:play?id={tid}")
     code = output(ps4, LOG_PORT, a.timeout)
+    if a.shots is not None:
+        fetch_shots(ps4, a.pkg.stem, a.shots)
+    if a.perf:
+        prepare_perf(ps4, a.pkg.stem, False)
+    if a.input is not None:
+        prepare_input(ps4, a.pkg.stem, None)
     if fetch_misses(ps4, a.pkg.stem, store) and not compile_store(store):
         say("the new binaries go to the console with the next start")
     fetch_roots(ps4, a.pkg.name, work / "roots.txt")

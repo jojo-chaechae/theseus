@@ -79,7 +79,21 @@ static uint64_t button_bit(const char *name, size_t len) {
 }
 
 static void input_parse(void) {
+    char buf[4096];
     const char *s = getenv("THESEUS_INPUT");
+    if (!s) {
+        char path[512];
+        beside_image(path, sizeof path, "input.txt");
+        FILE *f = fopen(path, "r");
+        if (f) {
+            size_t n = fread(buf, 1, sizeof buf - 1, f);
+            fclose(f);
+            buf[n] = '\0';
+            for (size_t i = 0; i < n; i++)
+                if (buf[i] == '\r' || buf[i] == '\n' || buf[i] == '\t') buf[i] = ' ';
+            s = buf;
+        }
+    }
     input.start = pal_now_ns();
     if (!s) return;
     while (*s) {
@@ -276,6 +290,9 @@ static void connect_player1(void) {
 
 static void *sampler(void *arg) {
     (void)arg;
+    // Latch live button edges until two presented frames pass so brief taps survive slow frames
+    // whose period exceeds the 17-entry (68 ms) LIFO window.
+    uint64_t prev_live = 0, latched = 0, latch_until = 0;
     for (;;) {
         pthread_mutex_lock(&hid.lock);
         if (hid.connected) {
@@ -284,12 +301,20 @@ static void *sampler(void *arg) {
             memcpy(st, &s, 8);
             int32_t stick[4];
             uint64_t scripted = input_buttons();
-            uint64_t buttons = scripted | switch1_input(stick);
+            uint64_t live = switch1_input(stick);
+            uint64_t frame = vi_frames();
+            uint64_t rising = live & ~prev_live;
+            prev_live = live;
+            if (rising) {
+                latched |= rising;
+                latch_until = frame + 2;
+            }
+            if (frame >= latch_until) latched = 0;
+            uint64_t buttons = scripted | live | latched;
             if (scripted >> STICK_BITS & 0xf) {
                 stick[0] = (scripted >> (STICK_BITS + 2) & 1 ? STICK_MAX : 0) - (scripted >> STICK_BITS & 1 ? STICK_MAX : 0);
                 stick[1] = (scripted >> (STICK_BITS + 1) & 1 ? STICK_MAX : 0) - (scripted >> (STICK_BITS + 3) & 1 ? STICK_MAX : 0);
             }
-            uint64_t frame = vi_frames();
             const Recorded *r = replay_state(frame);
             if (r) {
                 buttons |= r->buttons;

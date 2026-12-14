@@ -66,6 +66,7 @@ def compile_store(store, psbc=None):
                 sb.unlink()
     stamp.write_text(build + "\n")
     failed, made = [], 0
+    jobs = []
     for spv in spvs:
         stage = spv.stem.rsplit(".", 1)[-1]
         for mode, flag in MODES.items():
@@ -73,12 +74,26 @@ def compile_store(store, psbc=None):
             if sb.exists():
                 continue
             sb.parent.mkdir(exist_ok=True)
+            jobs.append((spv, stage, mode, flag, sb))
+    if jobs:
+        from concurrent.futures import ThreadPoolExecutor
+        import os
+
+        def run_job(job):
+            spv, stage, mode, flag, sb = job
             r = subprocess.run([psbc, flag, "-s", stage, "-f", spv, "-o", sb], capture_output=True, text=True)
             if r.returncode:
                 sb.unlink(missing_ok=True)
-                failed.append(f"{spv.name} ({mode}): {r.stderr.strip().splitlines()[-1] if r.stderr.strip() else r.returncode}")
-            else:
-                made += 1
+                msg = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else str(r.returncode)
+                return f"{spv.name} ({mode}): {msg}"
+            return None
+
+        with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
+            for err in pool.map(run_job, jobs):
+                if err:
+                    failed.append(err)
+                else:
+                    made += 1
     say(f"compiled {made} binaries, {len(failed)} failed")
     for f in failed:
         say(f"  {f}")
