@@ -14,9 +14,13 @@
 #define _GNU_SOURCE
 #include "horizon.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 #if __has_include(<libavcodec/avcodec.h>)
 #include <libavcodec/avcodec.h>
@@ -33,6 +37,26 @@ static int trace_video(void) {
     static int t = -1;
     if (t < 0) t = getenv("THESEUS_TRACE_VIDEO") != NULL;
     return t;
+}
+
+static int perf_video(void) {
+    static int p = -1;
+    if (p < 0) {
+        if (getenv("THESEUS_TRACE_PERF") != NULL) {
+            p = 1;
+        } else {
+            char path[4096];
+            beside_image(path, sizeof path, "perf.enabled");
+            FILE *f = fopen(path, "rb");
+            if (f) {
+                fclose(f);
+                p = 1;
+            } else {
+                p = 0;
+            }
+        }
+    }
+    return p;
 }
 
 static uint64_t bits(uint64_t v, unsigned lo, unsigned n) { return (v >> lo) & (n >= 64 ? ~0ull : (1ull << n) - 1); }
@@ -730,6 +754,7 @@ static int ffmpeg_open(void) {
         return 0;
     }
     ff.ctx = ff.alloc_context(codec);
+    if (ff.ctx) ff.ctx->thread_count = 4;
     if (!ff.ctx || ff.open(ff.ctx, codec, NULL) < 0) {
         rt_log("switch1: video: opening the VP9 decoder failed\n");
         return 0;
@@ -909,40 +934,19 @@ static void vp9_decode(Vp9 *v, const uint64_t *reg) {
 
 // ---- the VIC engine ------------------------------------------------------------------------------------
 
-typedef struct {
-    uint16_t r, g, b, a;
-} Pixel;
-
 enum { FMT_A8B8G8R8 = 31, FMT_A8R8G8B8 = 32, FMT_X8B8G8R8 = 35 };
 
 typedef struct {
     uint32_t reg[0x450];
-    Pixel *out;
+    uint32_t *out; // packed RGBA8 (r | g<<8 | b<<16 | a<<24)
     size_t out_len;
     int has_frame;
+    int lut_ready;
+    uint64_t lut_matrix[4];
+    _Alignas(16) int32_t y_lut[256][4];
+    _Alignas(16) int32_t u_lut[256][4];
+    _Alignas(16) int32_t v_lut[256][4];
 } Vic;
-
-static void vic_read_slot(Pixel *slot, const uint64_t *cfg, const DecFrame *f, uint32_t out_w, uint32_t out_h) {
-    uint32_t alpha = (uint32_t)bits(cfg[2], 32, 10);
-    uint32_t iw = (uint32_t)f->w < out_w ? (uint32_t)f->w : out_w, ih = (uint32_t)f->h < out_h ? (uint32_t)f->h : out_h;
-    for (uint32_t y = 0; y < ih; y++) {
-        const uint8_t *luma = f->y + (size_t)y * f->ystride;
-        const uint8_t *chroma = f->u + (size_t)(y / 2) * f->cstride;
-        const uint8_t *chroma_v = f->planar ? f->v + (size_t)(y / 2) * f->cstride : NULL;
-        Pixel *dst = slot + (size_t)y * out_w;
-        for (uint32_t x = 0; x < iw; x++) {
-            dst[x].r = (uint16_t)(luma[x] << 2);
-            if (f->planar) { // chroma is duplicated across 2x2 pixels
-                dst[x].g = (uint16_t)(chroma[x / 2] << 2);
-                dst[x].b = (uint16_t)(chroma_v[x / 2] << 2);
-            } else {
-                dst[x].g = (uint16_t)(chroma[(x & ~1u) + 0] << 2);
-                dst[x].b = (uint16_t)(chroma[(x & ~1u) + 1] << 2);
-            }
-            dst[x].a = (uint16_t)alpha;
-        }
-    }
-}
 
 static int32_t sext(uint64_t v, unsigned lo, unsigned n) {
     uint64_t x = bits(v, lo, n);
@@ -950,13 +954,219 @@ static int32_t sext(uint64_t v, unsigned lo, unsigned n) {
     return (int32_t)(int64_t)x;
 }
 
+static void vic_ensure_luts(Vic *vic, const uint64_t *matrix) {
+    if (vic->lut_ready && memcmp(vic->lut_matrix, matrix, 32) == 0) return;
+    memcpy(vic->lut_matrix, matrix, 32);
+    int32_t c00 = sext(matrix[0], 0, 20), c01 = sext(matrix[1], 0, 20), c02 = sext(matrix[2], 0, 20);
+    int32_t c10 = sext(matrix[0], 20, 20), c11 = sext(matrix[1], 20, 20), c12 = sext(matrix[2], 20, 20);
+    int32_t c20 = sext(matrix[0], 40, 20), c21 = sext(matrix[1], 40, 20), c22 = sext(matrix[2], 40, 20);
+    for (int i = 0; i < 256; i++) {
+        int32_t s = i << 2;
+        vic->y_lut[i][0] = s * c00; vic->y_lut[i][1] = s * c10; vic->y_lut[i][2] = s * c20; vic->y_lut[i][3] = 0;
+        vic->u_lut[i][0] = s * c01; vic->u_lut[i][1] = s * c11; vic->u_lut[i][2] = s * c21; vic->u_lut[i][3] = 0;
+        vic->v_lut[i][0] = s * c02; vic->v_lut[i][1] = s * c12; vic->v_lut[i][2] = s * c22; vic->v_lut[i][3] = 0;
+    }
+    vic->lut_ready = 1;
+}
+
 static uint32_t add_one(uint32_t v) { return v + (v > 0); }
 static uint32_t umin(uint32_t a, uint32_t b) { return a < b ? a : b; }
 static uint32_t umax(uint32_t a, uint32_t b) { return a > b ? a : b; }
 
-// Blend of one slot into the output (no alpha blending: a single surface is all games use).
-static void vic_blend(Vic *vic, const uint32_t *config, const uint64_t *slot_cfg, const uint64_t *matrix, const Pixel *slot,
-                      uint32_t in_w, uint32_t out_w, uint32_t out_h) {
+static inline uint32_t clamp_u8_10(int32_t s, int32_t lo, int32_t hi) {
+    if (s < lo) s = lo;
+    else if (s > hi) s = hi;
+    return (uint32_t)(s >> 2) & 0xffu;
+}
+
+#define VIC_WORKERS 3
+typedef void (*VicSliceFn)(void *ctx, uint32_t y0, uint32_t y1);
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t go, done;
+    int started;
+    uint32_t gen, pending;
+    VicSliceFn fn;
+    void *ctx;
+    uint32_t y0[VIC_WORKERS], y1[VIC_WORKERS];
+} VicPool;
+
+static VicPool vic_pool = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .go = PTHREAD_COND_INITIALIZER,
+    .done = PTHREAD_COND_INITIALIZER,
+};
+
+static void *vic_worker_loop(void *arg) {
+    uint32_t id = (uint32_t)(uintptr_t)arg;
+    uint32_t seen = 0;
+    pthread_mutex_lock(&vic_pool.mu);
+    for (;;) {
+        while (vic_pool.gen == seen) pthread_cond_wait(&vic_pool.go, &vic_pool.mu);
+        seen = vic_pool.gen;
+        VicSliceFn fn = vic_pool.fn;
+        void *ctx = vic_pool.ctx;
+        uint32_t y0 = vic_pool.y0[id], y1 = vic_pool.y1[id];
+        pthread_mutex_unlock(&vic_pool.mu);
+        if (y0 < y1) fn(ctx, y0, y1);
+        pthread_mutex_lock(&vic_pool.mu);
+        if (--vic_pool.pending == 0) pthread_cond_signal(&vic_pool.done);
+    }
+    return NULL;
+}
+
+static void vic_parallel(uint32_t start, uint32_t end, uint32_t align, VicSliceFn fn, void *ctx) {
+    if (end <= start) return;
+    if (end - start < 64) {
+        fn(ctx, start, end);
+        return;
+    }
+    uint32_t step = ((end - start + VIC_WORKERS) / (VIC_WORKERS + 1) + align - 1u) & ~(align - 1u);
+    if (!step) step = align;
+    pthread_mutex_lock(&vic_pool.mu);
+    if (!vic_pool.started) {
+        vic_pool.started = 1;
+        for (uint32_t w = 0; w < VIC_WORKERS; w++) {
+            pthread_t th;
+            pthread_create(&th, NULL, vic_worker_loop, (void *)(uintptr_t)w);
+            pthread_detach(th);
+        }
+    }
+    uint32_t cur = start;
+    for (uint32_t w = 0; w < VIC_WORKERS; w++) {
+        uint32_t ny = cur + step;
+        if (ny > end) ny = end;
+        vic_pool.y0[w] = cur;
+        vic_pool.y1[w] = ny;
+        cur = ny;
+    }
+    vic_pool.fn = fn;
+    vic_pool.ctx = ctx;
+    vic_pool.pending = VIC_WORKERS;
+    vic_pool.gen++;
+    pthread_cond_broadcast(&vic_pool.go);
+    pthread_mutex_unlock(&vic_pool.mu);
+    if (cur < end) fn(ctx, cur, end);
+    pthread_mutex_lock(&vic_pool.mu);
+    while (vic_pool.pending > 0) pthread_cond_wait(&vic_pool.done, &vic_pool.mu);
+    pthread_mutex_unlock(&vic_pool.mu);
+}
+
+typedef struct {
+    Vic *vic;
+    const DecFrame *f;
+    uint32_t sl, sr, rl, rr, out_w, iw, ih;
+    uint32_t alpha10, a8, z_rgba;
+    int enable, shift;
+    int32_t c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, lo, hi;
+} VicBlendArgs;
+
+static void vic_blend_rows(void *ptr, uint32_t y0, uint32_t y1) {
+    const VicBlendArgs *a = (const VicBlendArgs *)ptr;
+    Vic *vic = a->vic;
+    const DecFrame *f = a->f;
+    uint32_t sl = a->sl, sr = a->sr, rl = a->rl, rr = a->rr, out_w = a->out_w, iw = a->iw, ih = a->ih;
+    if (!a->enable) {
+        uint32_t copy_w = umin(sr > sl ? sr - sl : 0, rr > rl ? rr - rl : 0);
+        uint32_t a8 = (a->alpha10 >> 2) & 0xffu;
+        for (uint32_t y = y0; y < y1; y++) {
+            uint32_t *dst = &vic->out[(size_t)y * out_w + rl];
+            if (y >= ih) {
+                memset(dst, 0, copy_w * sizeof(uint32_t));
+                continue;
+            }
+            const uint8_t *luma = f->y + (size_t)y * f->ystride;
+            const uint8_t *cu = f->u + (size_t)(y >> 1) * f->cstride;
+            const uint8_t *cv = f->planar ? f->v + (size_t)(y >> 1) * f->cstride : NULL;
+            for (uint32_t i = 0; i < copy_w; i++) {
+                uint32_t x = sl + i;
+                if (x >= iw) {
+                    dst[i] = 0;
+                    continue;
+                }
+                uint32_t g8 = f->planar ? cu[x >> 1] : cu[x & ~1u];
+                uint32_t b8 = f->planar ? cv[x >> 1] : cu[(x & ~1u) + 1];
+                dst[i] = (uint32_t)luma[x] | (g8 << 8) | (b8 << 16) | (a8 << 24);
+            }
+        }
+        return;
+    }
+    int shift = a->shift;
+    int32_t c00 = a->c00, c01 = a->c01, c02 = a->c02, c03 = a->c03;
+    int32_t c10 = a->c10, c11 = a->c11, c12 = a->c12, c13 = a->c13;
+    int32_t c20 = a->c20, c21 = a->c21, c22 = a->c22, c23 = a->c23;
+    int32_t lo = a->lo, hi = a->hi;
+    uint32_t a8 = a->a8, z_rgba = a->z_rgba;
+#if defined(__x86_64__) || defined(_M_X64)
+    __m128i shv = _mm_cvtsi32_si128(shift);
+    __m128i c3_vec = _mm_set_epi32(0, c23, c13, c03);
+    __m128i lo_vec = _mm_set1_epi16((short)lo);
+    __m128i hi_vec = _mm_set1_epi16((short)hi);
+    __m128i alpha_mask = _mm_set_epi32(0, 0, (int)a8, (int)a8);
+#endif
+    for (uint32_t y = y0; y < y1; y++) {
+        uint32_t *dst = &vic->out[(size_t)y * out_w];
+        if (y >= ih) {
+            for (uint32_t x = sl; x < sr; x++) dst[x] = z_rgba;
+            continue;
+        }
+        const uint8_t *luma = f->y + (size_t)y * f->ystride;
+        const uint8_t *cu = f->u + (size_t)(y >> 1) * f->cstride;
+        const uint8_t *cv = f->planar ? f->v + (size_t)(y >> 1) * f->cstride : NULL;
+        uint32_t x_end = umin(sr, iw);
+        uint32_t x = sl;
+#if defined(__x86_64__) || defined(_M_X64)
+        for (; x + 1 < x_end; x += 2) {
+            uint8_t u8v = f->planar ? cu[x >> 1] : cu[x & ~1u];
+            uint8_t v8v = f->planar ? cv[x >> 1] : cu[(x & ~1u) + 1];
+            __m128i uv = _mm_add_epi32(_mm_load_si128((const __m128i *)vic->u_lut[u8v]),
+                                       _mm_load_si128((const __m128i *)vic->v_lut[v8v]));
+            __m128i s0 = _mm_add_epi32(_mm_load_si128((const __m128i *)vic->y_lut[luma[x]]), uv);
+            __m128i s1 = _mm_add_epi32(_mm_load_si128((const __m128i *)vic->y_lut[luma[x + 1]]), uv);
+            s0 = _mm_srai_epi32(_mm_add_epi32(_mm_sra_epi32(s0, shv), c3_vec), 8);
+            s1 = _mm_srai_epi32(_mm_add_epi32(_mm_sra_epi32(s1, shv), c3_vec), 8);
+            __m128i v16 = _mm_packs_epi32(s0, s1);
+            v16 = _mm_min_epi16(_mm_max_epi16(v16, lo_vec), hi_vec);
+            v16 = _mm_srli_epi16(v16, 2);
+            __m128i px = _mm_or_si128(_mm_packus_epi16(v16, v16), alpha_mask);
+            _mm_storel_epi64((__m128i *)&dst[x], px);
+        }
+#else
+        for (; x + 1 < x_end; x += 2) {
+            int32_t g10 = (int32_t)(f->planar ? cu[x >> 1] : cu[x & ~1u]) << 2;
+            int32_t b10 = (int32_t)(f->planar ? cv[x >> 1] : cu[(x & ~1u) + 1]) << 2;
+            int32_t uv0 = g10 * c01 + b10 * c02;
+            int32_t uv1 = g10 * c11 + b10 * c12;
+            int32_t uv2 = g10 * c21 + b10 * c22;
+            int32_t r0 = (int32_t)luma[x] << 2;
+            dst[x] = clamp_u8_10((((r0 * c00 + uv0) >> shift) + c03) >> 8, lo, hi)
+                   | (clamp_u8_10((((r0 * c10 + uv1) >> shift) + c13) >> 8, lo, hi) << 8)
+                   | (clamp_u8_10((((r0 * c20 + uv2) >> shift) + c23) >> 8, lo, hi) << 16)
+                   | a8;
+            int32_t r1 = (int32_t)luma[x + 1] << 2;
+            dst[x + 1] = clamp_u8_10((((r1 * c00 + uv0) >> shift) + c03) >> 8, lo, hi)
+                       | (clamp_u8_10((((r1 * c10 + uv1) >> shift) + c13) >> 8, lo, hi) << 8)
+                       | (clamp_u8_10((((r1 * c20 + uv2) >> shift) + c23) >> 8, lo, hi) << 16)
+                       | a8;
+        }
+#endif
+        for (; x < x_end; x++) {
+            int32_t r10 = (int32_t)luma[x] << 2;
+            int32_t g10 = (int32_t)(f->planar ? cu[x >> 1] : cu[x & ~1u]) << 2;
+            int32_t b10 = (int32_t)(f->planar ? cv[x >> 1] : cu[(x & ~1u) + 1]) << 2;
+            dst[x] = clamp_u8_10((((r10 * c00 + g10 * c01 + b10 * c02) >> shift) + c03) >> 8, lo, hi)
+                   | (clamp_u8_10((((r10 * c10 + g10 * c11 + b10 * c12) >> shift) + c13) >> 8, lo, hi) << 8)
+                   | (clamp_u8_10((((r10 * c20 + g10 * c21 + b10 * c22) >> shift) + c23) >> 8, lo, hi) << 16)
+                   | a8;
+        }
+        for (; x < sr; x++) dst[x] = z_rgba;
+    }
+}
+
+// Direct YUV420/NV12 read + color matrix blend into packed RGBA8 vic->out.
+static void vic_blend_frame(Vic *vic, const uint32_t *config, const uint64_t *slot_cfg, const uint64_t *matrix,
+                            const DecFrame *f, uint32_t slot_w, uint32_t slot_h, uint32_t out_w, uint32_t out_h) {
     uint32_t target_lr = config[6], target_tb = config[7]; // OutputConfig's target rectangle, at 0x18
     uint32_t sl = add_one((uint32_t)bits(slot_cfg[4], 0, 30)), sr = add_one((uint32_t)bits(slot_cfg[4], 32, 30));
     uint32_t st = add_one((uint32_t)bits(slot_cfg[5], 0, 30)), sb = add_one((uint32_t)bits(slot_cfg[5], 32, 30));
@@ -974,50 +1184,126 @@ static void vic_blend(Vic *vic, const uint32_t *config, const uint64_t *slot_cfg
     sb = umin(sb, rb);
     sb = umin(sb, out_h);
     sr = umin(sr, out_w);
-    uint32_t work_w = sr > sl ? sr - sl : 0, work_h = sb > st ? sb - st : 0;
+    uint32_t iw = (uint32_t)f->w < slot_w ? (uint32_t)f->w : slot_w;
+    uint32_t ih = (uint32_t)f->h < slot_h ? (uint32_t)f->h : slot_h;
+    uint32_t alpha10 = (uint32_t)bits(slot_cfg[2], 32, 10);
     int enable = (int)bits(matrix[1], 63, 1);
-    if (!enable) {
-        uint32_t copy_w = umin(sr - sl, rr - rl);
-        for (uint32_t y = 0; y < work_h; y++)
-            memcpy(&vic->out[(size_t)(y + st) * out_w + rl], &slot[(size_t)(y + st) * in_w + sl], (size_t)copy_w * sizeof(Pixel));
-        return;
+    VicBlendArgs args = {
+        .vic = vic, .f = f, .sl = sl, .sr = sr, .rl = rl, .rr = rr,
+        .out_w = out_w, .iw = iw, .ih = ih, .alpha10 = alpha10, .enable = enable,
+    };
+    if (enable) {
+        vic_ensure_luts(vic, matrix);
+        args.c00 = sext(matrix[0], 0, 20); args.c01 = sext(matrix[1], 0, 20); args.c02 = sext(matrix[2], 0, 20); args.c03 = sext(matrix[3], 0, 20);
+        args.c10 = sext(matrix[0], 20, 20); args.c11 = sext(matrix[1], 20, 20); args.c12 = sext(matrix[2], 20, 20); args.c13 = sext(matrix[3], 20, 20);
+        args.c20 = sext(matrix[0], 40, 20); args.c21 = sext(matrix[1], 40, 20); args.c22 = sext(matrix[2], 40, 20); args.c23 = sext(matrix[3], 40, 20);
+        args.shift = (int)bits(matrix[0], 60, 4);
+        args.lo = (int32_t)bits(slot_cfg[2], 0, 10);
+        args.hi = (int32_t)bits(slot_cfg[2], 10, 10);
+        args.a8 = clamp_u8_10((int32_t)alpha10, args.lo, args.hi) << 24;
+        args.z_rgba = clamp_u8_10(args.c03 >> 8, args.lo, args.hi)
+                    | (clamp_u8_10(args.c13 >> 8, args.lo, args.hi) << 8)
+                    | (clamp_u8_10(args.c23 >> 8, args.lo, args.hi) << 16)
+                    | (clamp_u8_10(0, args.lo, args.hi) << 24);
     }
-    int32_t c[3][4];
-    for (int r = 0; r < 3; r++) {
-        c[r][0] = sext(matrix[0], r * 20, 20);
-        c[r][1] = sext(matrix[1], r * 20, 20);
-        c[r][2] = sext(matrix[2], r * 20, 20);
-        c[r][3] = sext(matrix[3], r * 20, 20);
-    }
-    int shift = (int)bits(matrix[0], 60, 4);
-    int32_t lo = (int32_t)bits(slot_cfg[2], 0, 10), hi = (int32_t)bits(slot_cfg[2], 10, 10);
-    (void)work_w;
-    for (uint32_t y = st; y < sb; y++)
-        for (uint32_t x = sl; x < sr; x++) {
-            const Pixel *p = &slot[(size_t)y * in_w + x];
-            int32_t v[3];
-            for (int r = 0; r < 3; r++) {
-                int32_t s = (int32_t)(p->r * c[r][0] + p->g * c[r][1] + p->b * c[r][2]);
-                s >>= shift;
-                s += c[r][3];
-                s >>= 8;
-                v[r] = s < lo ? lo : s > hi ? hi : s;
-            }
-            int32_t a = p->a < lo ? lo : p->a > hi ? hi : p->a;
-            vic->out[(size_t)y * out_w + x] = (Pixel){(uint16_t)v[0], (uint16_t)v[1], (uint16_t)v[2], (uint16_t)a};
-        }
+    vic_parallel(st, sb, 2, vic_blend_rows, &args);
 }
 
-// The byte offset of (x_byte, y) in a block linear surface whose blocks are 1 << block_height gobs
-// tall and `gobs_per_row` gobs wide.
-static size_t block_linear_offset(uint32_t x, uint32_t y, uint32_t gobs_per_row, uint32_t block_height) {
-    uint32_t block_rows = 8u << block_height;
-    size_t block_size = 512u << block_height;
-    size_t block_y = y / block_rows, in_block_y = y % block_rows;
-    size_t gob_y = in_block_y / 8, y_in_gob = in_block_y % 8;
-    size_t gob_x = x / 64, x_in_gob = x % 64;
-    size_t gob_offset = (x_in_gob / 32) * 256 + ((y_in_gob % 8) / 2) * 64 + ((x_in_gob % 32) / 16) * 32 + (y_in_gob % 2) * 16 + x_in_gob % 16;
-    return block_y * gobs_per_row * block_size + gob_x * block_size + gob_y * 512 + gob_offset;
+static inline uint32_t swap_rb(uint32_t p) {
+    return (p & 0xff00ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu);
+}
+
+typedef struct {
+    const Vic *vic;
+    uint8_t *dst;
+    uint32_t surf_w, stride, w, h, kind, is_argb;
+    uint32_t block_rows_shift, block_rows_mask;
+    size_t block_size, block_row_stride;
+} VicWriteArgs;
+
+static void vic_write_rows(void *ptr, uint32_t y0, uint32_t y1) {
+    const VicWriteArgs *a = (const VicWriteArgs *)ptr;
+    const Vic *vic = a->vic;
+    uint8_t *dst = a->dst;
+    uint32_t surf_w = a->surf_w, stride = a->stride, w = a->w;
+    if (a->kind == 0) {
+        for (uint32_t y = y0; y < y1; y++) {
+            const uint32_t *src = &vic->out[(size_t)y * surf_w];
+            uint32_t *row = (uint32_t *)(dst + (size_t)y * stride);
+            if (!a->is_argb)
+                memcpy(row, src, (size_t)w * 4);
+            else
+                for (uint32_t x = 0; x < w; x++) row[x] = swap_rb(src[x]);
+        }
+        return;
+    }
+    uint32_t block_rows_shift = a->block_rows_shift, block_rows_mask = a->block_rows_mask;
+    size_t block_size = a->block_size, block_row_stride = a->block_row_stride;
+    uint32_t y = y0;
+    if (!a->is_argb) {
+        uint32_t full_gobs = w >> 4;
+        for (; y + 7 < y1; y += 8) {
+            size_t block_y = y >> block_rows_shift;
+            size_t gob_y_off = (size_t)((y & block_rows_mask) >> 3) * 512u;
+            uint8_t *row_gobs = dst + block_y * block_row_stride + gob_y_off;
+            const uint32_t *r0 = &vic->out[(size_t)y * surf_w];
+            for (uint32_t gx = 0; gx < full_gobs; gx++) {
+                uint8_t *g = row_gobs + (size_t)gx * block_size;
+                const uint32_t *p = r0 + gx * 16;
+                for (uint32_t k = 0; k < 4; k++, p += 2 * surf_w) {
+                    const uint32_t *q = p + surf_w;
+                    memcpy(g + k * 64 + 0,       p + 0,  16);
+                    memcpy(g + k * 64 + 16,      q + 0,  16);
+                    memcpy(g + k * 64 + 32,      p + 4,  16);
+                    memcpy(g + k * 64 + 48,      q + 4,  16);
+                    memcpy(g + 256 + k * 64 + 0,  p + 8,  16);
+                    memcpy(g + 256 + k * 64 + 16, q + 8,  16);
+                    memcpy(g + 256 + k * 64 + 32, p + 12, 16);
+                    memcpy(g + 256 + k * 64 + 48, q + 12, 16);
+                }
+            }
+            for (uint32_t yy = 0; yy < 8; yy++) {
+                const uint32_t *src = &vic->out[(size_t)(y + yy) * surf_w];
+                uint32_t in_block_y = (y + yy) & block_rows_mask;
+                size_t y_base = block_y * block_row_stride + (size_t)(in_block_y >> 3) * 512u
+                              + (size_t)((in_block_y & 6u) << 5) + (size_t)((in_block_y & 1u) << 4);
+                for (uint32_t x = full_gobs * 16; x < w; x++) {
+                    size_t at = y_base + (size_t)(x >> 4) * block_size
+                              + (size_t)((x & 8u) << 5) + (size_t)((x & 4u) << 3) + (size_t)((x & 3u) << 2);
+                    memcpy(dst + at, &src[x], 4);
+                }
+            }
+        }
+    }
+    for (; y < y1; y++) {
+        const uint32_t *src = &vic->out[(size_t)y * surf_w];
+        size_t block_y = y >> block_rows_shift;
+        uint32_t in_block_y = y & block_rows_mask;
+        size_t y_base = block_y * block_row_stride + (size_t)(in_block_y >> 3) * 512u
+                      + (size_t)((in_block_y & 6u) << 5) + (size_t)((in_block_y & 1u) << 4);
+        uint32_t x = 0;
+        if (!a->is_argb) {
+            for (; x + 15 < w; x += 16) {
+                uint8_t *g = dst + y_base + (size_t)(x >> 4) * block_size;
+                memcpy(g + 0,   src + x + 0,  16);
+                memcpy(g + 32,  src + x + 4,  16);
+                memcpy(g + 256, src + x + 8,  16);
+                memcpy(g + 288, src + x + 12, 16);
+            }
+            for (; x < w; x++) {
+                size_t at = y_base + (size_t)(x >> 4) * block_size
+                          + (size_t)((x & 8u) << 5) + (size_t)((x & 4u) << 3) + (size_t)((x & 3u) << 2);
+                memcpy(dst + at, &src[x], 4);
+            }
+        } else {
+            for (; x < w; x++) {
+                uint32_t px = swap_rb(src[x]);
+                size_t at = y_base + (size_t)(x >> 4) * block_size
+                          + (size_t)((x & 8u) << 5) + (size_t)((x & 4u) << 3) + (size_t)((x & 3u) << 2);
+                memcpy(dst + at, &px, 4);
+            }
+        }
+    }
 }
 
 static void vic_write_abgr(Vic *vic, const uint32_t *config, uint32_t format) {
@@ -1037,24 +1323,15 @@ static void vic_write_abgr(Vic *vic, const uint32_t *config, uint32_t format) {
         return;
     }
     if (kind > 1) rt_fatal("switch1: video: output block kind %u is not implemented", kind);
-    for (uint32_t y = 0; y < h; y++) {
-        const Pixel *src = &vic->out[(size_t)y * surf_w];
-        for (uint32_t x = 0; x < w; x++) {
-            uint8_t px[4];
-            if (format == FMT_A8R8G8B8) {
-                px[0] = (uint8_t)(src[x].b >> 2);
-                px[1] = (uint8_t)(src[x].g >> 2);
-                px[2] = (uint8_t)(src[x].r >> 2);
-            } else {
-                px[0] = (uint8_t)(src[x].r >> 2);
-                px[1] = (uint8_t)(src[x].g >> 2);
-                px[2] = (uint8_t)(src[x].b >> 2);
-            }
-            px[3] = (uint8_t)(src[x].a >> 2);
-            size_t at = kind == 0 ? (size_t)y * stride + (size_t)x * 4 : block_linear_offset(x * 4, y, (uint32_t)gobs_per_row, block_height);
-            memcpy(dst + at, px, 4);
-        }
-    }
+    VicWriteArgs args = {
+        .vic = vic, .dst = dst, .surf_w = surf_w, .stride = stride, .w = w, .h = h,
+        .kind = kind, .is_argb = (format == FMT_A8R8G8B8),
+        .block_rows_shift = 3u + block_height,
+        .block_rows_mask = (8u << block_height) - 1u,
+        .block_size = (size_t)512u << block_height,
+        .block_row_stride = gobs_per_row * ((size_t)512u << block_height),
+    };
+    vic_parallel(0, h, 8, vic_write_rows, &args);
 }
 
 static void vic_execute(Vic *vic) {
@@ -1070,7 +1347,7 @@ static void vic_execute(Vic *vic) {
     size_t need = (size_t)out_w * out_h;
     if (need != vic->out_len) {
         free(vic->out);
-        vic->out = calloc(need, sizeof(Pixel));
+        vic->out = calloc(need, sizeof(uint32_t));
         vic->out_len = need;
         vic->has_frame = 0;
     }
@@ -1086,16 +1363,8 @@ static void vic_execute(Vic *vic) {
         // The slot's surface config is the 0x10 bytes at +0x40: its second word holds the size.
         const uint32_t *sc = (const uint32_t *)((const uint8_t *)slot + 0x40);
         uint32_t slot_w = (sc[1] & 0x3fff) + 1, slot_h = ((sc[1] >> 14) & 0x3fff) + 1;
-        Pixel *pixels = calloc((size_t)slot_w * slot_h, sizeof(Pixel));
-        if (!pixels) {
-            free(f->y);
-            free(f);
-            continue;
-        }
-        vic_read_slot(pixels, slot, f, slot_w, slot_h);
         if (trace_video()) rt_log("[video] vic slot %d: frame %dx%d into %ux%u, output %ux%u format %#x\n", i, f->w, f->h, slot_w, slot_h, out_w, out_h, format);
-        vic_blend(vic, config, slot, (const uint64_t *)((const uint8_t *)slot + 0x60), pixels, slot_w, out_w, out_h);
-        free(pixels);
+        vic_blend_frame(vic, config, slot, (const uint64_t *)((const uint8_t *)slot + 0x60), f, slot_w, slot_h, out_w, out_h);
         free(f->y);
         free(f);
         decoded = 1;
@@ -1133,9 +1402,18 @@ static void nvdec_method(Channel *c, uint32_t method, uint32_t arg) {
     if (method == NV_SET_CODEC) {
         c->codec = (int)arg;
     } else if (method == NV_EXECUTE) {
-        if (c->codec == CODEC_VP9)
+        if (c->codec == CODEC_VP9) {
+            uint64_t t0 = perf_video() ? pal_now_ns() : 0;
             vp9_decode(&c->vp9, c->nv);
-        else
+            if (t0) {
+                static uint64_t n, ns;
+                ns += pal_now_ns() - t0;
+                if (++n % 15 == 0) {
+                    rt_log("[perf:video] vp9_decode %llu frames: %.2f ms/frame\n", (unsigned long long)n, (double)ns / 1e6 / 15.0);
+                    ns = 0;
+                }
+            }
+        } else
             rt_fatal("switch1: video: NVDEC codec %d is not implemented", c->codec);
     }
 }
@@ -1143,7 +1421,18 @@ static void nvdec_method(Channel *c, uint32_t method, uint32_t arg) {
 static void vic_method(Channel *c, uint32_t method, uint32_t arg) {
     if (method >= 0x450) return;
     c->vic_state.reg[method] = arg;
-    if (method == 0xc0) vic_execute(&c->vic_state);
+    if (method == 0xc0) {
+        uint64_t t0 = perf_video() ? pal_now_ns() : 0;
+        vic_execute(&c->vic_state);
+        if (t0) {
+            static uint64_t n, ns;
+            ns += pal_now_ns() - t0;
+            if (++n % 15 == 0) {
+                rt_log("[perf:video] vic_execute %llu frames: %.2f ms/frame\n", (unsigned long long)n, (double)ns / 1e6 / 15.0);
+                ns = 0;
+            }
+        }
+    }
 }
 
 static void execute_command(Channel *c, uint32_t method, uint32_t arg) {

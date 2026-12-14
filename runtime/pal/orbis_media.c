@@ -52,10 +52,27 @@ int pal_video_present(const uint8_t *rgba, uint32_t width, uint32_t height, uint
     }
     int index = video.serial % BUFFERS;
     uint8_t *out = video.buffers[index];
-    for (unsigned y = 0; y < HEIGHT; y++, out += WIDTH * 4) {
-        const uint8_t *row = rgba + (size_t)(y * height / HEIGHT) * pitch;
-        if (width == WIDTH) memcpy(out, row, WIDTH * 4);
-        else for (unsigned x = 0; x < WIDTH; x++) memcpy(out + x * 4, row + (x * width / WIDTH) * 4, 4);
+    if (width == WIDTH) {
+        for (unsigned y = 0; y < HEIGHT; y++, out += WIDTH * 4) {
+            const uint8_t *row = rgba + (size_t)(y * height / HEIGHT) * pitch;
+            memcpy(out, row, WIDTH * 4);
+        }
+    } else {
+        static uint32_t cached_w, x_map[WIDTH], row_buf[WIDTH];
+        if (cached_w != width) {
+            for (unsigned x = 0; x < WIDTH; x++) x_map[x] = x * width / WIDTH;
+            cached_w = width;
+        }
+        unsigned prev_sy = ~0u;
+        for (unsigned y = 0; y < HEIGHT; y++, out += WIDTH * 4) {
+            unsigned sy = y * height / HEIGHT;
+            if (sy != prev_sy) {
+                const uint32_t *src = (const uint32_t *)(rgba + (size_t)sy * pitch);
+                for (unsigned x = 0; x < WIDTH; x++) row_buf[x] = src[x_map[x]];
+                prev_sy = sy;
+            }
+            memcpy(out, row_buf, WIDTH * 4);
+        }
     }
     __asm__ volatile("sfence" ::: "memory");
     check(sceVideoOutSubmitFlip(video.handle, index, ORBIS_VIDEO_OUT_FLIP_VSYNC, ++video.serial), "flip");
