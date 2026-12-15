@@ -13,6 +13,11 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   hashes and AOT extraction are unchanged, and typed runtime variants have distinct cache and
   miss identities (`packs/source/switch1/gpu`, `packs/source/switch1/rt`).
 
+- `switch1` shader translation marks written `R16_UNORM`, `R16G16_UNORM` and
+  `R16G16B16A16_UNORM` fragment locations with one SPIR-V 1.3 `OpModuleProcessed`
+  (`theseus.unorm16=XX`) record. These outputs keep `vec4` float semantics, and default-float
+  modules remain byte-identical.
+
 - PS4 package runner (`tools/ps4-pkg.py`): add `--first-install` for a title that is not installed
   yet, so the install skips the kill and uninstall and a failed install leaves a running
   application alone; the option conflicts with `--no-install`. Host-only mock tests cover the

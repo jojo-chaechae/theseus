@@ -61,6 +61,16 @@ pub fn translate(stage: Stage, program: &[u8], opts: &Options) -> Result<Shader,
     // Only compute programs write global memory (the other stages' stores are dropped).
     t.writes =
         stage == Stage::Compute && t.code.iter().any(|&i| matches!(decode(i), Some(Op::STG | Op::RED | Op::ATOM)));
+    if stage == Stage::Fragment {
+        let written = t.sph[18];
+        let mask = (0..8).fold(0u8, |mask, rt| {
+            let enabled = written >> (rt * 4) & 0xf != 0;
+            if enabled && opts.outputs[rt as usize] == OutputType::Unorm16 { mask | (1 << rt) } else { mask }
+        });
+        if mask != 0 {
+            t.m.module_processed(&format!("theseus.unorm16={mask:02x}"));
+        }
+    }
     t.run()?;
     Ok(t.finish())
 }
@@ -1215,7 +1225,7 @@ impl<'o> T<'o> {
     /// bits.
     fn fragment_value(&mut self, ty: OutputType, r: u32) -> Id {
         match ty {
-            OutputType::Float => self.fx(r),
+            OutputType::Float | OutputType::Unorm16 => self.fx(r),
             OutputType::Sint => {
                 let v = self.x(r);
                 let i = self.m.i32();
@@ -1227,7 +1237,7 @@ impl<'o> T<'o> {
 
     fn fragment_zero(&mut self, ty: OutputType) -> Id {
         match ty {
-            OutputType::Float => self.cf(0.0),
+            OutputType::Float | OutputType::Unorm16 => self.cf(0.0),
             OutputType::Sint => self.m.const_i32(0),
             OutputType::Uint => self.cu(0),
         }
@@ -1235,7 +1245,7 @@ impl<'o> T<'o> {
 
     fn fragment_vector(&mut self, ty: OutputType) -> Id {
         match ty {
-            OutputType::Float => self.v4,
+            OutputType::Float | OutputType::Unorm16 => self.v4,
             OutputType::Sint => {
                 let i = self.m.i32();
                 self.m.vec(i, 4)
@@ -3959,6 +3969,22 @@ mod tests {
         }
     }
 
+    fn module_processed(spirv: &[u32]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut i = 5;
+        while i < spirv.len() {
+            let count = (spirv[i] >> 16) as usize;
+            let opcode = spirv[i] as u16;
+            if opcode == OP_MODULE_PROCESSED {
+                let bytes: Vec<u8> = spirv[i + 1..i + count].iter().flat_map(|word| word.to_le_bytes()).collect();
+                let end = bytes.iter().position(|&byte| byte == 0).unwrap();
+                out.push(String::from_utf8(bytes[..end].to_vec()).unwrap());
+            }
+            i += count;
+        }
+        out
+    }
+
     #[test]
     fn decodes() {
         assert_eq!(decode(EXIT), Some(Op::EXIT));
@@ -4170,6 +4196,49 @@ mod tests {
         let default = translate(Stage::Fragment, &fragment_program(targets, &code), &Options::default()).unwrap();
         assert_ne!(spv_hash(&default.spirv), spv_hash(&s.spirv));
         validate(&default.spirv);
+    }
+
+    #[test]
+    fn fragment_unorm16_marker_tracks_only_written_locations() {
+        // Targets 0, 2 and 3 are written. Location 1 has an Unorm16 attachment but is disabled.
+        let targets = 0xf | (0x1 << 8) | (0xf << 12);
+        let code = [
+            mov32i(0, 0x3f80_0000),
+            mov32i(4, 0x3f80_0000),
+            mov32i(8, 0x3f80_0000),
+            mov32i(12, 0x3f80_0000),
+            EXIT,
+            SELF_BRANCH,
+        ];
+        let mut outputs = [OutputType::Float; 8];
+        outputs[0] = OutputType::Unorm16;
+        outputs[1] = OutputType::Unorm16;
+        outputs[3] = OutputType::Unorm16;
+        let opts = Options { outputs, ..Options::default() };
+        let translated = translate(Stage::Fragment, &fragment_program(targets, &code), &opts).unwrap();
+        assert_eq!(module_processed(&translated.spirv), ["theseus.unorm16=09"]);
+        let spv = SpirvOutputs::parse(&translated.spirv);
+        assert_eq!(spv.outputs.keys().copied().collect::<Vec<_>>(), [0, 2, 3]);
+        assert_eq!(spv.scalar(0), OutputScalar::Float);
+        assert_eq!(spv.scalar(2), OutputScalar::Float);
+        assert_eq!(spv.scalar(3), OutputScalar::Float);
+
+        let default = translate(Stage::Fragment, &fragment_program(targets, &code), &Options::default()).unwrap();
+        assert!(module_processed(&default.spirv).is_empty());
+        assert_ne!(spv_hash(&default.spirv), spv_hash(&translated.spirv));
+        validate(&translated.spirv);
+    }
+
+    #[test]
+    fn fragment_unorm16_marker_is_absent_when_no_unorm_target_is_written() {
+        let code = [mov32i(0, 0x3f80_0000), EXIT, SELF_BRANCH];
+        let mut outputs = [OutputType::Float; 8];
+        outputs[1] = OutputType::Unorm16;
+        let translated =
+            translate(Stage::Fragment, &fragment_program(0xf, &code), &Options { outputs, ..Options::default() })
+                .unwrap();
+        assert!(module_processed(&translated.spirv).is_empty());
+        validate(&translated.spirv);
     }
 
     #[test]

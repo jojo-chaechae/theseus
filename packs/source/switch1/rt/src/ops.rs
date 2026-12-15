@@ -163,6 +163,7 @@ impl Draw<'_> {
                 let (_, _, kind) = color_format(surface.format)
                     .unwrap_or_else(|| fatal(format!("color format {:#x} is not implemented", surface.format)));
                 outputs[rt] = match kind {
+                    Kind::Float if matches!(surface.format, 0xee | 0xda | 0xc6) => shader::OutputType::Unorm16,
                     Kind::Float => shader::OutputType::Float,
                     Kind::Sint => shader::OutputType::Sint,
                     Kind::Uint => shader::OutputType::Uint,

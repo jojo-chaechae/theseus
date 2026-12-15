@@ -228,7 +228,8 @@ AnyPS5's `TechnicalDebt.md`.
 - Build-time shader extraction covers `BNSH`, `BAHS` and `GLSLC` in `ExeFS` segments and `RomFS`
   (`Yaz0`, `SARC`, external `zstd`; no other archives), emits both depth variants for vertex
   shaders and default float types for vertex attributes and fragment outputs (typed fragment
-  variants use runtime fallback), and skips unsupported shaders
+  variants, including the `Unorm16` PS4 compilation variant, use runtime fallback), and skips
+  unsupported shaders
   ([extract.rs](../../packs/source/switch1/gpu/src/extract.rs),
   [shader_cache.rs](../../packs/source/switch1/rt/src/shader_cache.rs)). [correctness] [builder]
 - Render targets: a target's host image starts from guest memory and is not told of writes to that

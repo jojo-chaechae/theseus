@@ -10,6 +10,7 @@ pub const OP_EXTENSION: u16 = 10;
 pub const OP_EXT_INST_IMPORT: u16 = 11;
 pub const OP_EXT_INST: u16 = 12;
 pub const OP_MEMORY_MODEL: u16 = 14;
+pub const OP_MODULE_PROCESSED: u16 = 330;
 pub const OP_ENTRY_POINT: u16 = 15;
 pub const OP_EXECUTION_MODE: u16 = 16;
 pub const OP_CAPABILITY: u16 = 17;
@@ -222,6 +223,7 @@ pub struct Module {
     imports: Vec<u32>,
     entry: Vec<u32>,
     modes: Vec<u32>,
+    debug: Vec<u32>,
     annotations: Vec<u32>,
     globals: Vec<u32>,
     /// The body of the function being written.
@@ -272,6 +274,11 @@ impl Module {
         let mut ops = vec![func, mode];
         ops.extend_from_slice(args);
         push(&mut self.modes, OP_EXECUTION_MODE, &ops);
+    }
+
+    /// Add a module processing record in SPIR-V's first debug section.
+    pub fn module_processed(&mut self, text: &str) {
+        push(&mut self.debug, OP_MODULE_PROCESSED, &string(text));
     }
 
     pub fn decorate(&mut self, target: Id, dec: &[u32]) {
@@ -440,6 +447,7 @@ impl Module {
         push(&mut words, OP_MEMORY_MODEL, &[0, 1]);
         words.extend(&self.entry);
         words.extend(&self.modes);
+        words.extend(&self.debug);
         words.extend(&self.annotations);
         words.extend(&self.globals);
         words.extend(&func_header);

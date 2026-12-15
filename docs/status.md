@@ -85,11 +85,13 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   `GLSLC`), with optional offline `opengnm-psbc` compilation on PS4 builds and configurable miss
   handling (`THESEUS_SHADER_FALLBACK`); the 16 programs the reference
   game's intro draws with all translate and pass `spirv-val`; fragment outputs match each
-  render target's numeric format (`vec4`, `uvec4` or `ivec4`, including mixed MRTs) while
-  default-float SPIR-V hashes and AOT output stay unchanged, with typed variants fetched at
-  runtime when missing. Clears and draws run on the host
-  GPU (Vulkan 1.3, dynamic rendering) into images that stand for render targets and depth
-  buffers; a frame vi shows is first written back from its image if the GPU rendered to it.
+  render target's numeric format (`vec4`, `uvec4` or `ivec4`, including mixed MRTs). R16_UNORM,
+  R16G16_UNORM and R16G16B16A16_UNORM variants retain `vec4` semantics and carry one
+  `OpModuleProcessed` location mask for PS4 shader compilation. Default-float SPIR-V hashes and
+  AOT output stay unchanged, with typed variants fetched at runtime when missing. Clears and
+  draws run on the host GPU (Vulkan 1.3, dynamic rendering) into images that stand for render
+  targets and depth buffers; a frame vi shows is first written back from its image if the GPU
+  rendered to it.
   Block-linear writebacks fill complete cache lines from pairs of rows when the width in bytes
   is a multiple of 64 and the height is even.
   Draws build pipelines from the 3D state (vertex input, blending, depth and stencil, raster
