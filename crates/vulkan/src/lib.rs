@@ -19,6 +19,10 @@ pub fn vkerr(what: &str) -> impl Fn(vk::Result) -> String + '_ {
     move |e| format!("{what}: {e}")
 }
 
+fn custom_border_color_supported(extension: bool, feature_query: bool, colors: bool, without_format: bool) -> bool {
+    extension && feature_query && colors && without_format
+}
+
 pub struct Gpu {
     _entry: ash::Entry,
     pub instance: ash::Instance,
@@ -206,7 +210,7 @@ impl Gpu {
     /// Open a linked driver with a graphics queue and core rendering commands.
     /// The caller supplies the driver and handles presentation separately.
     pub fn headless(entry: ash::Entry) -> Result<Gpu> {
-        let app = vk::ApplicationInfo::default().application_name(c"theseus");
+        let app = vk::ApplicationInfo::default().application_name(c"theseus").api_version(vk::API_VERSION_1_3);
         let info = vk::InstanceCreateInfo::default().application_info(&app);
         // SAFETY: create infos borrow live data, and the entry outlives the device.
         let instance = unsafe { entry.create_instance(&info, None) }.map_err(vkerr("vkCreateInstance"))?;
@@ -225,16 +229,83 @@ impl Gpu {
             let props = unsafe { instance.get_physical_device_properties(physical) };
             let features = unsafe { instance.get_physical_device_features(physical) };
             let name = props.device_name_as_c_str().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+            let dext = unsafe { instance.enumerate_device_extension_properties(physical) }
+                .map_err(vkerr("vkEnumerateDeviceExtensionProperties"))?;
+            let host_ext =
+                dext.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == ext::external_memory_host::NAME));
+            let mut custom_border_color =
+                dext.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == ext::custom_border_color::NAME));
+            if custom_border_color {
+                let features2_entry = unsafe {
+                    entry.get_instance_proc_addr(instance.handle(), c"vkGetPhysicalDeviceFeatures2".as_ptr())
+                };
+                let query_available = features2_entry.is_some();
+                let (colors, without_format) = if query_available {
+                    let mut cb = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
+                    let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut cb);
+                    // SAFETY: the core feature query entrypoint and query chain are available.
+                    unsafe { instance.get_physical_device_features2(physical, &mut features2) };
+                    (cb.custom_border_colors != 0, cb.custom_border_color_without_format != 0)
+                } else {
+                    (false, false)
+                };
+                custom_border_color = custom_border_color_supported(
+                    true,
+                    query_available && props.api_version >= vk::API_VERSION_1_1,
+                    colors,
+                    without_format,
+                );
+            }
+            let mut dext_names: Vec<*const c_char> = Vec::new();
+            if host_ext {
+                dext_names.push(ext::external_memory_host::NAME.as_ptr());
+            }
+            if custom_border_color {
+                dext_names.push(ext::custom_border_color::NAME.as_ptr());
+            }
             let q = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0])];
-            let info = vk::DeviceCreateInfo::default().queue_create_infos(&q).enabled_features(&features);
+            let mut cbf = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default()
+                .custom_border_colors(custom_border_color)
+                .custom_border_color_without_format(custom_border_color);
+            let mut info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&q)
+                .enabled_features(&features)
+                .enabled_extension_names(&dext_names);
+            if custom_border_color {
+                info = info.push_next(&mut cbf);
+            }
             // SAFETY: the selected family supports graphics and the queried features.
             let device = unsafe { instance.create_device(physical, &info, None) }.map_err(vkerr("vkCreateDevice"))?;
-            Ok::<_, String>((physical, family, features, name, props.limits.max_sampler_anisotropy, device))
+            let host_memory = host_ext.then(|| {
+                let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+                let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hp);
+                // SAFETY: valid physical device and property chain.
+                unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
+                (
+                    ext::external_memory_host::Device::new(&instance, &device),
+                    if hp.min_imported_host_pointer_alignment != 0 {
+                        hp.min_imported_host_pointer_alignment
+                    } else {
+                        4096
+                    },
+                )
+            });
+            Ok::<_, String>((
+                physical,
+                family,
+                features,
+                name,
+                props.limits.max_sampler_anisotropy,
+                device,
+                host_memory,
+                custom_border_color,
+            ))
         };
-        let (physical, family, features, name, max_anisotropy, device) = open().inspect_err(|_| {
-            // SAFETY: no device was created.
-            unsafe { instance.destroy_instance(None) };
-        })?;
+        let (physical, family, features, name, max_anisotropy, device, host_memory, custom_border_color) = open()
+            .inspect_err(|_| {
+                // SAFETY: no device was created.
+                unsafe { instance.destroy_instance(None) };
+            })?;
         // SAFETY: device creation requested this queue.
         let queue = Mutex::new(unsafe { device.get_device_queue(family, 0) });
         Ok(Gpu {
@@ -250,8 +321,8 @@ impl Gpu {
             surface_fn: None,
             swapchain: false,
             mirror_clamp_to_edge: false,
-            custom_border_color: false,
-            host_memory: None,
+            custom_border_color,
+            host_memory,
         })
     }
 
@@ -298,6 +369,20 @@ impl Gpu {
         let info = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
         // SAFETY: valid device and allocate info.
         unsafe { self.device.allocate_memory(&info, None) }.map_err(vkerr("vkAllocateMemory"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::custom_border_color_supported;
+
+    #[test]
+    fn custom_border_color_requires_extension_query_and_both_features() {
+        assert!(custom_border_color_supported(true, true, true, true));
+        assert!(!custom_border_color_supported(false, true, true, true));
+        assert!(!custom_border_color_supported(true, false, true, true));
+        assert!(!custom_border_color_supported(true, true, false, true));
+        assert!(!custom_border_color_supported(true, true, true, false));
     }
 }
 

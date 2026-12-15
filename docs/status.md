@@ -197,6 +197,8 @@ GPU and looked up there by hash ([dev/ps4.md](dev/ps4.md#shaders)). A standalone
 vulkan-ps4 test draws a textured triangle and clears a rectangle through dynamic rendering
 on hardware. An experimental [linked renderer](dev/ps4.md#linked-renderer) uses the same
 Vulkan draw code as the desktop build and loads precompiled modules from the cache.
+Its headless Vulkan device enables `VK_EXT_custom_border_color` only when the extension and both
+custom-border feature bits are available, while retaining optional host-memory imports.
 On the console it initialized GNM, ran all cached shaders without GPU faults, and
 rendered full-screen, full-color intro movie frames and the 3D title screen of the
 reference game through VideoOut at 28–50 FPS (about 50 FPS before video playback and

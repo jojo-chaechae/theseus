@@ -424,6 +424,9 @@ AnyPS5's `TechnicalDebt.md`.
   renderer depends on local driver and compiler forks ([PS4](ps4.md#linked-renderer)).
   Missing modules skip the affected draws or dispatches until the next launch. Presentation
   still reads back the image into guest memory. [portability] [perf]
+- `crates/vulkan::Gpu::headless` gates custom border colours on extension and feature support;
+  the linked PS4 driver's extension enumeration and sampler behavior still need hardware
+  validation. [test-gap]
 - The experimental vulkan-ps4 driver uses linear-aligned uncompressed color images for multi-mip,
   multi-layer, compressed, or non-4/8/16-byte color targets, `1D_THIN` micro-tiled images for
   single-mip/single-layer 2D color targets and `BC1`–`BC7` textures, and linear memory for DMA

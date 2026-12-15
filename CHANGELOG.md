@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `crates/vulkan::Gpu::headless` now discovers and enables `VK_EXT_custom_border_color` when
+  both custom-border feature bits are supported, while preserving optional host-memory imports.
+
 - The Switch builder rejects identical base and update inputs and preserves the cached RomFS
   if extraction fails or produces a short image.
 
