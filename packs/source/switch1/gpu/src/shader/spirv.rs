@@ -369,6 +369,10 @@ impl Module {
         let t = self.u32();
         self.unique(OP_CONSTANT, &[t, v])
     }
+    pub fn const_i32(&mut self, v: i32) -> Id {
+        let t = self.i32();
+        self.unique(OP_CONSTANT, &[t, v as u32])
+    }
     pub fn const_f32(&mut self, v: f32) -> Id {
         let t = self.f32();
         self.unique(OP_CONSTANT, &[t, v.to_bits()])

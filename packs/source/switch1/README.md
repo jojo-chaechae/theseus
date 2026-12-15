@@ -417,9 +417,13 @@ bindless constant buffer (slot in 0x982): TIC index bits 0-19, TSC index bits 20
 `gpu/src/shader/translate.rs` turns a program into SPIR-V 1.3 for Vulkan: constant buffers are
 storage buffers at bindings 0-17, textures combined image samplers from binding 18 (at most 32),
 storage buffers for global memory from 50 (at most 16), generic attributes and render targets at
-their own locations. NVN keeps the descriptors of the buffers a program reads with LDG in
-constant buffer 0 at 0x100-0x700 (address low, address high, size; the title's text pass reads
-its glyph records that way), and the translator dispatches each LDG over those by address.
+their own locations. Fragment output variables take each render target format's numeric type:
+`vec4` for float, unorm and snorm, `uvec4` for unsigned integers and `ivec4` for signed ones,
+with disabled components zeroed in the same type and integer outputs keeping the register bits.
+`Options::outputs` holds one type per target and defaults to float. NVN keeps the descriptors of
+the buffers a program reads with LDG in constant buffer 0 at 0x100-0x700 (address low, address
+high, size; the title's text pass reads its glyph records that way), and the translator
+dispatches each LDG over those by address.
 
 A queued buffer is an NvGraphicBuffer, 0x16c bytes the title passes once per slot with
 SetPreallocatedBuffer (transaction 14). As u32 words: 0 magic `GBFR`, 1 width, 2 height, 3 stride

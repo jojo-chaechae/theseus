@@ -14,7 +14,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::spirv::*;
 use super::{
-    AttribType, CBUFS, Op, Options, STORAGE, Shader, Stage, TEXTURE_CBUF, TEXTURES, Texture, TextureKind, decode,
+    AttribType, CBUFS, Op, Options, OutputType, STORAGE, Shader, Stage, TEXTURE_CBUF, TEXTURES, Texture, TextureKind,
+    decode,
 };
 
 const DONE: u32 = u32::MAX;
@@ -1210,8 +1211,43 @@ impl<'o> T<'o> {
         }
     }
 
+    /// A fragment output component, with the target format's numeric type and the register's raw
+    /// bits.
+    fn fragment_value(&mut self, ty: OutputType, r: u32) -> Id {
+        match ty {
+            OutputType::Float => self.fx(r),
+            OutputType::Sint => {
+                let v = self.x(r);
+                let i = self.m.i32();
+                self.m.op(OP_BITCAST, i, &[v])
+            }
+            OutputType::Uint => self.x(r),
+        }
+    }
+
+    fn fragment_zero(&mut self, ty: OutputType) -> Id {
+        match ty {
+            OutputType::Float => self.cf(0.0),
+            OutputType::Sint => self.m.const_i32(0),
+            OutputType::Uint => self.cu(0),
+        }
+    }
+
+    fn fragment_vector(&mut self, ty: OutputType) -> Id {
+        match ty {
+            OutputType::Float => self.v4,
+            OutputType::Sint => {
+                let i = self.m.i32();
+                self.m.vec(i, 4)
+            }
+            OutputType::Uint => self.m.vec(self.u, 4),
+        }
+    }
+
     /// A pixel program's results: from R0 on, four registers for each render target the header
-    /// enables (disabled components skip theirs), then the sample mask and depth.
+    /// enables (a disabled component still takes its register), then the sample mask and depth.
+    /// Each render target's output vector has the numeric type of its attachment format, or float
+    /// by default.
     fn fragment_outputs(&mut self) -> Result<(), String> {
         if self.sph[19] & 1 != 0 {
             return Err(self.err("a pixel program writing the sample mask"));
@@ -1223,16 +1259,18 @@ impl<'o> T<'o> {
             if mask == 0 {
                 continue;
             }
+            let ty = self.opts.outputs[rt as usize];
             let mut comps = Vec::new();
             for c in 0..4 {
-                comps.push(if mask >> c & 1 != 0 { self.fx(r) } else { self.cf(0.0) });
+                comps.push(if mask >> c & 1 != 0 { self.fragment_value(ty, r) } else { self.fragment_zero(ty) });
                 r += 1;
             }
-            let v = self.m.op(OP_COMPOSITE_CONSTRUCT, self.v4, &comps);
+            let vty = self.fragment_vector(ty);
+            let v = self.m.op(OP_COMPOSITE_CONSTRUCT, vty, &comps);
             let var = match self.frag_out.get(&rt) {
                 Some(&v) => v,
                 None => {
-                    let var = self.io_var(SC_OUTPUT, self.v4, &[&[DEC_LOCATION, rt]]);
+                    let var = self.io_var(SC_OUTPUT, vty, &[&[DEC_LOCATION, rt]]);
                     self.frag_out.insert(rt, var);
                     var
                 }
@@ -3756,6 +3794,9 @@ fn writes_gpr(op: Op) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    use shaders::spv_hash;
 
     const EXIT: u64 = 0xe300_0000_0007_000f;
     const SELF_BRANCH: u64 = 0xe240_0fff_ff87_000f;
@@ -3764,11 +3805,11 @@ mod tests {
         1 << 56 | (imm as u64) << 20 | 7 << 16 | 0xf << 12 | dest as u64
     }
 
-    /// A pixel program writing all of render target 0 from R0-R3.
-    fn program(code: &[u64]) -> Vec<u8> {
+    /// A pixel program with the given render target mask (four bits per target).
+    fn fragment_program(targets: u32, code: &[u64]) -> Vec<u8> {
         let mut sph = [0u32; 20];
         sph[0] = 2 | 3 << 5; // pixel, version 3
-        sph[18] = 0xf;
+        sph[18] = targets;
         let mut p: Vec<u8> = sph.iter().flat_map(|w| w.to_le_bytes()).collect();
         let mut words = Vec::new();
         for &insn in code {
@@ -3779,6 +3820,130 @@ mod tests {
         }
         p.extend(words.iter().flat_map(|w| w.to_le_bytes()));
         p
+    }
+
+    /// A pixel program writing all of render target 0 from R0-R3.
+    fn program(code: &[u64]) -> Vec<u8> {
+        fragment_program(0xf, code)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum OutputScalar {
+        Float,
+        Sint,
+        Uint,
+    }
+
+    /// The declared fragment outputs and the definitions they are built from.
+    struct SpirvOutputs {
+        outputs: BTreeMap<u32, (u32, OutputScalar)>,
+        scalars: HashMap<u32, OutputScalar>,
+        defs: HashMap<u32, (u16, u32)>,
+        constants: HashMap<u32, (OutputScalar, u32)>,
+        bitcasts: HashMap<u32, u32>,
+        composites: Vec<(u32, Vec<u32>)>,
+        opcodes: Vec<u16>,
+    }
+
+    impl SpirvOutputs {
+        fn parse(spirvv: &[u32]) -> Self {
+            let mut scalars = HashMap::new();
+            let mut vectors = HashMap::new();
+            let mut pointers = HashMap::new();
+            let mut defs = HashMap::new();
+            let mut constants = HashMap::new();
+            let mut bitcasts = HashMap::new();
+            let mut composites = Vec::new();
+            let mut opcodes = Vec::new();
+            let mut output_vars = Vec::new();
+            let mut locations = HashMap::new();
+            let mut i = 5;
+            while i < spirvv.len() {
+                let len = (spirvv[i] >> 16) as usize;
+                let op = (spirvv[i] & 0xffff) as u16;
+                let ops = &spirvv[i + 1..i + len];
+                opcodes.push(op);
+                match op {
+                    OP_TYPE_INT if ops[1] == 32 => {
+                        let kind = if ops[2] == 0 { OutputScalar::Uint } else { OutputScalar::Sint };
+                        scalars.insert(ops[0], kind);
+                    }
+                    OP_TYPE_FLOAT if ops[1] == 32 => {
+                        scalars.insert(ops[0], OutputScalar::Float);
+                    }
+                    OP_TYPE_VECTOR if ops[2] == 4 => {
+                        if let Some(&kind) = scalars.get(&ops[1]) {
+                            vectors.insert(ops[0], kind);
+                        }
+                    }
+                    OP_TYPE_POINTER => {
+                        pointers.insert(ops[0], ops[2]);
+                    }
+                    OP_VARIABLE => {
+                        defs.insert(ops[1], (op, ops[0]));
+                        if ops[2] == SC_OUTPUT {
+                            output_vars.push((ops[1], ops[0]));
+                        }
+                    }
+                    OP_DECORATE if ops[1] == DEC_LOCATION => {
+                        locations.insert(ops[0], ops[2]);
+                    }
+                    OP_CONSTANT => {
+                        defs.insert(ops[1], (op, ops[0]));
+                        if let Some(&kind) = scalars.get(&ops[0]) {
+                            constants.insert(ops[1], (kind, ops[2]));
+                        }
+                    }
+                    OP_CONSTANT_COMPOSITE | OP_LOAD | OP_BITCAST | OP_COMPOSITE_CONSTRUCT => {
+                        defs.insert(ops[1], (op, ops[0]));
+                        if op == OP_BITCAST {
+                            bitcasts.insert(ops[1], ops[2]);
+                        }
+                        if op == OP_COMPOSITE_CONSTRUCT {
+                            composites.push((ops[0], ops[2..].to_vec()));
+                        }
+                    }
+                    _ => {}
+                }
+                i += len;
+            }
+            let outputs = output_vars
+                .into_iter()
+                .map(|(id, ptr)| {
+                    let ty = pointers[&ptr];
+                    (locations[&id], (ty, vectors[&ty]))
+                })
+                .collect::<BTreeMap<_, _>>();
+            Self { outputs, scalars, defs, constants, bitcasts, composites, opcodes }
+        }
+
+        fn scalar(&self, location: u32) -> OutputScalar {
+            self.outputs.get(&location).unwrap_or_else(|| panic!("no output at location {location}")).1
+        }
+
+        /// The four components of the output vector at `location`: their defining opcode, the
+        /// numeric type of that definition, and its id.
+        fn components(&self, location: u32) -> Vec<(u16, OutputScalar, u32)> {
+            let (ty, _) = self.outputs[&location];
+            let mut found = self.composites.iter().filter(|(t, _)| *t == ty);
+            let (_, comps) = found.next().unwrap_or_else(|| panic!("no composite for location {location}"));
+            assert!(found.next().is_none(), "more than one composite for location {location}");
+            assert_eq!(comps.len(), 4, "output vector at location {location} must have four components");
+            comps
+                .iter()
+                .map(|&id| {
+                    let &(op, def_ty) =
+                        self.defs.get(&id).unwrap_or_else(|| panic!("component {id} has no definition"));
+                    (op, self.scalars[&def_ty], id)
+                })
+                .collect()
+        }
+
+        fn assert_no_numeric_conversion(&self) {
+            for op in [OP_CONVERT_F_TO_U, OP_CONVERT_F_TO_S, OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F] {
+                assert!(!self.opcodes.contains(&op), "unexpected numeric conversion opcode {op}");
+            }
+        }
     }
 
     fn validate(spirv: &[u32]) {
@@ -3821,6 +3986,190 @@ mod tests {
         let s = translate(Stage::Fragment, &program(&code), &Options::default()).unwrap();
         assert_eq!((s.outputs, s.inputs, s.cbufs), (1, 0, 0));
         validate(&s.spirv);
+    }
+
+    #[test]
+    fn fragment_outputs_default_float_hashes_are_unchanged() {
+        // Full target 0, all components.
+        let one = 1.0f32.to_bits();
+        let code = [mov32i(0, one), mov32i(1, 0), mov32i(2, 0), mov32i(3, one), EXIT, SELF_BRANCH];
+        let s = translate(Stage::Fragment, &program(&code), &Options::default()).unwrap();
+        assert_eq!(s.spirv.len(), 237);
+        assert_eq!(spv_hash(&s.spirv), 0xb65a_05df_9fec_99d3);
+        assert_eq!(SpirvOutputs::parse(&s.spirv).scalar(0), OutputScalar::Float);
+        validate(&s.spirv);
+
+        // Partial target 0 (x and z).
+        let code = [
+            mov32i(0, 0x1122_3344),
+            mov32i(1, 0x5566_7788),
+            mov32i(2, 0x99aa_bbcc),
+            mov32i(3, 0xddee_ff00),
+            EXIT,
+            SELF_BRANCH,
+        ];
+        let s = translate(Stage::Fragment, &fragment_program(0x5, &code), &Options::default()).unwrap();
+        assert_eq!(s.spirv.len(), 237);
+        assert_eq!(spv_hash(&s.spirv), 0x087e_aca0_8013_e76c);
+        assert_eq!(SpirvOutputs::parse(&s.spirv).scalar(0), OutputScalar::Float);
+        validate(&s.spirv);
+
+        // Several enabled targets with one disabled between them.
+        let code = [
+            mov32i(0, 0x1122_3344),
+            mov32i(4, 0x5566_7788),
+            mov32i(8, 0x99aa_bbcc),
+            mov32i(12, 0xddee_ff00),
+            EXIT,
+            SELF_BRANCH,
+        ];
+        let s = translate(Stage::Fragment, &fragment_program(0x307ff, &code), &Options::default()).unwrap();
+        assert_eq!(s.spirv.len(), 427);
+        assert_eq!(spv_hash(&s.spirv), 0x7584_e054_5d55_7cd5);
+        validate(&s.spirv);
+    }
+
+    #[test]
+    fn fragment_uint_output_is_uvec4_and_keeps_raw_bits() {
+        let raw = [0x1122_3344, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00];
+        let code = [mov32i(0, raw[0]), mov32i(1, raw[1]), mov32i(2, raw[2]), mov32i(3, raw[3]), EXIT, SELF_BRANCH];
+        let mut outputs = [OutputType::Float; 8];
+        outputs[0] = OutputType::Uint;
+        let opts = Options { descriptor_set: 1, outputs, ..Options::default() };
+        let s = translate(Stage::Fragment, &program(&code), &opts).unwrap();
+        let spv = SpirvOutputs::parse(&s.spirv);
+        assert_eq!(spv.scalar(0), OutputScalar::Uint);
+        for (component, (op, ty, _)) in spv.components(0).into_iter().enumerate() {
+            assert_eq!(ty, OutputScalar::Uint, "component {component} must be u32");
+            assert_eq!(op, OP_LOAD, "component {component} must load the raw register without conversion");
+        }
+        for &bits in &raw {
+            assert!(spv.constants.values().any(|&(ty, v)| ty == OutputScalar::Uint && v == bits));
+        }
+        spv.assert_no_numeric_conversion();
+        validate(&s.spirv);
+        assert_ne!(
+            spv_hash(&s.spirv),
+            spv_hash(&translate(Stage::Fragment, &program(&code), &Options::default()).unwrap().spirv)
+        );
+    }
+
+    #[test]
+    fn fragment_sint_output_is_ivec4_and_keeps_raw_bits() {
+        let raw = [0x8000_0001, 0xffff_ffff, 0x1122_3344, 0x7fff_ffff];
+        let code = [mov32i(0, raw[0]), mov32i(1, raw[1]), mov32i(2, raw[2]), mov32i(3, raw[3]), EXIT, SELF_BRANCH];
+        let mut outputs = [OutputType::Float; 8];
+        outputs[0] = OutputType::Sint;
+        let opts = Options { descriptor_set: 1, outputs, ..Options::default() };
+        let s = translate(Stage::Fragment, &program(&code), &opts).unwrap();
+        let spv = SpirvOutputs::parse(&s.spirv);
+        assert_eq!(spv.scalar(0), OutputScalar::Sint);
+        for (component, (op, ty, id)) in spv.components(0).into_iter().enumerate() {
+            assert_eq!(ty, OutputScalar::Sint, "component {component} must be i32");
+            assert_eq!(op, OP_BITCAST, "signed output must reinterpret the raw register bits");
+            let source = spv.bitcasts[&id];
+            let &(source_op, source_ty) = &spv.defs[&source];
+            assert_eq!(source_op, OP_LOAD);
+            assert_eq!(spv.scalars[&source_ty], OutputScalar::Uint);
+        }
+        spv.assert_no_numeric_conversion();
+        validate(&s.spirv);
+    }
+
+    #[test]
+    fn fragment_partial_outputs_and_skipped_targets() {
+        // Target 0 enables x and z; target 1 is disabled; target 2 enables x.
+        let code = [
+            mov32i(0, 0x1111_1111),
+            mov32i(1, 0x2222_2222),
+            mov32i(2, 0x3333_3333),
+            mov32i(3, 0x4444_4444),
+            mov32i(4, 0x5555_5555),
+            EXIT,
+            SELF_BRANCH,
+        ];
+        let mut outputs = [OutputType::Float; 8];
+        outputs[2] = OutputType::Uint;
+        let opts = Options { descriptor_set: 1, outputs, ..Options::default() };
+        let s = translate(Stage::Fragment, &fragment_program(0x105, &code), &opts).unwrap();
+        let spv = SpirvOutputs::parse(&s.spirv);
+        assert_eq!(spv.outputs.keys().copied().collect::<Vec<_>>(), vec![0, 2]);
+        assert_eq!(spv.scalar(0), OutputScalar::Float);
+        assert_eq!(spv.scalar(2), OutputScalar::Uint);
+
+        let rt0 = spv.components(0);
+        assert_eq!(rt0.iter().map(|c| c.0).collect::<Vec<_>>(), vec![OP_BITCAST, OP_CONSTANT, OP_BITCAST, OP_CONSTANT]);
+        for (component, &(op, ty, id)) in rt0.iter().enumerate() {
+            assert_eq!(ty, OutputScalar::Float);
+            if component % 2 == 0 {
+                assert_eq!(op, OP_BITCAST);
+            } else {
+                assert_eq!(spv.constants[&id], (OutputScalar::Float, 0));
+            }
+        }
+
+        let rt2 = spv.components(2);
+        assert_eq!(rt2.iter().map(|c| c.0).collect::<Vec<_>>(), vec![OP_LOAD, OP_CONSTANT, OP_CONSTANT, OP_CONSTANT]);
+        for &(op, ty, id) in &rt2 {
+            assert_eq!(ty, OutputScalar::Uint);
+            if op == OP_CONSTANT {
+                assert_eq!(spv.constants[&id], (OutputScalar::Uint, 0));
+            } else {
+                assert_eq!(op, OP_LOAD);
+            }
+        }
+        spv.assert_no_numeric_conversion();
+        validate(&s.spirv);
+    }
+
+    #[test]
+    fn fragment_mixed_mrt_types() {
+        // Target 0 uvec4 with all components, target 1 ivec4 with only y, target 2 vec4 with only w.
+        let targets = 0xf | (0x2 << 4) | (0x8 << 8);
+        let code = [
+            mov32i(0, 0x1111_1111),
+            mov32i(1, 0x2222_2222),
+            mov32i(2, 0x3333_3333),
+            mov32i(3, 0x4444_4444),
+            mov32i(5, 0x8000_0001),
+            mov32i(11, 0x3f80_0000),
+            EXIT,
+            SELF_BRANCH,
+        ];
+        let mut outputs = [OutputType::Float; 8];
+        outputs[0] = OutputType::Uint;
+        outputs[1] = OutputType::Sint;
+        let opts = Options { descriptor_set: 1, outputs, ..Options::default() };
+        let s = translate(Stage::Fragment, &fragment_program(targets, &code), &opts).unwrap();
+        let spv = SpirvOutputs::parse(&s.spirv);
+        assert_eq!(spv.scalar(0), OutputScalar::Uint);
+        assert_eq!(spv.scalar(1), OutputScalar::Sint);
+        assert_eq!(spv.scalar(2), OutputScalar::Float);
+
+        for (op, ty, _) in spv.components(0) {
+            assert_eq!(op, OP_LOAD);
+            assert_eq!(ty, OutputScalar::Uint);
+        }
+        let rt1 = spv.components(1);
+        assert_eq!(rt1[1].0, OP_BITCAST);
+        assert_eq!(rt1[1].1, OutputScalar::Sint);
+        for component in [0, 2, 3] {
+            assert_eq!(rt1[component].0, OP_CONSTANT);
+            assert_eq!(spv.constants[&rt1[component].2], (OutputScalar::Sint, 0));
+        }
+        let rt2 = spv.components(2);
+        assert_eq!(rt2[3].0, OP_BITCAST);
+        assert_eq!(rt2[3].1, OutputScalar::Float);
+        for component in [0, 1, 2] {
+            assert_eq!(rt2[component].0, OP_CONSTANT);
+            assert_eq!(spv.constants[&rt2[component].2], (OutputScalar::Float, 0));
+        }
+        spv.assert_no_numeric_conversion();
+        validate(&s.spirv);
+
+        let default = translate(Stage::Fragment, &fragment_program(targets, &code), &Options::default()).unwrap();
+        assert_ne!(spv_hash(&default.spirv), spv_hash(&s.spirv));
+        validate(&default.spirv);
     }
 
     #[test]

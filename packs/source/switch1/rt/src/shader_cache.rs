@@ -30,6 +30,7 @@ pub struct Program {
 /// A program read from guest memory before, with the options it was translated with.
 #[cfg(not(feature = "host"))]
 struct Known {
+    stage: Stage,
     opts: Options,
     code: Vec<u8>,
     program: usize,
@@ -87,7 +88,7 @@ impl Cache {
     /// The program at `va` translated for `stage` with `opts`, from guest memory or as it was.
     #[cfg(not(feature = "host"))]
     pub fn program(&mut self, stage: Stage, va: u64, opts: &Options) -> &Program {
-        if let Some(i) = self.unchanged(va, opts) {
+        if let Some(i) = self.unchanged(stage, va, opts) {
             return &self.programs[i];
         }
         let code = crate::gpu::read_program(va);
@@ -105,7 +106,7 @@ impl Cache {
         };
         let program = self.programs.len();
         self.programs.push(Program { shader: translated, hash, binary });
-        self.known.entry(va).or_default().push(Known { opts: opts.clone(), code, program });
+        self.known.entry(va).or_default().push(Known { stage, opts: opts.clone(), code, program });
         &self.programs[program]
     }
 
@@ -193,6 +194,8 @@ impl Cache {
         if policy == FallbackPolicy::RuntimeCompile {
             fatal("runtime SPIR-V compilation is unavailable on this target".to_string());
         }
+        // The hash covers the translated output types, so each typed variant gets its own miss
+        // file and compiled binary.
         let path = self.dir().join("miss").join(format!("{hash:016x}.{name}.spv"));
         let bytes = shaders::words_to_bytes(spirv);
         match write_creating(&path, &bytes) {
@@ -207,10 +210,10 @@ impl Cache {
 
     /// A program read at `va` before whose code is still there.
     #[cfg(not(feature = "host"))]
-    fn unchanged(&self, va: u64, opts: &Options) -> Option<usize> {
+    fn unchanged(&self, stage: Stage, va: u64, opts: &Options) -> Option<usize> {
         self.known.get(&va)?.iter().find_map(|k| {
             let len = k.code.len() as u64;
-            if k.opts != *opts || crate::gpu::mapped(va, len) != len {
+            if k.stage != stage || k.opts != *opts || crate::gpu::mapped(va, len) != len {
                 return None;
             }
             // SAFETY: mapped guest memory.

@@ -224,12 +224,10 @@ AnyPS5's `TechnicalDebt.md`.
 - Shader translation is tested on hand-made programs and by `spirv-val` on dumped ones; no
   test runs a translated program against the hardware's results
   ([translate.rs](../../packs/source/switch1/gpu/src/shader/translate.rs)). [test-gap]
-- Build-time shader extraction covers `BNSH`, `BAHS`, and `GLSLC` containers inside `ExeFS`
-  segments and `RomFS` (`Yaz0`, `SARC`, and `zstd` when external `zstd` is on `PATH`; titles
-  without `zstd` or using other archives like `UnityFS` or third-party `.pak` formats extract no
-  shaders there), emits both depth-range variants for vertex shaders but only default
-  float vertex-attribute types, and skips unsupported shaders cleanly; misses fall back to runtime
-  handling (`THESEUS_SHADER_FALLBACK`: desktop Vulkan `compile` or PS4 `miss/` capture)
+- Build-time shader extraction covers `BNSH`, `BAHS` and `GLSLC` in `ExeFS` segments and `RomFS`
+  (`Yaz0`, `SARC`, external `zstd`; no other archives), emits both depth variants for vertex
+  shaders and default float types for vertex attributes and fragment outputs (typed fragment
+  variants use runtime fallback), and skips unsupported shaders
   ([extract.rs](../../packs/source/switch1/gpu/src/extract.rs),
   [shader_cache.rs](../../packs/source/switch1/rt/src/shader_cache.rs)). [correctness] [builder]
 - Render targets: a target's host image starts from guest memory and is not told of writes to that

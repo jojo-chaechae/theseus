@@ -153,6 +153,24 @@ impl Draw<'_> {
         let depth_minus_one_to_one = self.regs[0x35f] == 0;
         shader::Options { descriptor_set: set, attribs: self.attribs(), depth_minus_one_to_one, ..Default::default() }
     }
+
+    /// The fragment program's options, with each attached render target's numeric kind and its
+    /// constant buffers and textures in `set`. Missing attachments default to float.
+    pub fn fragment_options(&self, set: u32) -> shader::Options {
+        let mut outputs = [shader::OutputType::Float; 8];
+        for (rt, color) in self.colors.iter().enumerate().take(outputs.len()) {
+            if let Some(surface) = color {
+                let (_, _, kind) = color_format(surface.format)
+                    .unwrap_or_else(|| fatal(format!("color format {:#x} is not implemented", surface.format)));
+                outputs[rt] = match kind {
+                    Kind::Float => shader::OutputType::Float,
+                    Kind::Sint => shader::OutputType::Sint,
+                    Kind::Uint => shader::OutputType::Uint,
+                };
+            }
+        }
+        shader::Options { descriptor_set: set, outputs, ..Default::default() }
+    }
 }
 
 /// A compute launch as the compute engine's registers and the launch descriptor describe it.

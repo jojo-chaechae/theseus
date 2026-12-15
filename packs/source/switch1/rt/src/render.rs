@@ -376,6 +376,7 @@ impl Bindings {
 
 /// A translated program and what it was made from.
 struct Compiled {
+    stage: Stage,
     template: Option<vk::DescriptorUpdateTemplate>,
     opts: Options,
     code: Vec<u8>,
@@ -651,7 +652,8 @@ pub struct Renderer {
     programs: HashMap<u64, Vec<usize>>,
     /// Compiled or AOT-cached shader store and miss fallback policy.
     binaries: crate::shader_cache::Cache,
-    bad_programs: HashSet<u64>,
+    /// Programs that failed to translate, by address, stage and options.
+    bad_programs: HashMap<u64, Vec<(Stage, Options)>>,
     uploads: Uploads,
     /// Guest memory read in place.
     imports: crate::host::Imports,
@@ -2251,7 +2253,7 @@ impl Renderer {
     /// With THESEUS_SKIP_BAD_SHADERS set (a debugging aid), a program that does not translate is
     /// reported once and `None` is returned: the draw is skipped.
     fn shader(&mut self, stage: Stage, va: u64, opts: &Options) -> Option<usize> {
-        if self.bad_programs.contains(&va) {
+        if self.bad_programs.get(&va).is_some_and(|bad| bad.iter().any(|(s, o)| *s == stage && *o == *opts)) {
             return None;
         }
         // A known program whose code still is in guest memory, up to its end marker, needs no
@@ -2261,7 +2263,7 @@ impl Renderer {
         if let Some(known) = self.programs.get(&va) {
             for &i in known {
                 let sh = &self.shaders[i];
-                if sh.opts != *opts {
+                if sh.stage != stage || sh.opts != *opts {
                     continue;
                 }
                 if sh.checked == self.code_stamp {
@@ -2293,7 +2295,10 @@ impl Renderer {
         };
         perf::since(&perf::SHADER_NS, t0);
         let known = self.programs.entry(va).or_default();
-        if let Some(&i) = known.iter().find(|&&i| self.shaders[i].opts == *opts && self.shaders[i].code == code) {
+        if let Some(&i) = known
+            .iter()
+            .find(|&&i| self.shaders[i].stage == stage && self.shaders[i].opts == *opts && self.shaders[i].code == code)
+        {
             return (self.shaders[i].module != vk::ShaderModule::null()).then_some(i);
         }
         let shader = match shader::translate(stage, &code, opts) {
@@ -2304,7 +2309,7 @@ impl Renderer {
                     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("bad-{va:x}.bin")), &code);
                 }
                 eprintln!("theseus: switch1: gpu: skipped the {stage:?} program at {va:#x}: {e}");
-                self.bad_programs.insert(va);
+                self.bad_programs.entry(va).or_default().push((stage, opts.clone()));
                 return None;
             }
             Err(e) => {
@@ -2329,6 +2334,7 @@ impl Renderer {
             // subsequent draws still check for changed code but skip retranslation.
             known.push(self.shaders.len());
             self.shaders.push(Compiled {
+                stage,
                 template: None,
                 opts: opts.clone(),
                 code,
@@ -2345,7 +2351,7 @@ impl Renderer {
         );
         known.push(self.shaders.len());
         let template = Bindings::template(&self.gpu, self.pipelines.set_layout, &shader);
-        self.shaders.push(Compiled { template, opts: opts.clone(), code, module, shader, checked: 0 });
+        self.shaders.push(Compiled { stage, template, opts: opts.clone(), code, module, shader, checked: 0 });
         Some(self.shaders.len() - 1)
     }
 
@@ -3566,9 +3572,9 @@ impl Renderer {
 
         // Programs.
         let vo = d.vertex_options(0);
+        let fo = d.fragment_options(1);
         let (attribs, minus_one) = (vo.attribs, vo.depth_minus_one_to_one);
         let vi = self.shader(Stage::Vertex, d.vertex, &vo);
-        let fo = Options { descriptor_set: 1, ..Default::default() };
         let fi = d.fragment.map(|va| self.shader(Stage::Fragment, va, &fo));
         let (Some(vi), true) = (vi, fi != Some(None)) else {
             return;

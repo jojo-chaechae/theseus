@@ -12,7 +12,7 @@ pub mod render {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use switch1_gpu::blit::{self, Area};
-    use switch1_gpu::shader::{Options, Stage};
+    use switch1_gpu::shader::Stage;
 
     #[derive(Default)]
     pub struct Renderer {
@@ -116,7 +116,7 @@ pub mod render {
         pub fn draw(&mut self, d: &Draw) {
             self.shaders.program(Stage::Vertex, d.vertex, &d.vertex_options(0));
             if let Some(va) = d.fragment {
-                self.shaders.program(Stage::Fragment, va, &Options { descriptor_set: 1, ..Default::default() });
+                self.shaders.program(Stage::Fragment, va, &d.fragment_options(1));
             }
             skipped("a draw")
         }

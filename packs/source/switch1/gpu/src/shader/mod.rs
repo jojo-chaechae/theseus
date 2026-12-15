@@ -63,6 +63,15 @@ pub enum AttribType {
     Uint,
 }
 
+/// How a fragment output reaches its render target: the numeric type of its format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OutputType {
+    #[default]
+    Float,
+    Sint,
+    Uint,
+}
+
 /// What the translation depends on beyond the program.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Options {
@@ -70,6 +79,8 @@ pub struct Options {
     pub descriptor_set: u32,
     /// Vertex attributes' types (vertex programs).
     pub attribs: [AttribType; 32],
+    /// Render targets' types, by fragment output (fragment programs).
+    pub outputs: [OutputType; 8],
     /// The depth range is -1..1 (the console's OpenGL mode): positions are moved to 0..1.
     pub depth_minus_one_to_one: bool,
     /// Compute programs: the workgroup's size in invocations, and its shared memory in bytes.

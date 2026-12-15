@@ -737,6 +737,36 @@ mod tests {
     }
 
     #[test]
+    fn extract_fragment_emits_only_default_float_variant() {
+        const EXIT: u64 = 0xe300_0000_0007_000f;
+        let mut ps = minimal_gfx_code(5 << 10, &[0, EXIT, SELF_BRANCH[0]]);
+        // Enable all eight render targets: extraction still translates one default-float variant.
+        ps[0x30 + 0x48..0x30 + 0x4c].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        let ctl = minimal_ctl(ps.len());
+
+        let mut glslc = vec![0u8; 0x80 + ctl.len() + ps.len()];
+        glslc[0..4].copy_from_slice(&GLSLC_MAGIC);
+        let total = glslc.len() as u32;
+        glslc[0x44..0x48].copy_from_slice(&total.to_le_bytes());
+        glslc[0x80..0x80 + ctl.len()].copy_from_slice(&ctl);
+        glslc[0x80 + ctl.len()..].copy_from_slice(&ps);
+
+        let mut collector = Collector::new();
+        collector.scan_blob("frag", &glslc);
+        let progs = collector.translate_all();
+        assert_eq!(progs.len(), 1);
+        assert_eq!(progs[0].stage, CoreStage::Fragment);
+        assert_eq!(progs[0].variant, 0);
+
+        let normalized = &ps[0x30..];
+        let expected =
+            shader::translate(Stage::Fragment, normalized, &Options { descriptor_set: 1, ..Default::default() })
+                .unwrap();
+        assert_eq!(progs[0].spirv, expected.spirv);
+        assert_eq!(progs[0].spv_hash, spv_hash(&expected.spirv));
+    }
+
+    #[test]
     fn extract_bnsh_compute_workgroup_and_shared() {
         const EXIT: u64 = 0xe300_0000_0007_000f;
         let mut cs = vec![0u8; 0x30];

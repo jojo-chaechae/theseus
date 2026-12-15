@@ -239,6 +239,13 @@ renderer does, with descriptor set 0 for vertices and 1 for fragments. It names 
 `/data/theseus/<name>/shaders/<mode>/<hash>.<stage>.sb`, where the mode is `base`, or `neo`
 on a PS4 Pro in its Pro mode (`sceKernelIsNeoMode`). Without that binary it writes the
 SPIR-V to `shaders/miss/<hash>.<stage>.spv`, once per hash. The linked renderer skips draws missing a binary until the next launch.
+Fragment programs take each attached render target's numeric type from the draw's color formats:
+`vec4` for float, unorm and snorm targets, `uvec4` for unsigned integer formats and `ivec4` for
+signed ones, so mixed MRTs declare each output with its own type and integer outputs keep the
+register's raw bits. Each typed variant hashes its SPIR-V separately and gets its own binary and
+miss file. Build-time extraction emits only the default-float variant; a draw with another
+attachment type records its typed variant in `miss/` for the PC to compile, instead of expanding
+the AOT store combinatorially.
 On the console, `create_dir_all` on a folder that exists fails (EEXIST), so the file is
 written first and the folder made only when it is missing. In 150 s the installed reference
 game used 32 vertex and fragment programs; all compiled for both modes.
