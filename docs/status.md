@@ -128,7 +128,8 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   discovery roots. `--interp-only` builds a program that interprets everything.
 - Code generation: guest registers and flags in allocas promoted to SSA by LLVM, synced with the
   context at entry, calls, SVCs and exits; guest address = host address; a sorted function table
-  for indirect calls (`rt_lookup`). Calls and returns follow the source ABI's sync policy (AAPCS64:
+  for indirect calls behind a per-thread direct-mapped cache (`rt_lookup`) whose index folds higher
+  address bits. Calls and returns follow the source ABI's sync policy (AAPCS64:
   callee-saved registers kept in SSA across calls, flags dead at calls and returns), which makes
   the lifted test programs 10-30% smaller; `--full-sync` turns it off. A return records its target
   in the context's `pc`; a call that comes back anywhere else leaves its function untouched, up to

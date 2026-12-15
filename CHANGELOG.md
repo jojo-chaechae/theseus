@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- Runtime: fold higher guest address bits into each thread's `rt_lookup` direct-mapped cache index,
+  so functions at the same offset in nearby 16 KiB blocks no longer collapse into one cache slot.
+
 - PS4 performance (`vulkan-ps4`, `crates/vulkan`, `switch1/rt`): present rendered GPU color targets
   directly through the display swapchain (GPU blit plus asynchronous VideoOut flip worker) instead
   of CPU readback and software scaling; deduplicate adjacent full GPU barriers; write descriptor-set

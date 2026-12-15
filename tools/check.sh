@@ -24,6 +24,14 @@ cargo clippy --release --quiet -p theseus-switch1-rt --no-default-features --fea
 step "unit tests"
 cargo test --release --quiet
 
+step "Indirect call lookup"
+mkdir -p target/runtime-tests
+clang -O2 -ffunction-sections -fdata-sections -Iruntime/include -DTHESEUS_PAL_POSIX -Dmain=theseus_runtime_main \
+    -c runtime/rt.c -o target/runtime-tests/rt.o
+clang -O2 -ffunction-sections -fdata-sections -Iruntime/include -DTHESEUS_PAL_POSIX -pthread \
+    runtime/tests/test_lookup.c runtime/pal/posix.c target/runtime-tests/rt.o -Wl,--gc-sections -o target/runtime-tests/lookup
+target/runtime-tests/lookup
+
 step "Video frame queue"
 mkdir -p target/ps4-tools
 clang -O2 -ffunction-sections -fdata-sections -Iruntime/include tools/test_video_queue.c -Wl,--gc-sections -o target/ps4-tools/test-video-queue

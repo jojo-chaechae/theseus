@@ -80,11 +80,22 @@ void rt_once(int *state, void (*f)(void)) {
 // Indirect calls (virtual calls, returns through function pointers) land here
 // constantly; a binary search over every lifted function costs a dozen cache
 // misses, so each thread keeps a direct-mapped cache in front of it.
-#define LOOKUP_CACHE 4096
+#define LOOKUP_CACHE_BITS 12
+#define LOOKUP_CACHE (1u << LOOKUP_CACHE_BITS)
 typedef struct {
     uint64_t addr;
     ThGuestFn fn;
 } LookupSlot;
+
+static inline size_t lookup_index(uint64_t addr) {
+    // Fold each 16 KiB block's bits into the index. Indexing on only the low bits made functions
+    // at the same offset in nearby blocks alias in the direct-mapped cache.
+    uint64_t h = addr >> 2;
+    h ^= h >> LOOKUP_CACHE_BITS;
+    h ^= h >> (2 * LOOKUP_CACHE_BITS);
+    h ^= h >> (4 * LOOKUP_CACHE_BITS);
+    return (size_t)(h & (LOOKUP_CACHE - 1));
+}
 
 typedef struct ThThread ThThread;
 
@@ -163,7 +174,7 @@ ThGuestFn rt_lookup(ThCtx *c, uint64_t addr) {
         memset(l->cache, 0, sizeof l->cache);
         l->gen = gen;
     }
-    LookupSlot *slot = &l->cache[(addr >> 2) & (LOOKUP_CACHE - 1)];
+    LookupSlot *slot = &l->cache[lookup_index(addr)];
     if (slot->addr == addr && slot->fn) return slot->fn;
     ThGuestFn fn = atomic_load_explicit(&replaced_count, memory_order_relaxed) ? replacement(addr) : NULL;
     if (!fn) fn = rt_lookup_guest(c, addr);
