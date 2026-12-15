@@ -179,7 +179,8 @@ the front end on real code.
 `ps4` the `switch1` runtime builds and the reference game reaches its first frame headless in an
 ELF-loader payload, where it runs out of memory; it needs an installed application's budget
 (4.4 GiB of direct memory, measured). `--target ps4-pkg` builds one and `tools/ps4-pkg.py`
-installs it with the runtime data. Installed Switch builds place guest code at 1 GiB to
+installs it with the runtime data; `--first-install` installs a title that is not installed yet
+without ending or uninstalling anything first. Installed Switch builds place guest code at 1 GiB to
 leave room for the executable and accept discovery roots from both layouts.
 The installed reference game reached frame 5,400 in a
 100-second headless run on the console. The counter tracks guest submissions.

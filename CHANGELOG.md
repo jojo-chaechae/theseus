@@ -4,6 +4,11 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- PS4 package runner (`tools/ps4-pkg.py`): add `--first-install` for a title that is not installed
+  yet, so the install skips the kill and uninstall and a failed install leaves a running
+  application alone; the option conflicts with `--no-install`. Host-only mock tests cover the
+  default and first-install paths.
+
 - Runtime: fold higher guest address bits into each thread's `rt_lookup` direct-mapped cache index,
   so functions at the same offset in nearby 16 KiB blocks no longer collapse into one cache slot.
 

@@ -56,6 +56,7 @@ target/ps4-tools/test-pcm
 step "PS4 runner tests"
 python3 -B tools/test_ps4_data.py
 python3 -B tools/test_ps4_shaders.py
+python3 -B tools/test_ps4_pkg.py
 
 step "NVN adapter tests"
 packs/source/switch1/tests/nvn.sh

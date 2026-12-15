@@ -58,6 +58,10 @@ payload), installs through the installer service (`installer_port`, nexHEN's), o
 `psgm:play?id=<title>` with ctl, then connects to the application's log port (9026) and prints
 what it writes.
 
+For a title that is not installed yet, `--first-install` skips the kill and uninstall and
+installs directly. If that install fails, no kill has been sent, so an application that was
+running is left alone. The option cannot be combined with `--no-install`.
+
 After the run it moves the program's miss log (`/data/theseus/<name>.pkg.misses`) into
 `<work>/roots.txt` and says how many functions were new. Build again with
 `--roots <work>/roots.txt`. Code the build did not lift runs in the interpreter, and on the

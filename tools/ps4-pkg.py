@@ -7,7 +7,9 @@ steps, each of which stops the run when it fails:
 1. The package goes over FTP to <work_dir>/ on the console. For <name>.pkg the runtime data
    goes to /data/theseus/<name>/ as for a payload called <name>.
 2. tools/ps4/ctl.c, run through the ELF loader, ends the running application and uninstalls the
-   title: the installer refuses a package whose title is installed.
+   title: the installer refuses a package whose title is installed. --first-install omits this
+   step for a title that is not installed yet; a failed install then leaves a running
+   application alone.
 3. The installer service (installer_port) installs the package and is polled until it is done.
 4. ctl asks the shell to open psgm:play?id=<title>, which starts it as the foreground user.
 5. The application's output comes from its log port (LOG_PORT): it listens there, and this
@@ -21,7 +23,7 @@ steps, each of which stops the run when it fails:
 
 The title ID is read from the package's content ID.
 
-usage: tools/ps4-pkg.py <pkg> [--work DIR] [--shaders DIR] [--shots DIR] [--timeout SECONDS] [--no-upload] [--no-install]
+usage: tools/ps4-pkg.py <pkg> [--work DIR] [--shaders DIR] [--shots DIR] [--timeout SECONDS] [--no-upload] [--no-install] [--first-install]
 """
 
 import argparse
@@ -332,7 +334,11 @@ def main():
     ap.add_argument("--timeout", type=float, default=0, help="stop reading after this many seconds (0: never)")
     ap.add_argument("--no-upload", action="store_true", help="install the package already on the console")
     ap.add_argument("--no-install", action="store_true", help="start the installed title again")
+    ap.add_argument("--first-install", action="store_true",
+                    help="install a title that is not installed yet without uninstalling it first")
     a = ap.parse_args()
+    if a.first_install and a.no_install:
+        ap.error("--first-install cannot be combined with --no-install")
     if a.pkg.suffix != ".pkg" or a.pkg.stem in (".", ".."):
         die("expected <name>.pkg")
     cfg = config()
@@ -348,15 +354,16 @@ def main():
     prepare_shots(ps4, a.pkg.stem, a.shots is not None)
     prepare_perf(ps4, a.pkg.stem, a.perf)
     prepare_input(ps4, a.pkg.stem, a.input)
-    if not a.no_install:
+    if a.no_install:
+        ctl(ps4, elf, "kill", f"uri psgm:play?id={tid}")
+    else:
         if not a.no_upload:
             upload_data(ps4, work, a.pkg.stem)
             upload(ps4, a.pkg)
-        ctl(ps4, elf, "kill", f"uninstall {tid}")
+        if not a.first_install:
+            ctl(ps4, elf, "kill", f"uninstall {tid}")
         install(ps4, cfg["installer_port"], f"{ps4.work_dir}/{a.pkg.name}")
         ctl(ps4, elf, f"uri psgm:play?id={tid}")
-    else:
-        ctl(ps4, elf, "kill", f"uri psgm:play?id={tid}")
     code = output(ps4, LOG_PORT, a.timeout)
     if a.shots is not None:
         fetch_shots(ps4, a.pkg.stem, a.shots)
