@@ -104,7 +104,10 @@ binder parcels; a 60 Hz thread takes queued buffers, hands the one it puts on sc
 display (`rt/`, Rust: a window through SDL3, Vulkan) and signals vsync. Creating `pacing.enabled`
 beside the title data makes `vi` log a per-120-display-tick `[vi pacing]` aggregate of display
 tick spacing and late/missed deadlines, actual `QueueBuffer` intervals, queue depth and
-queue-to-dequeue delay before GPU wait and presentation. Logging is off by default. `hid` keeps the input
+queue-to-dequeue delay before GPU wait and presentation, the observed
+`nvnWindowGetPresentInterval`/`nvnWindowSetPresentInterval` values, and main-thread
+`WaitForAddress` blocked duration/count with wakeups near a display tick. Logging is off by
+default. `hid` keeps the input
 shared memory with one Pro Controller, driven by a gamepad or the window's keyboard. `audren:u` answers update requests and renders voices (PCM16, float, mono ADPCM) through the
 mix graph on a thread paced by the sink's queue; `audout:u` plays appended PCM buffers. Both feed
 an SDL3 audio stream (`sink.c`); with `THESEUS_HEADLESS` or no device the sink only keeps time.

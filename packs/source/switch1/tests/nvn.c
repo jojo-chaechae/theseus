@@ -64,6 +64,8 @@ static void get_proc_guest(ThCtx *c) {
     c->x[1] = 0;
 }
 
+static void present_interval_guest(ThCtx *c) { c->x[0] = 2; }
+
 ThGuestFn rt_lookup_guest(ThCtx *c, uint64_t addr) {
     (void)c;
     if (addr == 4) return bootstrap_guest;
@@ -171,5 +173,18 @@ int main(void) {
     invoke("nvnQueueFinalize", 1, 0, 0, guest);
     invoke("nvnQueueFinalize", 2, 0, 0, guest);
     invoke("nvnSyncFinalize", 3, 0, 0, guest);
+    vi_pacing_enable(1);
+    ViPacingEvents drain;
+    vi_pacing_take(&drain);
+    ThCtx interval = {.x = {4, 2}};
+    nvn_ops_adapter("nvnWindowSetPresentInterval")(&interval, guest);
+    ThCtx current = {.x = {4}};
+    nvn_ops_adapter("nvnWindowGetPresentInterval")(&current, present_interval_guest);
+    ViPacingEvents events;
+    vi_pacing_take(&events);
+    assert(current.x[0] == 2);
+    assert(events.set_count == 1 && events.set_interval[2] == 1 && events.last_set == 2);
+    assert(events.get_count == 1 && events.get_interval[2] == 1 && events.last_interval == 2);
+    vi_pacing_enable(0);
     invoke("nvnWindowFinalize", 4, 0, 0, guest);
 }

@@ -2,6 +2,7 @@
 // Reserve serials at entry and deliver the completed prefix of each queue in order.
 #include "nvn_commands.h"
 #include "theseus/pal.h"
+#include "vi_pacing.h"
 
 #include <inttypes.h>
 #include <pthread.h>
@@ -351,6 +352,8 @@ static void builder(ThCtx *c, ThGuestFn original) {
             o->last[M_##method] = (Sample){a, b, c->x[0]}; \
         } \
         pthread_mutex_unlock(&lock); \
+        if (M_##method == M_WindowGetPresentInterval) vi_pacing_note_interval_get((int32_t)c->x[0]); \
+        if (M_##method == M_WindowSetPresentInterval) vi_pacing_note_interval_set((int32_t)a); \
     }
 OBSERVATIONS(OBSERVE)
 

@@ -57,8 +57,12 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
 - `switch1` vi frame pacing diagnostics: when `pacing.enabled` exists beside the title data, the
   display thread logs one `[vi pacing]` aggregate per 120 display ticks: display tick spacing and
   late/missed deadlines, actual guest `QueueBuffer` intervals (1/2/3+ tick bins with average and
-  maximum), queue depth and queue-to-dequeue delay. Timing is unchanged without the marker
-  ([srv_vi.c](../packs/source/switch1/runtime/srv_vi.c)).
+  maximum), queue depth, queue-to-dequeue delay, the guest's
+  `nvnWindowGetPresentInterval`/`nvnWindowSetPresentInterval` values (0/1/2/3+ bins and the last
+  actual value), and main-thread `WaitForAddress` blocked duration and count (1/2/3+ tick bins
+  with average and maximum) plus wakeups within 1/8 tick of a display tick. Timing and results are
+  unchanged without the marker ([srv_vi.c](../packs/source/switch1/runtime/srv_vi.c),
+  [vi_pacing.c](../packs/source/switch1/runtime/vi_pacing.c)).
 - `switch1` intercepts NVN bootstrap and device procedure lookup. A registered host wrapper
   gets the guest registers and the original function. `THESEUS_TRACE_NVN=1` times calls through
   the returned addresses, including unregistered functions.

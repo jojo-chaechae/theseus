@@ -3,6 +3,7 @@
 // reference emulators implement them (KConditionVariable, KAddressArbiter).
 #define _GNU_SOURCE // clock and condition variable clocks
 #include "horizon.h"
+#include "vi_pacing.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -293,12 +294,16 @@ void svc_wait_for_address(ThCtx *c) {
                                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
     int wait = type == 2 ? cur == value : cur < value;
     uint32_t rc = !wait ? RC_INVALID_STATE : timeout == 0 ? RC_TIMED_OUT : 0xffffffff;
+    uint64_t wt0 = 0, wt1 = 0;
     if (rc == 0xffffffff) {
         me->wait_kind = W_ARBITER;
         me->addr = addr;
+        if (vi_pacing_active() && me == &main_thread) wt0 = pal_now_ns();
         rc = block(me, timeout);
+        if (wt0) wt1 = pal_now_ns();
     }
     pthread_mutex_unlock(&klock);
+    if (wt0) vi_pacing_note_wait(wt1 - wt0, wt1);
     c->x[0] = rc;
 }
 

@@ -9,8 +9,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 - `switch1` vi frame pacing diagnostics: create `pacing.enabled` beside the title data to log one
   aggregate per 120 display ticks with display tick spacing and late/missed deadlines, actual guest
-  `QueueBuffer` intervals, queue depth and queue-to-dequeue delay. Off by default; timing is unchanged
-  without the marker (`srv_vi.c`).
+  `QueueBuffer` intervals, queue depth, queue-to-dequeue delay, observed
+  `nvnWindowGetPresentInterval`/`nvnWindowSetPresentInterval` values, and main-thread
+  `WaitForAddress` blocked duration/count and near-tick wakeups. Off by default; timing is unchanged
+  without the marker (`srv_vi.c`, `vi_pacing.c`, `nvn_ops.c`, `kernel.c`).
 
 - PS4 performance (`vulkan-ps4`, `crates/vulkan`, `switch1/rt`): present rendered GPU color targets
   directly through the display swapchain (GPU blit plus asynchronous VideoOut flip worker) instead

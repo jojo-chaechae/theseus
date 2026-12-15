@@ -11,6 +11,7 @@
 // display ticks: display tick spacing and late/missed deadlines, actual QueueBuffer intervals,
 // queue depth and queue-to-dequeue delay. Without the marker, timing is untouched.
 #include "horizon.h"
+#include "vi_pacing.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +43,7 @@ typedef struct {
     uint64_t producer_ns_sum, producer_ns_max;
     uint64_t depth_n, depth_sum, depth_max; // queued buffers when a frame is taken, including it
     uint64_t show_n, show_ns_sum, show_ns_max; // QueueBuffer to display-tick delay
+    ViPacingEvents events; // WaitForAddress and NVN present-interval observations
 } ViPacingWindow;
 
 typedef struct {
@@ -100,20 +102,17 @@ static void vi_pacing_ms(char *out, size_t size, uint64_t ns) {
     snprintf(out, size, "%llu.%02llu", (unsigned long long)(hundredths / 100), (unsigned long long)(hundredths % 100));
 }
 
-static uint64_t vi_pacing_avg(uint64_t sum, uint64_t n) { return n ? (sum + n / 2) / n : 0; }
-
-// Round an interval to nominal display ticks, clamped to the 1, 2, 3+ bins.
-static int vi_pacing_bin(uint64_t ns, uint64_t tick_ns) {
-    if (!tick_ns) return 2;
-    uint64_t whole = ns / tick_ns, rem = ns % tick_ns;
-    uint64_t ticks = whole + (rem >= (tick_ns + 1) / 2);
-    return ticks <= 1 ? 0 : ticks == 2 ? 1 : 2;
+static void vi_pacing_last(char *out, size_t size, int32_t value) {
+    if (value < 0) snprintf(out, size, "-");
+    else snprintf(out, size, "%d", (int)value);
 }
+
+static uint64_t vi_pacing_avg(uint64_t sum, uint64_t n) { return n ? (sum + n / 2) / n : 0; }
 
 static void vi_pacing_queued(ViPacing *p, uint64_t gap_ns, int have_gap) {
     p->win.queued++;
     if (!have_gap) return;
-    p->win.producer_gap[vi_pacing_bin(gap_ns, p->tick_ns)]++;
+    p->win.producer_gap[vi_pacing_tick_bin(gap_ns, p->tick_ns)]++;
     p->win.producer_gaps++;
     p->win.producer_ns_sum += gap_ns;
     if (gap_ns > p->win.producer_ns_max) p->win.producer_ns_max = gap_ns;
@@ -123,7 +122,7 @@ static void vi_pacing_tick(ViPacing *p, uint64_t now_ns, uint64_t deadline_ns) {
     ViPacingWindow *w = &p->win;
     w->frames++;
     if (p->last_tick_ns && now_ns >= p->last_tick_ns) {
-        w->tick_gap[vi_pacing_bin(now_ns - p->last_tick_ns, p->tick_ns)]++;
+        w->tick_gap[vi_pacing_tick_bin(now_ns - p->last_tick_ns, p->tick_ns)]++;
         w->tick_gaps++;
     }
     p->last_tick_ns = now_ns;
@@ -155,29 +154,44 @@ static int vi_pacing_due(const ViPacing *p) { return p->win.frames >= VI_PACING_
 
 static void vi_pacing_flush(ViPacing *p, ViPacingWindow *out) {
     *out = p->win;
+    vi_pacing_take(&out->events);
     memset(&p->win, 0, sizeof p->win);
 }
 
 static void vi_pacing_format(const ViPacingWindow *w, char *out, size_t size) {
-    char producer_avg[24], producer_max[24], late_max[24], show_avg[24], show_max[24];
+    char producer_avg[24], producer_max[24], late_max[24], show_avg[24], show_max[24], wait_avg[24], wait_max[24];
+    char last_get[16], last_set[16];
     vi_pacing_ms(producer_avg, sizeof producer_avg, vi_pacing_avg(w->producer_ns_sum, w->producer_gaps));
     vi_pacing_ms(producer_max, sizeof producer_max, w->producer_ns_max);
     vi_pacing_ms(late_max, sizeof late_max, w->late_ns_max);
     vi_pacing_ms(show_avg, sizeof show_avg, vi_pacing_avg(w->show_ns_sum, w->show_n));
     vi_pacing_ms(show_max, sizeof show_max, w->show_ns_max);
+    vi_pacing_ms(wait_avg, sizeof wait_avg, vi_pacing_avg(w->events.wait_ns_sum, w->events.wait_count));
+    vi_pacing_ms(wait_max, sizeof wait_max, w->events.wait_ns_max);
+    vi_pacing_last(last_get, sizeof last_get, w->events.last_interval);
+    vi_pacing_last(last_set, sizeof last_set, w->events.last_set);
     uint64_t depth10 = w->depth_n ? (w->depth_sum * 10 + w->depth_n / 2) / w->depth_n : 0;
     snprintf(out, size,
              "[vi pacing] %llu ticks: taken %llu, queued %llu | "
              "tick 1/2/3+ %llu/%llu/%llu, late %llu (max %sms), missed %llu | "
              "producer 1/2/3+ %llu/%llu/%llu, avg %sms max %sms | "
-             "depth avg %llu.%llu max %llu | queue->dequeue avg %sms max %sms",
+             "depth avg %llu.%llu max %llu | queue->dequeue avg %sms max %sms | "
+             "present get 0/1/2/3+ %llu/%llu/%llu/%llu (last %s), set %llu/%llu/%llu/%llu (last %s), changes %llu | "
+             "WaitForAddress n=%llu avg %sms max %sms, 1/2/3+ %llu/%llu/%llu, near tick %llu",
              (unsigned long long)w->frames, (unsigned long long)w->shown, (unsigned long long)w->queued,
              (unsigned long long)w->tick_gap[0], (unsigned long long)w->tick_gap[1],
              (unsigned long long)w->tick_gap[2], (unsigned long long)w->late_ticks, late_max,
              (unsigned long long)w->missed_ticks, (unsigned long long)w->producer_gap[0],
              (unsigned long long)w->producer_gap[1], (unsigned long long)w->producer_gap[2], producer_avg,
              producer_max, (unsigned long long)(depth10 / 10), (unsigned long long)(depth10 % 10),
-             (unsigned long long)w->depth_max, show_avg, show_max);
+             (unsigned long long)w->depth_max, show_avg, show_max,
+             (unsigned long long)w->events.get_interval[0], (unsigned long long)w->events.get_interval[1],
+             (unsigned long long)w->events.get_interval[2], (unsigned long long)w->events.get_interval[3], last_get,
+             (unsigned long long)w->events.set_interval[0], (unsigned long long)w->events.set_interval[1],
+             (unsigned long long)w->events.set_interval[2], (unsigned long long)w->events.set_interval[3], last_set,
+             (unsigned long long)w->events.interval_changes, (unsigned long long)w->events.wait_count, wait_avg,
+             wait_max, (unsigned long long)w->events.wait_ticks[0], (unsigned long long)w->events.wait_ticks[1],
+             (unsigned long long)w->events.wait_ticks[2], (unsigned long long)w->events.wait_near_tick);
 }
 
 static int vi_pacing_enabled(void) {
@@ -250,7 +264,10 @@ static void *display_thread(void *arg) {
         pal_sleep_until_ns(next);
         pthread_mutex_lock(&vi.lock);
         uint64_t tick_now = pacing_on ? pal_now_ns() : 0;
-        if (pacing_on) vi.pacing.tick_ns = tick_len;
+        if (pacing_on) {
+            vi.pacing.tick_ns = tick_len;
+            vi_pacing_publish_tick(tick_now, tick_len);
+        }
         for (int i = 0; i < MAX_LAYERS; i++) {
             Layer *l = &vi.layers[i];
             if (!l->used || !l->nqueue) continue;
@@ -292,7 +309,7 @@ static void *display_thread(void *arg) {
         if (vi.vsync) event_signal(vi.vsync);
         pthread_mutex_unlock(&klock);
         if (pacing_flush) {
-            char line[768];
+            char line[1024];
             vi_pacing_format(&pacing_report, line, sizeof line);
             rt_log("%s\n", line);
         }
@@ -306,6 +323,8 @@ static void vi_start(void) {
         vi.started = 1;
         vi.pacing_on = vi_pacing_enabled();
         vi.pacing.tick_ns = tick_ns();
+        vi_pacing_enable(vi.pacing_on);
+        vi_pacing_set_period(vi.pacing.tick_ns);
         pthread_cond_init(&vi.released, NULL);
         pthread_t t;
         if (pthread_create(&t, NULL, display_thread, NULL) != 0) rt_fatal("switch1: vi: cannot start the display thread");

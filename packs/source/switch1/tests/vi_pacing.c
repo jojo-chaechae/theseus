@@ -61,12 +61,14 @@ static int test_60hz(void) {
     ViPacingWindow report;
     vi_pacing_flush(&p, &report);
     CHECK(!p.win.frames && p.last_tick_ns == t0 + 120 * TICK_60 && p.tick_ns == TICK_60);
-    char line[768];
+    char line[1024];
     vi_pacing_format(&report, line, sizeof line);
     CHECK(!strcmp(line,
                   "[vi pacing] 120 ticks: taken 120, queued 120 | tick 1/2/3+ 120/0/0, late 0 (max 0.00ms), missed 0 | "
                   "producer 1/2/3+ 119/0/0, avg 16.67ms max 16.67ms | depth avg 1.0 max 1 | "
-                  "queue->dequeue avg 16.67ms max 16.67ms"));
+                  "queue->dequeue avg 16.67ms max 16.67ms | "
+                  "present get 0/1/2/3+ 0/0/0/0 (last -), set 0/0/0/0 (last -), changes 0 | "
+                  "WaitForAddress n=0 avg 0.00ms max 0.00ms, 1/2/3+ 0/0/0, near tick 0"));
 
     // The next window keeps the previous timestamps for its first intervals.
     vi_pacing_queued(&p, 2 * TICK_60, 1);
@@ -106,12 +108,14 @@ static int test_30hz(void) {
 
     ViPacingWindow report;
     vi_pacing_flush(&p, &report);
-    char line[768];
+    char line[1024];
     vi_pacing_format(&report, line, sizeof line);
     CHECK(!strcmp(line,
                   "[vi pacing] 120 ticks: taken 60, queued 60 | tick 1/2/3+ 120/0/0, late 0 (max 0.00ms), missed 0 | "
                   "producer 1/2/3+ 0/59/0, avg 33.33ms max 33.33ms | depth avg 1.0 max 1 | "
-                  "queue->dequeue avg 12.50ms max 12.50ms"));
+                  "queue->dequeue avg 12.50ms max 12.50ms | "
+                  "present get 0/1/2/3+ 0/0/0/0 (last -), set 0/0/0/0 (last -), changes 0 | "
+                  "WaitForAddress n=0 avg 0.00ms max 0.00ms, 1/2/3+ 0/0/0, near tick 0"));
     return 0;
 }
 
@@ -128,7 +132,7 @@ static int test_late_deadlines(void) {
     CHECK(p.win.missed_ticks == 1);
     CHECK(p.win.tick_gaps == 3 && p.win.tick_gap[0] == 2 && p.win.tick_gap[1] == 1 && !p.win.tick_gap[2]);
 
-    char line[768];
+    char line[1024];
     vi_pacing_format(&p.win, line, sizeof line);
     CHECK(strstr(line, "late 2 (max 25.00ms), missed 1") != NULL);
 
@@ -172,9 +176,79 @@ static int test_backlog_and_3plus(void) {
     return 0;
 }
 
+static int test_event_helpers(void) {
+    const uint64_t t0 = 1000000000ull;
+    CHECK(vi_pacing_tick_bin(0, TICK_60) == 0);
+    CHECK(vi_pacing_tick_bin(TICK_60, TICK_60) == 0);
+    CHECK(vi_pacing_tick_bin(2 * TICK_60, TICK_60) == 1);
+    CHECK(vi_pacing_tick_bin(3 * TICK_60, TICK_60) == 2);
+    CHECK(vi_pacing_interval_bin(-1) == 0 && vi_pacing_interval_bin(0) == 0);
+    CHECK(vi_pacing_interval_bin(1) == 1 && vi_pacing_interval_bin(2) == 2 && vi_pacing_interval_bin(3) == 3);
+    CHECK(vi_pacing_near_tick(t0, t0, TICK_60));
+    CHECK(vi_pacing_near_tick(t0 + TICK_60 / 8, t0, TICK_60));
+    CHECK(!vi_pacing_near_tick(t0 + TICK_60 / 8 + 1, t0, TICK_60));
+    CHECK(vi_pacing_near_tick(t0 + TICK_60 - TICK_60 / 8, t0, TICK_60));
+    CHECK(!vi_pacing_near_tick(t0 + TICK_60 / 2, t0, TICK_60));
+    CHECK(!vi_pacing_near_tick(t0 - 1, t0, TICK_60));
+    return 0;
+}
+
+static int test_events(void) {
+    vi_pacing_enable(1);
+    ViPacingEvents drain;
+    vi_pacing_note_interval_get(2); // known baseline for the change count
+    vi_pacing_take(&drain);
+    const uint64_t t0 = 1000000000ull;
+    vi_pacing_publish_tick(t0, TICK_60);
+    vi_pacing_note_wait(TICK_60, t0 + TICK_60);
+    vi_pacing_note_wait(2 * TICK_60 + MS, t0 + 4 * TICK_60 + TICK_60 / 2);
+    vi_pacing_note_interval_set(2);
+    vi_pacing_note_interval_get(2);
+    vi_pacing_note_interval_get(2);
+    vi_pacing_note_interval_get(1);
+    ViPacingEvents e;
+    vi_pacing_take(&e);
+    CHECK(e.wait_count == 2 && e.wait_ns_sum == 3 * TICK_60 + MS);
+    CHECK(e.wait_ns_max == 2 * TICK_60 + MS);
+    CHECK(e.wait_ticks[0] == 1 && e.wait_ticks[1] == 1 && e.wait_ticks[2] == 0);
+    CHECK(e.wait_near_tick == 1);
+    CHECK(e.set_count == 1 && e.set_interval[2] == 1 && e.last_set == 2);
+    CHECK(e.get_count == 3 && e.get_interval[2] == 2 && e.get_interval[1] == 1);
+    CHECK(e.last_interval == 1 && e.interval_changes == 1);
+    ViPacingEvents again;
+    vi_pacing_take(&again);
+    CHECK(!again.wait_count && !again.get_count && again.last_interval == 1 && again.last_set == 2);
+    vi_pacing_enable(0);
+    return 0;
+}
+
+static int test_report_events(void) {
+    ViPacingWindow w = {0};
+    w.frames = 120;
+    w.events.wait_count = 2;
+    w.events.wait_ns_sum = 50 * MS;
+    w.events.wait_ns_max = 2 * TICK_60 + MS;
+    w.events.wait_ticks[0] = 1;
+    w.events.wait_ticks[1] = 1;
+    w.events.wait_near_tick = 1;
+    w.events.set_count = 1;
+    w.events.set_interval[2] = 1;
+    w.events.last_set = 2;
+    w.events.get_count = 3;
+    w.events.get_interval[1] = 1;
+    w.events.get_interval[2] = 2;
+    w.events.last_interval = 1;
+    w.events.interval_changes = 1;
+    char line[1024];
+    vi_pacing_format(&w, line, sizeof line);
+    CHECK(strstr(line, "present get 0/1/2/3+ 0/1/2/0 (last 1), set 0/0/1/0 (last 2), changes 1") != NULL);
+    CHECK(strstr(line, "WaitForAddress n=2 avg 25.00ms max 34.33ms, 1/2/3+ 1/1/0, near tick 1") != NULL);
+    return 0;
+}
+
 int main(void) {
     if (test_marker() || test_60hz() || test_30hz() || test_late_deadlines() || test_tick_spacing() ||
-        test_backlog_and_3plus())
+        test_backlog_and_3plus() || test_event_helpers() || test_events() || test_report_events())
         return 1;
     puts("vi pacing tests passed");
     return 0;
