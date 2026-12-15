@@ -26,6 +26,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   application alone; the option conflicts with `--no-install`. Host-only mock tests cover the
   default and first-install paths.
 
+- PS4 package runner (`tools/ps4-pkg.py`): add `--no-kill` to omit the kill command during
+  replacement or relaunch. Replacement still uninstalls, installs and launches; `--no-install`
+  sends only the launch URI. Host-only mock tests check exact control calls and install failure.
+
 - Runtime: fold higher guest address bits into each thread's `rt_lookup` direct-mapped cache index,
   so functions at the same offset in nearby 16 KiB blocks no longer collapse into one cache slot.
 

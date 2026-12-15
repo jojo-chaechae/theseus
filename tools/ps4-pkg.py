@@ -23,7 +23,7 @@ steps, each of which stops the run when it fails:
 
 The title ID is read from the package's content ID.
 
-usage: tools/ps4-pkg.py <pkg> [--work DIR] [--shaders DIR] [--shots DIR] [--timeout SECONDS] [--no-upload] [--no-install] [--first-install]
+usage: tools/ps4-pkg.py <pkg> [--work DIR] [--shaders DIR] [--shots DIR] [--timeout SECONDS] [--no-upload] [--no-install] [--first-install] [--no-kill]
 """
 
 import argparse
@@ -336,6 +336,8 @@ def main():
     ap.add_argument("--no-install", action="store_true", help="start the installed title again")
     ap.add_argument("--first-install", action="store_true",
                     help="install a title that is not installed yet without uninstalling it first")
+    ap.add_argument("--no-kill", action="store_true",
+                    help="do not end a running application before uninstalling or launching")
     a = ap.parse_args()
     if a.first_install and a.no_install:
         ap.error("--first-install cannot be combined with --no-install")
@@ -355,13 +357,15 @@ def main():
     prepare_perf(ps4, a.pkg.stem, a.perf)
     prepare_input(ps4, a.pkg.stem, a.input)
     if a.no_install:
-        ctl(ps4, elf, "kill", f"uri psgm:play?id={tid}")
+        commands = [] if a.no_kill else ["kill"]
+        ctl(ps4, elf, *commands, f"uri psgm:play?id={tid}")
     else:
         if not a.no_upload:
             upload_data(ps4, work, a.pkg.stem)
             upload(ps4, a.pkg)
         if not a.first_install:
-            ctl(ps4, elf, "kill", f"uninstall {tid}")
+            commands = [] if a.no_kill else ["kill"]
+            ctl(ps4, elf, *commands, f"uninstall {tid}")
         install(ps4, cfg["installer_port"], f"{ps4.work_dir}/{a.pkg.name}")
         ctl(ps4, elf, f"uri psgm:play?id={tid}")
     code = output(ps4, LOG_PORT, a.timeout)

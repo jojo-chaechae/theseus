@@ -77,6 +77,32 @@ class MainTest(unittest.TestCase):
         m["install"].assert_called_once_with(self.ps4, 12800, "/data/example.pkg")
         m["ctl"].assert_called_once_with(self.ps4, self.elf, f"uri psgm:play?id={TID}")
 
+    def test_no_kill_uninstalls_then_installs_and_launches(self):
+        with self.run_main("--no-kill") as m:
+            with self.assertRaises(SystemExit) as e:
+                ps4_pkg.main()
+        self.assertEqual(e.exception.code, 0)
+        self.assertEqual(m["ctl"].call_args_list, [
+            call(self.ps4, self.elf, f"uninstall {TID}"),
+            call(self.ps4, self.elf, f"uri psgm:play?id={TID}"),
+        ])
+        self.assertEqual(m["install"].call_count, 1)
+
+    def test_no_kill_no_install_sends_only_uri_launch(self):
+        with self.run_main("--no-install", "--no-kill") as m:
+            with self.assertRaises(SystemExit) as e:
+                ps4_pkg.main()
+        self.assertEqual(e.exception.code, 0)
+        m["ctl"].assert_called_once_with(self.ps4, self.elf, f"uri psgm:play?id={TID}")
+        m["install"].assert_not_called()
+
+    def test_no_kill_install_failure_does_not_launch(self):
+        with self.run_main("--no-kill", install_effect=SystemExit("install failed")) as m:
+            with self.assertRaises(SystemExit):
+                ps4_pkg.main()
+        m["ctl"].assert_called_once_with(self.ps4, self.elf, f"uninstall {TID}")
+        m["install"].assert_called_once()
+
     def test_failed_first_install_sends_no_kill(self):
         with self.run_main("--first-install", install_effect=SystemExit("install failed")) as m:
             with self.assertRaises(SystemExit):

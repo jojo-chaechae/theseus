@@ -62,6 +62,10 @@ For a title that is not installed yet, `--first-install` skips the kill and unin
 installs directly. If that install fails, no kill has been sent, so an application that was
 running is left alone. The option cannot be combined with `--no-install`.
 
+`--no-kill` omits the kill command while retaining the selected action: replacement mode sends
+only `uninstall <title>` before installing and launching, while `--no-install` sends only the
+launch URI. It does not change `--first-install` behavior or the default kill sequence.
+
 After the run it moves the program's miss log (`/data/theseus/<name>.pkg.misses`) into
 `<work>/roots.txt` and says how many functions were new. Build again with
 `--roots <work>/roots.txt`. Code the build did not lift runs in the interpreter, and on the
