@@ -7,6 +7,9 @@
 // submissions queued before it (its rendering is then recorded for the host GPU, ahead of the
 // display's copy); the fence a title queues it with is not waited on. A
 // shown buffer is released as soon as the display has copied it, not at the next frame.
+// When pacing.enabled exists beside the image, the display thread reports one aggregate per 120
+// display ticks: display tick spacing and late/missed deadlines, actual QueueBuffer intervals,
+// queue depth and queue-to-dequeue delay. Without the marker, timing is untouched.
 #include "horizon.h"
 
 #include <stdio.h>
@@ -21,6 +24,7 @@ enum {
     GRAPHIC_BUFFER = 0x16c, // NvGraphicBuffer
     FENCE = 0x24,           // num fences, 4 x {id, value}
     MAX_LAYERS = 8,
+    VI_PACING_FRAMES = 120,
 };
 
 // Binder status codes.
@@ -29,17 +33,37 @@ enum { ST_OK = 0, ST_NEEDS_REALLOCATION = 1, ST_NO_INIT = -19, ST_BAD_VALUE = -2
 enum { SLOT_FREE, SLOT_DEQUEUED, SLOT_QUEUED, SLOT_SHOWN };
 
 typedef struct {
+    uint64_t frames, shown, queued;
+    uint64_t tick_gap[3]; // actual display tick spacing rounded to nominal ticks: 1, 2, 3+
+    uint64_t tick_gaps;
+    uint64_t late_ticks, late_ns_sum, late_ns_max, missed_ticks;
+    uint64_t producer_gap[3]; // QueueBuffer intervals in nominal ticks: 1, 2, 3+
+    uint64_t producer_gaps;
+    uint64_t producer_ns_sum, producer_ns_max;
+    uint64_t depth_n, depth_sum, depth_max; // queued buffers when a frame is taken, including it
+    uint64_t show_n, show_ns_sum, show_ns_max; // QueueBuffer to display-tick delay
+} ViPacingWindow;
+
+typedef struct {
+    uint64_t tick_ns;      // nominal display tick in ns
+    uint64_t last_tick_ns; // previous display tick (0 before the first)
+    ViPacingWindow win;
+} ViPacing;
+
+typedef struct {
     int used, connected;
     struct {
         int state, has_buffer;
         uint8_t buffer[GRAPHIC_BUFFER];
         uint64_t frame;
+        uint64_t queued_ns; // monotonic QueueBuffer time when pacing is enabled
         int32_t crop[4]; // left, top, right, bottom as queued; all zero for the whole buffer
         uint32_t transform; // the buffer transform as queued (2: shown upside down)
         uint64_t gpu_queued; // GPU submissions queued before it (gpu_queued)
     } slots[SLOTS];
     int queue[SLOTS], nqueue; // queued slots, oldest first
     uint64_t frames;
+    uint64_t last_queue_ns; // previous QueueBuffer time on this layer
     KObj *buffer_event; // a buffer was released
 } Layer;
 
@@ -49,6 +73,8 @@ static struct {
     Layer layers[MAX_LAYERS]; // layer id and binder id = index + 1
     KObj *vsync;
     int started;
+    int pacing_on;
+    ViPacing pacing;
 } vi = {.lock = PTHREAD_MUTEX_INITIALIZER, .released = PTHREAD_COND_INITIALIZER};
 
 // Tick at the host display's refresh rate instead of 60 Hz.
@@ -67,11 +93,105 @@ static uint64_t queued_frames;
 
 uint64_t vi_frames(void) { return __atomic_load_n(&queued_frames, __ATOMIC_RELAXED); }
 
+// ---- pacing diagnostics ----------------------------------------------------------------------
+
+static void vi_pacing_ms(char *out, size_t size, uint64_t ns) {
+    uint64_t hundredths = (ns + 5000) / 10000;
+    snprintf(out, size, "%llu.%02llu", (unsigned long long)(hundredths / 100), (unsigned long long)(hundredths % 100));
+}
+
+static uint64_t vi_pacing_avg(uint64_t sum, uint64_t n) { return n ? (sum + n / 2) / n : 0; }
+
+// Round an interval to nominal display ticks, clamped to the 1, 2, 3+ bins.
+static int vi_pacing_bin(uint64_t ns, uint64_t tick_ns) {
+    if (!tick_ns) return 2;
+    uint64_t whole = ns / tick_ns, rem = ns % tick_ns;
+    uint64_t ticks = whole + (rem >= (tick_ns + 1) / 2);
+    return ticks <= 1 ? 0 : ticks == 2 ? 1 : 2;
+}
+
+static void vi_pacing_queued(ViPacing *p, uint64_t gap_ns, int have_gap) {
+    p->win.queued++;
+    if (!have_gap) return;
+    p->win.producer_gap[vi_pacing_bin(gap_ns, p->tick_ns)]++;
+    p->win.producer_gaps++;
+    p->win.producer_ns_sum += gap_ns;
+    if (gap_ns > p->win.producer_ns_max) p->win.producer_ns_max = gap_ns;
+}
+
+static void vi_pacing_tick(ViPacing *p, uint64_t now_ns, uint64_t deadline_ns) {
+    ViPacingWindow *w = &p->win;
+    w->frames++;
+    if (p->last_tick_ns && now_ns >= p->last_tick_ns) {
+        w->tick_gap[vi_pacing_bin(now_ns - p->last_tick_ns, p->tick_ns)]++;
+        w->tick_gaps++;
+    }
+    p->last_tick_ns = now_ns;
+    if (now_ns > deadline_ns) {
+        uint64_t late = now_ns - deadline_ns;
+        w->late_ticks++;
+        w->late_ns_sum += late;
+        if (late > w->late_ns_max) w->late_ns_max = late;
+        // Catch-up iterations each account for their own deadline.
+        if (p->tick_ns && late >= p->tick_ns) w->missed_ticks++;
+    }
+}
+
+static void vi_pacing_shown(ViPacing *p, uint64_t now_ns, uint64_t queued_ns, uint32_t depth) {
+    ViPacingWindow *w = &p->win;
+    w->shown++;
+    if (queued_ns && now_ns >= queued_ns) {
+        uint64_t delay = now_ns - queued_ns;
+        w->show_n++;
+        w->show_ns_sum += delay;
+        if (delay > w->show_ns_max) w->show_ns_max = delay;
+    }
+    w->depth_n++;
+    w->depth_sum += depth;
+    if (depth > w->depth_max) w->depth_max = depth;
+}
+
+static int vi_pacing_due(const ViPacing *p) { return p->win.frames >= VI_PACING_FRAMES; }
+
+static void vi_pacing_flush(ViPacing *p, ViPacingWindow *out) {
+    *out = p->win;
+    memset(&p->win, 0, sizeof p->win);
+}
+
+static void vi_pacing_format(const ViPacingWindow *w, char *out, size_t size) {
+    char producer_avg[24], producer_max[24], late_max[24], show_avg[24], show_max[24];
+    vi_pacing_ms(producer_avg, sizeof producer_avg, vi_pacing_avg(w->producer_ns_sum, w->producer_gaps));
+    vi_pacing_ms(producer_max, sizeof producer_max, w->producer_ns_max);
+    vi_pacing_ms(late_max, sizeof late_max, w->late_ns_max);
+    vi_pacing_ms(show_avg, sizeof show_avg, vi_pacing_avg(w->show_ns_sum, w->show_n));
+    vi_pacing_ms(show_max, sizeof show_max, w->show_ns_max);
+    uint64_t depth10 = w->depth_n ? (w->depth_sum * 10 + w->depth_n / 2) / w->depth_n : 0;
+    snprintf(out, size,
+             "[vi pacing] %llu ticks: taken %llu, queued %llu | "
+             "tick 1/2/3+ %llu/%llu/%llu, late %llu (max %sms), missed %llu | "
+             "producer 1/2/3+ %llu/%llu/%llu, avg %sms max %sms | "
+             "depth avg %llu.%llu max %llu | queue->dequeue avg %sms max %sms",
+             (unsigned long long)w->frames, (unsigned long long)w->shown, (unsigned long long)w->queued,
+             (unsigned long long)w->tick_gap[0], (unsigned long long)w->tick_gap[1],
+             (unsigned long long)w->tick_gap[2], (unsigned long long)w->late_ticks, late_max,
+             (unsigned long long)w->missed_ticks, (unsigned long long)w->producer_gap[0],
+             (unsigned long long)w->producer_gap[1], (unsigned long long)w->producer_gap[2], producer_avg,
+             producer_max, (unsigned long long)(depth10 / 10), (unsigned long long)(depth10 % 10),
+             (unsigned long long)w->depth_max, show_avg, show_max);
+}
+
+static int vi_pacing_enabled(void) {
+    char path[4096];
+    beside_image(path, sizeof path, "pacing.enabled");
+    return pal_stat(path, 1, NULL) == PAL_FILE;
+}
+
 // ---- the display thread ----------------------------------------------------------------------
 
 // With vi.lock held.
 static void release_slot(Layer *l, int s) {
     l->slots[s].state = SLOT_FREE;
+    l->slots[s].queued_ns = 0;
     pthread_mutex_lock(&klock);
     event_signal(l->buffer_event);
     pthread_mutex_unlock(&klock);
@@ -109,17 +229,28 @@ static void show(const uint8_t *gb, const int32_t crop[4], uint32_t transform) {
 static void *display_thread(void *arg) {
     (void)arg;
     uint64_t next = pal_now_ns();
+    int pacing_on = vi.pacing_on;
+    if (pacing_on) {
+        pthread_mutex_lock(&vi.lock);
+        vi.pacing.tick_ns = tick_ns();
+        vi.pacing.last_tick_ns = next;
+        pthread_mutex_unlock(&vi.lock);
+    }
     int shown_layer = -1;
     for (;;) {
         uint8_t frame[GRAPHIC_BUFFER];
         int32_t crop[4];
         uint32_t transform = 0;
-        uint64_t gpu_seq = 0;
+        uint64_t gpu_seq = 0, queued_ns = 0;
+        uint32_t queue_depth = 0;
         int have_frame = 0, shown_slot = -1;
         Layer *shown_on = NULL;
-        next += tick_ns();
+        uint64_t tick_len = tick_ns();
+        next += tick_len;
         pal_sleep_until_ns(next);
         pthread_mutex_lock(&vi.lock);
+        uint64_t tick_now = pacing_on ? pal_now_ns() : 0;
+        if (pacing_on) vi.pacing.tick_ns = tick_len;
         for (int i = 0; i < MAX_LAYERS; i++) {
             Layer *l = &vi.layers[i];
             if (!l->used || !l->nqueue) continue;
@@ -128,6 +259,8 @@ static void *display_thread(void *arg) {
             l->slots[l->queue[0]].state = SLOT_SHOWN;
             if (shown_layer < 0) shown_layer = i;
             if (shown_layer != i) rt_fatal("switch1: vi: a second layer shows frames; composing layers is not implemented");
+            queued_ns = l->slots[l->queue[0]].queued_ns;
+            queue_depth = (uint32_t)l->nqueue; // includes the frame being taken
             memcpy(frame, l->slots[l->queue[0]].buffer, GRAPHIC_BUFFER);
             memcpy(crop, l->slots[l->queue[0]].crop, sizeof crop);
             transform = l->slots[l->queue[0]].transform;
@@ -135,6 +268,16 @@ static void *display_thread(void *arg) {
             have_frame = 1;
             shown_slot = l->queue[0], shown_on = l;
             memmove(l->queue, l->queue + 1, (size_t)--l->nqueue * sizeof l->queue[0]);
+        }
+        int pacing_flush = 0;
+        ViPacingWindow pacing_report = {0};
+        if (pacing_on) {
+            vi_pacing_tick(&vi.pacing, tick_now, next);
+            if (have_frame) vi_pacing_shown(&vi.pacing, tick_now, queued_ns, queue_depth);
+            if (vi_pacing_due(&vi.pacing)) {
+                vi_pacing_flush(&vi.pacing, &pacing_report);
+                pacing_flush = 1;
+            }
         }
         pthread_mutex_unlock(&vi.lock);
         if (have_frame) {
@@ -148,6 +291,11 @@ static void *display_thread(void *arg) {
         pthread_mutex_lock(&klock);
         if (vi.vsync) event_signal(vi.vsync);
         pthread_mutex_unlock(&klock);
+        if (pacing_flush) {
+            char line[768];
+            vi_pacing_format(&pacing_report, line, sizeof line);
+            rt_log("%s\n", line);
+        }
     }
     return NULL;
 }
@@ -156,6 +304,8 @@ static void vi_start(void) {
     pthread_mutex_lock(&vi.lock);
     if (!vi.started) {
         vi.started = 1;
+        vi.pacing_on = vi_pacing_enabled();
+        vi.pacing.tick_ns = tick_ns();
         pthread_cond_init(&vi.released, NULL);
         pthread_t t;
         if (pthread_create(&t, NULL, display_thread, NULL) != 0) rt_fatal("switch1: vi: cannot start the display thread");
@@ -307,6 +457,14 @@ static int32_t transact(Layer *l, uint32_t code, In *in, Out *o) {
         l->slots[s].gpu_queued = gpu_queued();
         __atomic_add_fetch(&queued_frames, 1, __ATOMIC_RELAXED);
         l->queue[l->nqueue++] = (int)s;
+        if (vi.pacing_on) {
+            uint64_t now = pal_now_ns();
+            l->slots[s].queued_ns = now;
+            int have_gap = l->last_queue_ns != 0 && now >= l->last_queue_ns;
+            uint64_t gap = have_gap ? now - l->last_queue_ns : 0;
+            l->last_queue_ns = now;
+            vi_pacing_queued(&vi.pacing, gap, have_gap);
+        }
         queue_output(o, l);
         return ST_OK;
     }
@@ -340,6 +498,7 @@ static int32_t transact(Layer *l, uint32_t code, In *in, Out *o) {
         for (int s = 0; s < SLOTS; s++)
             if (l->slots[s].state != SLOT_FREE) release_slot(l, s);
         l->nqueue = 0;
+        l->last_queue_ns = 0;
         return ST_OK;
     case 14: { // SetPreallocatedBuffer(slot, buffer object or none)
         uint32_t s = rd32(in);

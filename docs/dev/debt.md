@@ -296,6 +296,10 @@ AnyPS5's `TechnicalDebt.md`.
   layer's frames are shown (a second is fatal) and only A8B8G8R8 surfaces; one display at
   1280x720; no producer listeners; closing a layer leaves it allocated
   ([srv_vi.c](../../packs/source/switch1/runtime/srv_vi.c)). [silent-stub]
+- `vi` pacing diagnostics (`pacing.enabled`) are enabled only at startup, aggregate all layers'
+  queued buffers into fixed 120-tick windows, and measure queue-to-dequeue only up to the display
+  tick that takes the frame (before GPU wait and present); they do not separate layers or stages
+  ([srv_vi.c](../../packs/source/switch1/runtime/srv_vi.c)). [correctness]
 - Display: each frame is deswizzled on the CPU and uploaded, on vi's display thread, which also
   owns the window (SDL video is not on the main thread)
   ([rt/src/lib.rs](../../packs/source/switch1/rt/src/lib.rs)). [perf]

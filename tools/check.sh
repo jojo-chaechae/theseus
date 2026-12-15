@@ -61,6 +61,9 @@ step "NVN adapter tests"
 packs/source/switch1/tests/nvn.sh
 packs/source/switch1/tests/nvdrv-tls.sh
 
+step "VI pacing tests"
+packs/source/switch1/tests/vi_pacing.sh
+
 if [[ "${1:-}" != "--quick" ]]; then
     step "differential tests (qemu-aarch64)"
     python3 tools/difftest.py
