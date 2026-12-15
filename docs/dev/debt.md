@@ -196,7 +196,8 @@ AnyPS5's `TechnicalDebt.md`.
 - `build` writes the decrypted, unrelocated game code to `<exe>.work/guest.elf`, the title's
   decrypted RomFS to `romfs.bin` (as large as the game) and the console's shared fonts to
   `fonts.bin`, and the executable reads them at run time: local build artifacts that must never
-  be shared or committed. [builder]
+  be shared or committed. Replacing a cached RomFS needs room for the old and new images
+  at once. An interrupted build can leave a temporary file in the work directory. [builder]
 - `nvdrv`: a submission's command lists are run by the GPU and render threads after the ioctl returns; its
   fence is reached once they have run, or once the host GPU finishes the work while compute
   results are on their way to guest memory. The synchronous syncpoint wait ignores its timeout;

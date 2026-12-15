@@ -45,7 +45,8 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   and CMIF, domains) to services implemented in the pack: `sm:`, `lm`, `apm`, `appletOE`,
   `aoc:u`, `pctl`, `nvdrv`, `vi`, `hid`, `audren:u`, `audout:u`, `mm:u`, `time`, `fsp-srv`,
   `acc:u0`, `set`, `pl:u`.
-  The title's RomFS (update applied) and the shared fonts are extracted at build time. Anything
+  The builder extracts the updated RomFS and shared fonts. It checks that base and update inputs
+  are distinct and verifies the extracted size before replacing the cached RomFS. Anything
   else is fatal with the SVC's, service's or command's name. GPU command lists run for what the
   CPU reads back (semaphores, reports, inline uploads, linear copies), clears and draws that
   sample textures, 2D blits; video (VP9 movies) is decoded and composed; audio renderer voices are mixed and played (effects not applied). Frames vi puts on screen

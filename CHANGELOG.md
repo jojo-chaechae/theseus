@@ -4,6 +4,9 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- The Switch builder rejects identical base and update inputs and preserves the cached RomFS
+  if extraction fails or produces a short image.
+
 - `switch1` shaders: fragment outputs now match each attached render target format's numeric
   type (`vec4` for float/unorm/snorm, `uvec4` for unsigned, `ivec4` for signed, including mixed
   MRTs) and preserve integer register bits; typed options default to float, default-float SPIR-V

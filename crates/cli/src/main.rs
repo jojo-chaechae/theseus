@@ -224,6 +224,9 @@ fn title(args: &[String]) -> Result<(), String> {
 /// NSPs.
 fn switch1_romfs(a: &Args, base: &Path, work: &Path) -> Result<(), String> {
     let update = a.value("--update").map(PathBuf::from);
+    if let Some(update) = update.as_deref() {
+        reject_same_input(base, update)?;
+    }
     let mut stamp = String::new();
     for p in std::iter::once(base).chain(update.as_deref()) {
         let m = std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -238,12 +241,82 @@ fn switch1_romfs(a: &Args, base: &Path, work: &Path) -> Result<(), String> {
     let keys = switch1::keys::Keys::load(&keys_path(a)?).map_err(|e| e.to_string())?;
     let mut r = switch1::romfs::RomFs::open(base, update.as_deref(), &keys).map_err(|e| e.to_string())?;
     eprintln!("theseus: writing the RomFS ({} MiB) to {}", r.size >> 20, out.display());
-    let _ = std::fs::remove_file(&stamp_path);
-    let f = std::fs::File::create(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let mut w = std::io::BufWriter::with_capacity(16 << 20, f);
-    r.write(&mut w).map_err(|e| e.to_string())?;
-    std::io::Write::flush(&mut w).map_err(|e| format!("{}: {e}", out.display()))?;
-    std::fs::write(&stamp_path, stamp).map_err(|e| format!("{}: {e}", stamp_path.display()))
+    promote_romfs(&out, &stamp_path, &stamp, r.size, |f| {
+        let mut w = std::io::BufWriter::with_capacity(16 << 20, f);
+        r.write(&mut w).map_err(|e| e.to_string())?;
+        std::io::Write::flush(&mut w).map_err(|e| format!("{}: {e}", out.display()))
+    })
+}
+
+fn reject_same_input(base: &Path, update: &Path) -> Result<(), String> {
+    let base_real = std::fs::canonicalize(base).map_err(|e| format!("{}: {e}", base.display()))?;
+    let update_real = std::fs::canonicalize(update).map_err(|e| format!("{}: {e}", update.display()))?;
+    if base_real == update_real {
+        return Err("base and update NSP refer to the same file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let bm = std::fs::metadata(&base_real).map_err(|e| format!("{}: {e}", base.display()))?;
+        let um = std::fs::metadata(&update_real).map_err(|e| format!("{}: {e}", update.display()))?;
+        if bm.dev() == um.dev() && bm.ino() == um.ino() {
+            return Err("base and update NSP refer to the same file".into());
+        }
+    }
+    Ok(())
+}
+
+/// Stage a complete image beside its destination. The stamp is invalidated only after writing and
+/// size verification succeed, so extraction errors leave the previous cache pair untouched.
+fn promote_romfs(
+    out: &Path,
+    stamp_path: &Path,
+    stamp: &str,
+    expected_size: u64,
+    write_image: impl FnOnce(std::fs::File) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::Write;
+    static NEXT_STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = out.parent().unwrap_or_else(|| Path::new("."));
+    let name = out.file_name().ok_or_else(|| format!("{}: no file name", out.display()))?.to_string_lossy();
+    let (stage_path, file) = loop {
+        let serial = NEXT_STAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), serial));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => break (path, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    };
+    let result = (|| {
+        write_image(file)?;
+        let actual = std::fs::metadata(&stage_path).map_err(|e| format!("{}: {e}", stage_path.display()))?.len();
+        if actual != expected_size {
+            return Err(format!(
+                "{}: extracted RomFS size {actual} does not match expected {expected_size}",
+                out.display()
+            ));
+        }
+        // A crash from here on leaves no valid stamp until both files have been promoted.
+        match std::fs::remove_file(stamp_path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("{}: {e}", stamp_path.display())),
+        }
+        std::fs::rename(&stage_path, out).map_err(|e| format!("{}: {e}", out.display()))?;
+        // The image rename freed our unique staging name. Reuse it for the stamp.
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stage_path)
+            .map_err(|e| format!("{}: {e}", stage_path.display()))?;
+        f.write_all(stamp.as_bytes())
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("{}: {e}", stage_path.display()))?;
+        std::fs::rename(&stage_path, stamp_path).map_err(|e| format!("{}: {e}", stamp_path.display()))
+    })();
+    let _ = std::fs::remove_file(stage_path);
+    result
 }
 
 /// The system's shared fonts, from `--firmware`, as `fonts.bin` in the work folder (rewritten
@@ -1023,4 +1096,81 @@ fn package_moves_modules_and_original_roots_together() {
     let mut roots = [CODE_BASE + 0x3004, img.entry + 8, CODE_BASE + 0x1000, u64::MAX];
     package_roots(&img, &mut roots);
     assert_eq!(roots, [img.entry + 0x3004, img.entry + 8, CODE_BASE + 0x1000, u64::MAX]);
+}
+
+#[cfg(test)]
+mod romfs_cache_tests {
+    use super::{promote_romfs, reject_same_input};
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "theseus-romfs-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn extraction_failure_preserves_cached_image_and_stamp() {
+        let dir = TempDir::new();
+        let out = dir.0.join("romfs.bin");
+        let stamp = dir.0.join("romfs.bin.stamp");
+        std::fs::write(&out, b"old image").unwrap();
+        std::fs::write(&stamp, b"old stamp").unwrap();
+
+        let result = promote_romfs(&out, &stamp, "new stamp", 9, |mut f| {
+            f.write_all(b"partial").map_err(|e| e.to_string())?;
+            Err("synthetic extraction error".into())
+        });
+
+        assert!(result.unwrap_err().contains("synthetic extraction error"));
+        let short =
+            promote_romfs(&out, &stamp, "new stamp", 9, |mut f| f.write_all(b"short").map_err(|e| e.to_string()));
+        assert!(short.unwrap_err().contains("does not match expected"));
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2);
+        assert_eq!(std::fs::read(&out).unwrap(), b"old image");
+        assert_eq!(std::fs::read(&stamp).unwrap(), b"old stamp");
+    }
+
+    #[test]
+    fn successful_extraction_promotes_image_and_stamp() {
+        let dir = TempDir::new();
+        let out = dir.0.join("romfs.bin");
+        let stamp = dir.0.join("romfs.bin.stamp");
+        std::fs::write(&out, b"old image").unwrap();
+        std::fs::write(&stamp, b"old stamp").unwrap();
+
+        promote_romfs(&out, &stamp, "new stamp", 9, |mut f| f.write_all(b"new image").map_err(|e| e.to_string()))
+            .unwrap();
+
+        assert_eq!(std::fs::read(&out).unwrap(), b"new image");
+        assert_eq!(std::fs::read_to_string(&stamp).unwrap(), "new stamp");
+    }
+
+    #[test]
+    fn base_and_update_must_be_distinct_files() {
+        let dir = TempDir::new();
+        let base = dir.0.join("base.nsp");
+        #[cfg(unix)]
+        let alias = dir.0.join("alias.nsp");
+        std::fs::write(&base, b"synthetic").unwrap();
+        assert!(reject_same_input(&base, &base).is_err());
+        #[cfg(unix)]
+        std::fs::hard_link(&base, &alias).unwrap();
+        #[cfg(unix)]
+        assert!(reject_same_input(&base, &alias).unwrap_err().contains("same file"));
+    }
 }
