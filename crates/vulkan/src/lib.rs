@@ -210,7 +210,7 @@ impl Gpu {
     /// Open a linked driver with a graphics queue and core rendering commands.
     /// The caller supplies the driver and handles presentation separately.
     pub fn headless(entry: ash::Entry) -> Result<Gpu> {
-        let app = vk::ApplicationInfo::default().application_name(c"theseus").api_version(vk::API_VERSION_1_3);
+        let app = vk::ApplicationInfo::default().application_name(c"theseus").api_version(vk::API_VERSION_1_1);
         let info = vk::InstanceCreateInfo::default().application_info(&app);
         // SAFETY: create infos borrow live data, and the entry outlives the device.
         let instance = unsafe { entry.create_instance(&info, None) }.map_err(vkerr("vkCreateInstance"))?;
@@ -231,35 +231,30 @@ impl Gpu {
             let name = props.device_name_as_c_str().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
             let dext = unsafe { instance.enumerate_device_extension_properties(physical) }
                 .map_err(vkerr("vkEnumerateDeviceExtensionProperties"))?;
-            let host_ext =
-                dext.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == ext::external_memory_host::NAME));
             let mut custom_border_color =
                 dext.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == ext::custom_border_color::NAME));
-            if custom_border_color {
+            if custom_border_color && props.api_version >= vk::API_VERSION_1_1 {
                 let features2_entry = unsafe {
                     entry.get_instance_proc_addr(instance.handle(), c"vkGetPhysicalDeviceFeatures2".as_ptr())
                 };
-                let query_available = features2_entry.is_some();
-                let (colors, without_format) = if query_available {
+                custom_border_color = if features2_entry.is_some() {
                     let mut cb = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
                     let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut cb);
-                    // SAFETY: the core feature query entrypoint and query chain are available.
+                    // SAFETY: the Vulkan 1.1 core query entrypoint and query chain are available.
                     unsafe { instance.get_physical_device_features2(physical, &mut features2) };
-                    (cb.custom_border_colors != 0, cb.custom_border_color_without_format != 0)
+                    custom_border_color_supported(
+                        true,
+                        true,
+                        cb.custom_border_colors != 0,
+                        cb.custom_border_color_without_format != 0,
+                    )
                 } else {
-                    (false, false)
+                    false
                 };
-                custom_border_color = custom_border_color_supported(
-                    true,
-                    query_available && props.api_version >= vk::API_VERSION_1_1,
-                    colors,
-                    without_format,
-                );
+            } else {
+                custom_border_color = false;
             }
             let mut dext_names: Vec<*const c_char> = Vec::new();
-            if host_ext {
-                dext_names.push(ext::external_memory_host::NAME.as_ptr());
-            }
             if custom_border_color {
                 dext_names.push(ext::custom_border_color::NAME.as_ptr());
             }
@@ -276,20 +271,6 @@ impl Gpu {
             }
             // SAFETY: the selected family supports graphics and the queried features.
             let device = unsafe { instance.create_device(physical, &info, None) }.map_err(vkerr("vkCreateDevice"))?;
-            let host_memory = host_ext.then(|| {
-                let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
-                let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hp);
-                // SAFETY: valid physical device and property chain.
-                unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
-                (
-                    ext::external_memory_host::Device::new(&instance, &device),
-                    if hp.min_imported_host_pointer_alignment != 0 {
-                        hp.min_imported_host_pointer_alignment
-                    } else {
-                        4096
-                    },
-                )
-            });
             Ok::<_, String>((
                 physical,
                 family,
@@ -297,12 +278,11 @@ impl Gpu {
                 name,
                 props.limits.max_sampler_anisotropy,
                 device,
-                host_memory,
                 custom_border_color,
             ))
         };
-        let (physical, family, features, name, max_anisotropy, device, host_memory, custom_border_color) = open()
-            .inspect_err(|_| {
+        let (physical, family, features, name, max_anisotropy, device, custom_border_color) =
+            open().inspect_err(|_| {
                 // SAFETY: no device was created.
                 unsafe { instance.destroy_instance(None) };
             })?;
@@ -322,7 +302,7 @@ impl Gpu {
             swapchain: false,
             mirror_clamp_to_edge: false,
             custom_border_color,
-            host_memory,
+            host_memory: None,
         })
     }
 

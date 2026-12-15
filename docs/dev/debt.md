@@ -420,6 +420,7 @@ AnyPS5's `TechnicalDebt.md`.
   executable. The layout is chosen at build time. A conflict at launch still fails the
   mapping, and the package's guest PCs differ from the default disassembly by 0x38000000.
   [portability]
+- `crates/vulkan::Gpu::headless` does not import host allocations through `VK_EXT_external_memory_host`; linked-driver guest buffers use copies even when the extension is available ([lib.rs](../../crates/vulkan/src/lib.rs)). [perf] [portability]
 - The default `ps4-pkg` renderer only collects shader cache misses. The optional linked
   renderer depends on local driver and compiler forks ([PS4](ps4.md#linked-renderer)).
   Missing modules skip the affected draws or dispatches until the next launch. Presentation
