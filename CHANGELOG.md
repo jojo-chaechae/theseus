@@ -27,10 +27,6 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   SQDMULL (vector, `2` forms, and scalar), and SQRDMLAH and SQRDMLSH (vector and scalar).
   `difftest` covers them in `t_simd.c`.
 
-- `theseus build --target android-arm64` builds a static bionic executable (API 30) with the NDK
-  named by `ANDROID_NDK_HOME`; `tools/difftest.py --target android-arm64` runs the test programs
-  under qemu-aarch64. No device or APK packaging yet.
-
 - `theseus title` and `theseus stats` take a `.nup`. `stats --rank` lists the undecoded words
   by count, with the first address each occurs at. `build` refuses `.nup` inputs for now.
 
