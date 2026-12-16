@@ -413,6 +413,13 @@ AnyPS5's `TechnicalDebt.md`.
   installed tool ([main.rs](../../crates/cli/src/main.rs)). [builder]
 - The native libraries the Rust runtime needs are a fixed Linux list in the builder, not taken from
   the target ([main.rs](../../crates/cli/src/main.rs)). [builder] [portability]
+- `--target android-arm64` compiles the lifted code with the host's `clang` (or `--cc`), because the
+  NDK's LLVM 19 cannot select `llvm.canonicalize.v4f32`, which the lifter emits for quiet-NaN
+  results. The runtime and the link use the NDK's clang. Two compilers build one executable, and
+  the host clang's version is not pinned ([main.rs](../../crates/cli/src/main.rs)). [builder]
+  [portability]
+- `switch1` has no `android-arm64` build: its runtime needs SDL and Vulkan for that target, and the
+  builder refuses it ([main.rs](../../crates/cli/src/main.rs)). [portability]
 - `switch1` on `ps4` has about 1.47 GB in an ELF-loader process. There,
   the reference game presents its first frame and then fails to map physical memory (it maps
   about 1.5 GB in its first 40 s on Linux). `--target ps4-pkg` builds an installed application

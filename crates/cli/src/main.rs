@@ -30,7 +30,10 @@ build options:
   --target <name>  linux-x64 (the default); ps4: an ELF-loader payload that carries its guest
                    image, built with the OpenOrbis toolchain (OO_PS4_TOOLCHAIN) and the runtime
                    library tools/ps4-rtlib.sh builds; or ps4-pkg: the same as an installable
-                   fake package (-o <name>.pkg), for tools/ps4-pkg.py
+                   fake package (-o <name>.pkg), for tools/ps4-pkg.py; or android-arm64: a static
+                   bionic executable (API 30): the runtime and the link use the NDK's clang
+                   (ANDROID_NDK_HOME), the lifted code the host clang or --cc; the runtime library
+                   is tools/android-rtlib.sh's
   --miss-log <path> where the built program logs code it had to interpret (default: <exe>.misses;
                    for ps4 and ps4-pkg, /data/theseus/<exe name>.misses on the console)
   --roots <file>   extra function starts, one hex address per line ('#' starts a comment);
@@ -45,6 +48,7 @@ build options:
 
 environment:
   OO_PS4_TOOLCHAIN  the OpenOrbis PS4 toolchain, for --target ps4 and ps4-pkg
+  ANDROID_NDK_HOME  the Android NDK, for --target android-arm64
   THESEUS_RUNTIME   runtime source folder (default: the repository's runtime/)
   THESEUS_RTLIB     the runtime's Rust half, libtheseus_rt.a or a platform pack's
                     (libtheseus_switch1_rt.a; default: next to this executable)
@@ -351,7 +355,15 @@ enum Target {
     Ps4,
     /// A PS4 fake package (fpkg): an installed application, with far more memory than a payload.
     Ps4Pkg,
+    /// An Android executable on arm64, linked statically against bionic (tools/difftest.py runs it
+    /// under qemu-aarch64; a device needs the APK packager).
+    AndroidArm64,
 }
+
+/// The bionic API level android-arm64 compiles against. 30 (Android 11) is the lowest at which the
+/// POSIX PAL compiles unchanged: pal_shm_new uses memfd_create, which bionic declares from 30.
+/// Below it the PAL would need a syscall fallback.
+const ANDROID_API: u32 = 30;
 
 impl Target {
     fn of(a: &Args) -> Result<Target, String> {
@@ -359,7 +371,8 @@ impl Target {
             "linux-x64" => Ok(Target::LinuxX64),
             "ps4" => Ok(Target::Ps4),
             "ps4-pkg" => Ok(Target::Ps4Pkg),
-            t => Err(format!("unknown target {t} (linux-x64, ps4 or ps4-pkg)")),
+            "android-arm64" => Ok(Target::AndroidArm64),
+            t => Err(format!("unknown target {t} (linux-x64, ps4, ps4-pkg or android-arm64)")),
         }
     }
     // The uploaded package occupies <name>.pkg. Share <name>/ with the payload build.
@@ -378,6 +391,7 @@ impl Target {
             Target::LinuxX64 => "linux-x64",
             Target::Ps4 => "ps4",
             Target::Ps4Pkg => "ps4-pkg",
+            Target::AndroidArm64 => "android-arm64",
         }
     }
     fn is_ps4(self) -> bool {
@@ -410,25 +424,67 @@ fn ps4_ffmpeg() -> Result<Option<PathBuf>, String> {
     Ok(Some(p))
 }
 
-/// The compiler with the flags every compile of a build shares.
-fn cc_command(a: &Args, t: Target) -> Command {
-    let mut cmd = Command::new(a.value("--cc").unwrap_or("clang"));
-    cmd.arg(format!("-{}", a.value("--opt").unwrap_or("O2"))).arg("-g").arg("-Wno-override-module");
+/// The NDK's LLVM toolchain for this host, from ANDROID_NDK_HOME.
+fn android_toolchain() -> Result<PathBuf, String> {
+    let ndk = std::env::var_os("ANDROID_NDK_HOME")
+        .ok_or("--target android-arm64 needs ANDROID_NDK_HOME set to the Android NDK")?;
+    let tc = PathBuf::from(ndk).join("toolchains/llvm/prebuilt/linux-x86_64");
+    if !tc.join("bin/clang").is_file() || !tc.join("sysroot/usr/include").is_dir() {
+        return Err(format!("ANDROID_NDK_HOME: no LLVM toolchain at {} (linux-x86_64 prebuilt)", tc.display()));
+    }
+    Ok(tc)
+}
+
+/// The compiler and the flags every compile of a build shares.
+fn cc_flags(a: &Args, t: Target) -> Result<(String, Vec<String>), String> {
+    let mut args: Vec<String> = vec![format!("-{}", a.value("--opt").unwrap_or("O2")), "-g".into()];
+    args.push("-Wno-override-module".into());
+    let cc = a.value("--cc").unwrap_or("clang").to_string();
     match t {
         // 16-byte compare-and-exchange (CASP, STXP) inline instead of a libatomic call. FMA
         // likewise: without it every FMLA/FMADD is a libm `fmaf` call.
         Target::LinuxX64 => {
             if cfg!(target_arch = "x86_64") {
-                cmd.arg("-mcx16").arg("-mfma");
+                args.extend(["-mcx16".into(), "-mfma".into()]);
             }
         }
         // Jaguar (btver2): AVX and CMPXCHG16B, no AVX2 or FMA. Position-independent, as the ELF loader
         // places the program; FreeBSD's ABI, which the console's libraries follow.
         Target::Ps4 | Target::Ps4Pkg => {
-            cmd.args(["--target=x86_64-pc-freebsd12-elf", "-march=btver2", "-fPIC", "-fno-stack-protector"]);
+            args.extend(
+                ["--target=x86_64-pc-freebsd12-elf", "-march=btver2", "-fPIC", "-fno-stack-protector"]
+                    .map(String::from),
+            );
+        }
+        // The NDK's sysroot for this API, so that the host's headers and libraries are not used.
+        Target::AndroidArm64 => {
+            let tc = android_toolchain()?;
+            args.push(format!("--target=aarch64-linux-android{ANDROID_API}"));
+            args.push(format!("--sysroot={}", tc.join("sysroot").display()));
         }
     }
-    cmd
+    Ok((cc, args))
+}
+
+/// The compiler with the flags every compile of a build shares.
+fn cc_command(a: &Args, t: Target) -> Result<Command, String> {
+    let (cc, args) = cc_flags(a, t)?;
+    let mut cmd = Command::new(cc);
+    cmd.args(args);
+    Ok(cmd)
+}
+
+/// The driver for the runtime's C and the link. For android it is always the NDK's clang: the
+/// sysroot's libunwind and libgcc are on that driver's search path, not a host clang's. `--cc`
+/// and the host default apply to the lifted code only (see `cc_flags`).
+fn build_driver(a: &Args, t: Target) -> Result<Command, String> {
+    if t != Target::AndroidArm64 {
+        return cc_command(a, t);
+    }
+    let (_, args) = cc_flags(a, t)?;
+    let mut cmd = Command::new(android_toolchain()?.join("bin/clang"));
+    cmd.args(args);
+    Ok(cmd)
 }
 
 /// Shards so that each holds about 1500 functions; a power of two, so it rarely changes between
@@ -448,8 +504,8 @@ fn compile_lifted(
 ) -> Result<Vec<PathBuf>, String> {
     let dir = work.join("lifted");
     let n = shard_count(funcs.len());
-    let stamp =
-        format!("{} {} {n} fma {}\n", a.value("--cc").unwrap_or("clang"), a.value("--opt").unwrap_or("O2"), t.name());
+    let (cc, cc_args) = cc_flags(a, t)?;
+    let stamp = format!("{cc} {} {n} fma {}\n", cc_args.join(" "), t.name());
     let stamp_path = dir.join("flags");
     if std::fs::read_to_string(&stamp_path).ok().as_deref() != Some(stamp.as_str()) {
         let _ = std::fs::remove_dir_all(&dir);
@@ -500,8 +556,8 @@ fn compile_lifted(
             s.spawn(|| {
                 loop {
                     let Some((ll, obj)) = queue.lock().unwrap().pop() else { break };
-                    let mut cmd = cc_command(a, t);
-                    cmd.arg("-c").arg(&ll).arg("-o").arg(&obj);
+                    let mut cmd = Command::new(&cc);
+                    cmd.args(&cc_args).arg("-c").arg(&ll).arg("-o").arg(&obj);
                     match cmd.status() {
                         Ok(st) if st.success() => {}
                         r => {
@@ -705,11 +761,18 @@ fn runtime_dir() -> PathBuf {
 
 /// The runtime's Rust half, built by cargo next to the `theseus` executable: crates/rt, or a
 /// platform pack's own library that contains it, with the system libraries that library needs.
-/// For ps4, crates/rt built for the console by tools/ps4-rtlib.sh, in the same target folder.
+/// For ps4, crates/rt built for the console by tools/ps4-rtlib.sh, in the same target folder; for
+/// android-arm64, built for that triple by tools/android-rtlib.sh.
 fn rtlib(pack: &str, t: Target) -> Result<(PathBuf, &'static [&'static str]), String> {
     let (name, libs): (_, &[&str]) = match (pack, t) {
         ("switch1", Target::LinuxX64) => ("libtheseus_switch1_rt.a", &["-lSDL3"]),
         (_, Target::LinuxX64) => ("libtheseus_rt.a", &[]),
+        ("switch1", Target::AndroidArm64) => {
+            return Err(
+                "switch1 has no android-arm64 build yet (its runtime needs SDL and Vulkan for that target)".into()
+            );
+        }
+        (_, Target::AndroidArm64) => ("aarch64-linux-android/release/libtheseus_rt.a", &[]),
         ("switch1", _) => ("x86_64-theseus-ps4/release/libtheseus_switch1_rt.a", &[]),
         (_, _) => ("x86_64-theseus-ps4/release/libtheseus_rt.a", &[]),
     };
@@ -723,7 +786,7 @@ fn rtlib(pack: &str, t: Target) -> Result<(PathBuf, &'static [&'static str]), St
             let dir = exe.parent().ok_or("locating the theseus executable")?;
             match t {
                 Target::LinuxX64 => dir.join(name),
-                Target::Ps4 | Target::Ps4Pkg => dir.join("..").join(name),
+                Target::Ps4 | Target::Ps4Pkg | Target::AndroidArm64 => dir.join("..").join(name),
             }
         }
     };
@@ -731,6 +794,7 @@ fn rtlib(pack: &str, t: Target) -> Result<(PathBuf, &'static [&'static str]), St
         let how = match t {
             Target::LinuxX64 => "build the workspace",
             Target::Ps4 | Target::Ps4Pkg => "run tools/ps4-rtlib.sh",
+            Target::AndroidArm64 => "run tools/android-rtlib.sh",
         };
         return Err(format!("runtime library {} not found ({how}, or set THESEUS_RTLIB)", p.display()));
     }
@@ -887,12 +951,12 @@ fn build(args: &[String]) -> Result<(), String> {
         // save data). The ps4 build embeds the image itself; the runner sends the rest
         // (tools/ps4-run.py or tools/ps4-pkg.py).
         image_path: match t {
-            Target::LinuxX64 => image_path.display().to_string(),
+            Target::LinuxX64 | Target::AndroidArm64 => image_path.display().to_string(),
             Target::Ps4 | Target::Ps4Pkg => format!("/data/theseus/{data_name}/guest.elf"),
         },
         miss_log: match (a.value("--miss-log"), t) {
             (Some(m), _) => m.to_string(),
-            (None, Target::LinuxX64) => format!("{}.misses", out_abs.display()),
+            (None, Target::LinuxX64 | Target::AndroidArm64) => format!("{}.misses", out_abs.display()),
             (None, Target::Ps4 | Target::Ps4Pkg) => format!("/data/theseus/{exe_name}.misses"),
         },
         sync: sync_policy(&a),
@@ -908,13 +972,14 @@ fn build(args: &[String]) -> Result<(), String> {
 
     let rt = runtime_dir();
     let plat = platform_runtime(pack);
-    let mut cmd = cc_command(&a, t);
+    let mut cmd = build_driver(&a, t)?;
     cmd.arg("-I").arg(rt.join("include")).args(&objs);
     cmd.args(c_sources(&rt)?);
     match t {
         Target::LinuxX64 => cmd.arg("-DTHESEUS_PAL_POSIX").arg(rt.join("pal/posix.c")),
         Target::Ps4 => cmd.arg("-DTHESEUS_PAL_ORBIS").arg(rt.join("pal/orbis.c")),
         Target::Ps4Pkg => cmd.args(["-DTHESEUS_PAL_ORBIS", "-DTHESEUS_PAL_ORBIS_APP"]).arg(rt.join("pal/orbis.c")),
+        Target::AndroidArm64 => cmd.arg("-DTHESEUS_PAL_POSIX").arg(rt.join("pal/posix.c")),
     };
     if t.is_ps4() {
         cmd.arg(rt.join("pal/orbis_media.c"));
@@ -944,11 +1009,16 @@ fn build(args: &[String]) -> Result<(), String> {
             cmd.args(["-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl"]);
         }
         Target::Ps4 | Target::Ps4Pkg => ps4_link_args(&mut cmd, t, &work, &image_path)?,
+        // Static, so that the executable runs without bionic's dynamic linker, which a device
+        // would not have for it. 16 KiB segments run on 4 KiB and 16 KiB page kernels alike.
+        Target::AndroidArm64 => {
+            cmd.args(["-static", "-Wl,-z,max-page-size=16384", "-lm"]);
+        }
     }
     // A ps4 payload goes over the network and into the console through the loader's debugger
     // interface, both slow: it is sent without debug information, which stays in the work folder.
     let linked = match t {
-        Target::LinuxX64 => out.clone(),
+        Target::LinuxX64 | Target::AndroidArm64 => out.clone(),
         Target::Ps4 | Target::Ps4Pkg => work.join("payload.debug.elf"),
     };
     cmd.arg("-o").arg(&linked);
