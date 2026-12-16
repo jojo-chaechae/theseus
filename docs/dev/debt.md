@@ -83,8 +83,10 @@ AnyPS5's `TechnicalDebt.md`.
 
 ## Runtime
 
-- Platform layers for Linux and the PS4 only ([runtime/pal](../../runtime/pal)): no Windows,
-  macOS or Android yet. [portability]
+- Platform layers for Linux, Android (bionic, static executables) and the PS4 only
+  ([runtime/pal](../../runtime/pal)): no Windows or macOS yet. On Android the static libc has no
+  `dlopen`, so a program that loads a shared library gets a load error
+  ([posix.c](../../runtime/pal/posix.c)). [portability]
 - On the PS4 the Orbis PAL's `dl_iterate_phdr` lists no objects, so a Rust panic's backtrace has
   no symbols ([orbis.c](../../runtime/pal/orbis.c)). [silent-stub]
 - On the PS4 the exit code reaches the sender only as a last stderr line from the PAL, and stdout

@@ -1,4 +1,4 @@
-// PAL for POSIX hosts. Linux only so far; macOS and Android add their cases here.
+// PAL for POSIX hosts: Linux, and Android (bionic). macOS adds its case here.
 #define _GNU_SOURCE
 #include "theseus/pal.h"
 
@@ -20,7 +20,14 @@
 #include <sys/syscall.h>
 #include <ucontext.h>
 #else
-#error "PAL posix: only Linux is implemented"
+#error "PAL posix: only Linux and Android are implemented"
+#endif
+
+#if defined(__ANDROID__)
+// Android's static libc (the android-arm64 target links statically) has no dlopen or dlsym; they
+// are then NULL, which pal_dlopen reports as a library the host cannot load.
+#pragma weak dlopen
+#pragma weak dlsym
 #endif
 
 __thread void *pal_tls_value;
@@ -131,9 +138,19 @@ void pal_dir_close(void *dir) { closedir(dir); }
 
 void pal_on_user_signal(void (*handler)(int)) { signal(SIGUSR1, handler); }
 
-void *pal_dlopen(const char *name) { return dlopen(name, RTLD_NOW | RTLD_GLOBAL); }
+void *pal_dlopen(const char *name) {
+#if defined(__ANDROID__)
+    if (!dlopen) return NULL;
+#endif
+    return dlopen(name, RTLD_NOW | RTLD_GLOBAL);
+}
 
-void *pal_dlsym(void *lib, const char *symbol) { return dlsym(lib, symbol); }
+void *pal_dlsym(void *lib, const char *symbol) {
+#if defined(__ANDROID__)
+    if (!dlsym) return NULL;
+#endif
+    return dlsym(lib, symbol);
+}
 
 uint64_t pal_realtime_ns(void) {
     struct timespec ts;
