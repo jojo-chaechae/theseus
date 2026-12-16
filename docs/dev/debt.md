@@ -27,9 +27,9 @@ AnyPS5's `TechnicalDebt.md`.
 - CRC32, AES, SHA-1/SHA-256 and polynomial multiplies are runtime calls (`rt_helper`) computed in
   portable Rust, an instruction at a time; x86 hosts could use SSE4.2 `crc32`, AES-NI and
   PCLMULQDQ inline ([helpers.rs](../../crates/a64/src/helpers.rs)). [perf]
-- On `switch2` titles the undecoded words are: MTE (ARMv8.5, FEAT_MTE: STG, `d9200xxx`), and
-  Advanced SIMD by element (base ARMv8.0: SQDMLAL, `0f40xxxx` and `0f41xxxx`). Four Advanced SIMD words
-  (`6e83xxxx`, `6ef8fxxx`) are not yet classified against the tables. These trap when reached.
+- On `switch2` titles the undecoded words are Advanced SIMD by element (base ARMv8.0: SQDMLAL,
+  `0f40xxxx` and `0f41xxxx`). Four Advanced SIMD words (`6e83xxxx`, `6ef8fxxx`) are not yet classified
+  against the tables. These trap when reached.
   Zero words and `00008002` are data reached by discovery, not instructions. [correctness]
 - IC IVAU does not invalidate lifted code (see the runtime's code-at-run-time entry). [correctness]
 - FPSR is stored and read back, but no instruction sets its exception flags or QC: saturation and
@@ -57,6 +57,12 @@ AnyPS5's `TechnicalDebt.md`.
 - `RET` returns through the host's return, assuming the guest returns to its caller. Code that
   changes LR to return elsewhere (longjmp-style unwinding, coroutines, hand-written trampolines)
   is not supported ([llvm/lib.rs](../../crates/llvm/src/lib.rs)). [correctness]
+- Memory tags are never set. IRG returns its source address, ADDG and SUBG move the address and keep
+  the source tag (their uimm4 tag offset is not applied), LDG clears the tag bits of Xt, and STG and
+  ST2G change no tag, so GMI of an untagged pointer is `Xm | 1`. The zeroing stores (STZG, STZ2G)
+  clear their granules as Arm does. A program that reads a tag, or that uses a tagged pointer
+  from IRG, sees the reference's random or stored tags differ
+  ([lift.rs](../../crates/a64/src/lift.rs) `TAG_MASK`). [correctness]
 - Pointers are never signed. PAC and AUT leave the register unchanged and XPAC clears nothing, so a
   signed value equals the pointer and authentication never fails. Branch and return forms
   (`BRAA`, `RETAA`, ...) are plain `BR`/`RET`, and `LDRAA`/`LDRAB` are plain loads from the

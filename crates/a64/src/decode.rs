@@ -253,6 +253,33 @@ pub enum Kind {
         rn: Reg,
         rm: Reg,
     },
+    /// STG, STZG, ST2G, STZ2G: tag stores with the addressing mode's writeback. Memory tags are
+    /// not kept; the zeroing forms clear `granules` 16-byte granules at the aligned address.
+    TagStore {
+        zero: bool,
+        granules: u32,
+        addr: Addr,
+    },
+    /// LDG: Rt gets the allocation tag of its granule. Memory tags are not kept, so this clears
+    /// the tag bits of Rt.
+    TagLdg {
+        rt: Reg,
+    },
+    /// IRG (`gmi` false): Rd = Rn with no tag inserted, so Rn. GMI (`gmi` true): Rd = Rm | (1 << tag of Rn).
+    TagIrg {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        gmi: bool,
+    },
+    /// ADDG and SUBG: the address moves by `off` (uimm6 << 4); the tag of Rn is kept (uimm4 is
+    /// not applied).
+    TagAddg {
+        sub: bool,
+        rd: Reg,
+        rn: Reg,
+        off: u64,
+    },
     /// CRC32{B,H,W,X} and CRC32C{..}: `sz` is log2 of the data size in bytes.
     Crc32 {
         c: bool,
@@ -591,6 +618,10 @@ fn dp_imm(pc: u64, w: u32) -> Kind {
             }
             Kind::Extr { sf, rd: rz(rd), rn: rz(rn), rm: rz(bits(w, 20, 16)), lsb }
         }
+        // ADDG / SUBG: sf=1, S=0, op = bit 30, bit 22 = 0, bits 15:14 = 0 (uimm4 is the tag offset).
+        0b011 if sf && !bit(w, 29) && !bit(w, 22) && bits(w, 15, 14) == 0 => {
+            Kind::TagAddg { sub: bit(w, 30), rd: rs(rd), rn: rs(rn), off: (bits(w, 21, 16) as u64) << 4 }
+        }
         _ => Kind::Unknown,
     }
 }
@@ -693,6 +724,13 @@ fn dp_reg(w: u32) -> Kind {
     }
     if w & 0xffe0_fc00 == 0x9ac0_3000 {
         return Kind::PacGa { rd, rn: rz(rn), rm: rs(bits(w, 20, 16)) };
+    }
+    // IRG (opcode 000100) and GMI (000101): Rn may be SP, Rm is never SP.
+    if w & 0xffe0_fc00 == 0x9ac0_1000 || w & 0xffe0_fc00 == 0x9ac0_1400 {
+        let gmi = w & 0xffe0_fc00 == 0x9ac0_1400;
+        // IRG writes Xd|SP; GMI writes Xd.
+        let rd = if gmi { rz(bits(w, 4, 0)) } else { rs(bits(w, 4, 0)) };
+        return Kind::TagIrg { rd, rn: rs(rn), rm, gmi };
     }
     if w & 0x1f00_0000 == 0x0a00_0000 {
         let opc = bits(w, 30, 29);
@@ -897,6 +935,29 @@ fn ldst(pc: u64, w: u32) -> Kind {
     if w & 0x3f20_0c00 == 0x3820_0000 {
         return ldst_atomic(w);
     }
+    // Tag instructions (FEAT_MTE): LDG is opc 01 with no index; the stores have index 01 (post),
+    // 10 (offset) or 11 (pre) and a signed offset of granules (imm9 << 4).
+    if w & 0xff20_0000 == 0xd920_0000 {
+        let opc = bits(w, 23, 22);
+        let index = bits(w, 11, 10);
+        if opc == 1 && index == 0 {
+            return Kind::TagLdg { rt: rz(rt) };
+        }
+        if index == 0 {
+            return Kind::Unknown;
+        }
+        let off = sext(bits(w, 20, 12) as u64, 9) * 16;
+        let mode = match index {
+            1 => IdxMode::Post,
+            3 => IdxMode::Pre,
+            _ => IdxMode::Offset,
+        };
+        return Kind::TagStore {
+            zero: opc & 1 != 0,
+            granules: if opc & 2 != 0 { 2 } else { 1 },
+            addr: Addr::Imm { base: rs(rn), off, mode },
+        };
+    }
     // LDRAA / LDRAB (opc key in bit 23): a 64-bit load through an authenticated base. Keys are
     // the identity, so these are plain loads from Xn|SP + a signed 10-bit offset scaled by 8.
     if w & 0xff20_0400 == 0xf820_0400 {
@@ -1026,6 +1087,50 @@ mod tests {
                 addr: Addr::Imm { base: Reg::X(4), off: 4088, mode: IdxMode::Offset }
             }
         );
+    }
+
+    #[test]
+    fn memory_tag_words() {
+        let imm = |base, off, mode| Addr::Imm { base, off, mode };
+        // stg x0, [x1]; stg x0, [x1, #16]!; stg x0, [x1], #-16
+        assert_eq!(
+            decode(0, 0xd9200820),
+            Kind::TagStore { zero: false, granules: 1, addr: imm(Reg::X(1), 0, IdxMode::Offset) }
+        );
+        assert_eq!(
+            decode(0, 0xd9201c20),
+            Kind::TagStore { zero: false, granules: 1, addr: imm(Reg::X(1), 16, IdxMode::Pre) }
+        );
+        assert_eq!(
+            decode(0, 0xd93ff420),
+            Kind::TagStore { zero: false, granules: 1, addr: imm(Reg::X(1), -16, IdxMode::Post) }
+        );
+        // stzg x2, [sp, #32]; st2g x3, [x4], #32; stz2g x5, [x6, #-48]!
+        assert_eq!(
+            decode(0, 0xd9602be2),
+            Kind::TagStore { zero: true, granules: 1, addr: imm(Reg::Sp, 32, IdxMode::Offset) }
+        );
+        assert_eq!(
+            decode(0, 0xd9a02483),
+            Kind::TagStore { zero: false, granules: 2, addr: imm(Reg::X(4), 32, IdxMode::Post) }
+        );
+        assert_eq!(
+            decode(0, 0xd9ffdcc5),
+            Kind::TagStore { zero: true, granules: 2, addr: imm(Reg::X(6), -48, IdxMode::Pre) }
+        );
+        // ldg x7, [x8, #16]
+        assert_eq!(decode(0, 0xd9601107), Kind::TagLdg { rt: Reg::X(7) });
+        // Index 00 with opc other than LDG is unallocated.
+        assert_eq!(decode(0, 0xd9200020), Kind::Unknown);
+        // irg x0, x1, x2; irg sp, sp, x2; gmi x0, x1, x2; gmi xzr, x1, x2
+        assert_eq!(decode(0, 0x9ac21020), Kind::TagIrg { rd: Reg::X(0), rn: Reg::X(1), rm: Reg::X(2), gmi: false });
+        assert_eq!(decode(0, 0x9ac213ff), Kind::TagIrg { rd: Reg::Sp, rn: Reg::Sp, rm: Reg::X(2), gmi: false });
+        assert_eq!(decode(0, 0x9ac21420), Kind::TagIrg { rd: Reg::X(0), rn: Reg::X(1), rm: Reg::X(2), gmi: true });
+        assert_eq!(decode(0, 0x9ac2143f), Kind::TagIrg { rd: Reg::Zr, rn: Reg::X(1), rm: Reg::X(2), gmi: true });
+        // addg x0, x1, #32, #5; subg sp, sp, #16, #0; addg x3, sp, #240, #15
+        assert_eq!(decode(0, 0x91821420), Kind::TagAddg { sub: false, rd: Reg::X(0), rn: Reg::X(1), off: 32 });
+        assert_eq!(decode(0, 0xd18103ff), Kind::TagAddg { sub: true, rd: Reg::Sp, rn: Reg::Sp, off: 16 });
+        assert_eq!(decode(0, 0x918f3fe3), Kind::TagAddg { sub: false, rd: Reg::X(3), rn: Reg::Sp, off: 240 });
     }
 
     #[test]

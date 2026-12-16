@@ -10,7 +10,9 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   division with Arm semantics, bit and byte reversal, loads and stores (all addressing modes,
   pairs, sign extension), direct, indirect and tail calls, conditional branches, SVC, MRS/MSR of
   NZCV and TPIDR, barriers. Pointer authentication (PAuth): pointers are never signed, so PAC/AUT
-  are the identity, and the branch, return and LDRAA/LDRAB forms are plain ones
+  are the identity, and the branch, return and LDRAA/LDRAB forms are plain ones. Memory tagging
+  (MTE): no tags are stored, so IRG/ADDG/SUBG/LDG/GMI and the tag stores are modelled without tag
+  memory
   ([debt.md](dev/debt.md#cpu-front-end-aarch64)).
 - Exclusives (LDXR/STXR and pairs, CLREX) through a per-thread monitor in the context and a
   compare-and-exchange; LDAR/STLR as sequentially consistent accesses, LDAPR as acquire; LSE CAS,
@@ -38,7 +40,7 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   (raw and zstd members, per-file SHA-256, program selection as Eglantine does), NSO with ZBIC
   segments. `theseus title` and `theseus stats` run on four dumps: the modules load, every segment
   hash matches, and discovery reaches 85% to 95% of the executable words. The undecoded words are
-  mostly zero words and data reached by traversal, plus MTE instructions
+  mostly zero words and data reached by traversal, plus SIMD by-element instructions
   ([debt.md](dev/debt.md#cpu-front-end-aarch64)). No OS layer or NVN2 yet.
 - `switch1` loader ([packs/source/switch1](../packs/source/switch1/README.md)): NSP, NCA3
   (header and section decryption, key area and common-ticket title keys), ExeFS, NSO (LZ4), an

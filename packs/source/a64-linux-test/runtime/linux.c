@@ -6,6 +6,7 @@
 
 #include <sched.h>
 #include <stdint.h>
+#include <sys/mman.h>
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -141,6 +142,16 @@ void plat_svc(ThCtx *c, uint32_t imm) {
     case 220: // clone
         c->x[0] = sys_clone(c);
         return;
+    case 222: { // mmap: anonymous private memory only. PROT_MTE (0x20) is dropped: tags are not kept.
+        int prot = (int)c->x[2] & ~0x20;
+        if (!(c->x[3] & 0x20) || c->x[4] != (uint64_t)-1) // MAP_ANONYMOUS, fd -1
+            rt_fatal("a64-linux-test: mmap of a file");
+        void *p = mmap(NULL, (size_t)c->x[1], prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED)
+            rt_fatal("a64-linux-test: mmap failed");
+        c->x[0] = (uint64_t)p;
+        return;
+    }
     }
     rt_fatal("a64-linux-test: unsupported syscall %llu at %#llx", (unsigned long long)c->x[8],
              (unsigned long long)c->pc);

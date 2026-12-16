@@ -4,6 +4,9 @@ use crate::decode::*;
 use gir::{BinOp, BlockId, Builder, Function, Loc, Ord, Pred, RmwOp, Term, Ty, UnOp, Val};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The memory tag: bits 59:56 of an address.
+const TAG_MASK: u64 = 0x0f00_0000_0000_0000;
+
 #[path = "lift_simd.rs"]
 mod lift_simd;
 
@@ -551,6 +554,58 @@ impl Lifter<'_> {
                 let a = self.read(rn, true);
                 let b = self.read(rm, true);
                 let r = self.b.helper(crate::helpers::PACGA, &[a, b], Ty::I64);
+                self.write(rd, r);
+            }
+            Kind::TagStore { zero, granules, addr } => {
+                let (a, wb) = self.address(&addr);
+                if zero {
+                    // The granule that holds the address is cleared; the tag is not stored.
+                    let mask = self.k(Ty::I64, (!15u64) as u128);
+                    let base = self.b.and(a, mask);
+                    let z = self.k(Ty::I64, 0);
+                    for i in 0..2 * granules {
+                        let off = self.k(Ty::I64, 8 * i as u128);
+                        let p = self.b.add(base, off);
+                        self.b.store(p, z);
+                    }
+                }
+                if let Some((base, nv)) = wb {
+                    self.write(base, nv);
+                }
+            }
+            Kind::TagLdg { rt } => {
+                let v = self.read(rt, true);
+                let mask = self.k(Ty::I64, (!TAG_MASK) as u128);
+                let v = self.b.and(v, mask);
+                self.write(rt, v);
+            }
+            Kind::TagIrg { rd, rn, rm, gmi } => {
+                let n = self.read(rn, true);
+                let r = if gmi {
+                    // Rm | (1 << tag(Rn)).
+                    let m = self.read(rm, true);
+                    let s = self.k(Ty::I64, 56);
+                    let t = self.b.lshr(n, s);
+                    let nib = self.k(Ty::I64, 0xf);
+                    let t = self.b.and(t, nib);
+                    let one = self.k(Ty::I64, 1);
+                    let bit = self.b.shl(one, t);
+                    self.b.or(m, bit)
+                } else {
+                    // No tag is inserted, so the address is returned unchanged.
+                    n
+                };
+                self.write(rd, r);
+            }
+            Kind::TagAddg { sub, rd, rn, off } => {
+                let n = self.read(rn, true);
+                let o = self.k(Ty::I64, off as u128);
+                let moved = if sub { self.b.sub(n, o) } else { self.b.add(n, o) };
+                let tag_mask = self.k(Ty::I64, TAG_MASK as u128);
+                let tag = self.b.and(n, tag_mask);
+                let addr_mask = self.k(Ty::I64, (!TAG_MASK) as u128);
+                let addr = self.b.and(moved, addr_mask);
+                let r = self.b.or(addr, tag);
                 self.write(rd, r);
             }
             Kind::Barrier => self.b.fence(),

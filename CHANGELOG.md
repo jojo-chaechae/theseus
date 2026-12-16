@@ -18,6 +18,11 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   returns, and `LDRAA`/`LDRAB`. Pointers are never signed, so these are the identity (see
   debt.md). `difftest` covers them in `t_pauth.c`.
 
+- AArch64 memory tagging decodes: IRG, GMI, ADDG, SUBG, LDG and the tag stores (STG, STZG, ST2G,
+  STZ2G) with their addressing modes. No tags are stored (see debt.md); the zeroing stores clear
+  their granules. `difftest` covers them in `t_mte.c`, which needs the Linux test runtime's
+  anonymous `mmap`.
+
 - `theseus build --target android-arm64` builds a static bionic executable (API 30) with the NDK
   named by `ANDROID_NDK_HOME`; `tools/difftest.py --target android-arm64` runs the test programs
   under qemu-aarch64. No device or APK packaging yet.
