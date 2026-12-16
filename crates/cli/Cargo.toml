@@ -17,3 +17,4 @@ theseus-image.workspace = true
 theseus-shaders.workspace = true
 theseus-switch1.workspace = true
 theseus-switch1-gpu.workspace = true
+theseus-switch2.workspace = true

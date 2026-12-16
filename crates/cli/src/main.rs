@@ -18,9 +18,11 @@ usage:
                  [--opt <level>] [--roots <file>] [--miss-log <path>] [--interp-only]
                  [--full-sync]
   theseus title  <nsp> [--update <nsp>]       a Switch title's program ID and modules
+  theseus title  <nup>                        a Switch 2 title's program ID and modules
   theseus dump   <image> -o <dir>              each segment's bytes (<vaddr>.bin) and the symbols,
                                                for reading with other tools; nothing is lifted
-  theseus stats   <image> [--roots <file>] [--all]   functions, instructions, unsupported words
+  theseus stats   <image> [--roots <file>] [--all] [--rank]   functions, instructions, unsupported
+                                               words (--rank: by how often each word occurs)
   theseus shaders <image> [-o <dir>] [--target <t>]  extract and compile shaders ahead of time
   theseus package <elf> -o <pkg> [--work <dir>]  a PS4 program linked as an application (for
                                                test programs; `build --target ps4-pkg` does this)
@@ -145,9 +147,9 @@ fn load(a: &Args) -> Result<(PathBuf, image::Image), String> {
 // module together before resolving hooks, applying relocations or lifting instructions.
 const PKG_CODE_SLIDE: u64 = 0x4000_0000 - switch1::title::CODE_BASE;
 
-fn place_modules(title: &mut switch1::title::Title, target: Target) {
+fn place_modules(modules: &mut [(u64, switch1::nso::Nso)], target: Target) {
     if target == Target::Ps4Pkg {
-        for (base, _) in &mut title.modules {
+        for (base, _) in modules {
             *base += PKG_CODE_SLIDE;
         }
     }
@@ -170,7 +172,7 @@ fn load_guest(a: &Args, target: Target) -> Result<Guest, String> {
     let path = std::fs::canonicalize(p).map_err(|e| format!("{p}: {e}"))?;
     let (img, run, pack, config, title) = if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("nsp")) {
         let mut t = load_switch1(a, &path)?;
-        place_modules(&mut t, target);
+        place_modules(&mut t.modules, target);
         let modules = t
             .modules
             .iter()
@@ -178,6 +180,15 @@ fn load_guest(a: &Args, target: Target) -> Result<Guest, String> {
             .collect();
         let config = t.platform_config().map_err(|e| e.to_string())?;
         (t.image(), Some(t.runtime_image()), "switch1", config, Some((t.program_id, modules)))
+    } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("nup")) {
+        let mut t = switch2::title::open(&path).map_err(|e| e.to_string())?;
+        place_modules(&mut t.modules, target);
+        let modules = t
+            .modules
+            .iter()
+            .map(|(base, m)| gamepack::Module { name: m.name.clone(), base: *base, build_id: m.build_id.to_vec() })
+            .collect();
+        (t.image(), Some(t.runtime_image()), "switch2", Vec::new(), Some((t.program_id, modules)))
     } else {
         (image::Image::load(&path).map_err(|e| e.to_string())?, None, "a64-linux-test", Vec::new(), None)
     };
@@ -210,11 +221,33 @@ fn package(args: &[String]) -> Result<(), String> {
 fn title(args: &[String]) -> Result<(), String> {
     let a = Args::parse(args, &LOAD_OPTS);
     let p = a.positional.first().ok_or("no NSP given")?;
+    if Path::new(p).extension().is_some_and(|x| x.eq_ignore_ascii_case("nup")) {
+        return title_switch2(Path::new(p));
+    }
     let keys = keys_path(&a)?;
     let keys = switch1::keys::Keys::load(&keys).map_err(|e| e.to_string())?;
     let update = a.value("--update").map(PathBuf::from);
     let t = switch1::title::open(Path::new(p), update.as_deref(), &keys).map_err(|e| e.to_string())?;
     println!("program {:016x}", t.program_id);
+    for (base, m) in &t.modules {
+        let id: String = m.build_id.iter().map(|b| format!("{b:02x}")).collect();
+        println!("  {:<8} {base:#011x}  {:#9x} bytes  build {id}", m.name, m.size());
+    }
+    println!("{:?}", t.meta().map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+fn title_switch2(path: &Path) -> Result<(), String> {
+    let t = switch2::title::open(path).map_err(|e| e.to_string())?;
+    println!("program {:016x} version {}", t.program_id, t.version);
+    let n = &t.names;
+    for (label, value) in
+        [("title", &n.title), ("publisher", &n.publisher), ("display", &n.display_version), ("dump", &n.source_dump)]
+    {
+        if !value.is_empty() {
+            println!("  {label}: {value}");
+        }
+    }
     for (base, m) in &t.modules {
         let id: String = m.build_id.iter().map(|b| format!("{b:02x}")).collect();
         println!("  {:<8} {base:#011x}  {:#9x} bytes  build {id}", m.name, m.size());
@@ -708,6 +741,22 @@ fn stats(args: &[String]) -> Result<(), String> {
         unknown.len()
     );
     let shown = if a.flag("--all") { unknown.len() } else { 50 };
+    if a.flag("--rank") {
+        // Each distinct word once, most frequent first (ties by word), with its first address.
+        let mut by_word: std::collections::BTreeMap<u32, (usize, u64)> = std::collections::BTreeMap::new();
+        for &(pc, w) in &unknown {
+            let e = by_word.entry(w).or_insert((0, pc));
+            e.0 += 1;
+            e.1 = e.1.min(pc);
+        }
+        let mut ranked: Vec<(u32, usize, u64)> = by_word.into_iter().map(|(w, (n, pc))| (w, n, pc)).collect();
+        ranked.sort_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(&y.0)));
+        println!("{} distinct unsupported words", ranked.len());
+        for (w, n, pc) in ranked.iter().take(shown) {
+            println!("  {n:>7}  {w:08x}  first at {pc:#x}");
+        }
+        return Ok(());
+    }
     for (pc, w) in unknown.iter().take(shown) {
         println!("  {pc:#x}: {w:08x}");
     }
@@ -889,6 +938,9 @@ fn build(args: &[String]) -> Result<(), String> {
         ],
     );
     let t = Target::of(&a)?;
+    if a.positional.first().is_some_and(|p| Path::new(p).extension().is_some_and(|x| x.eq_ignore_ascii_case("nup"))) {
+        return Err("build: Switch 2 titles have no runtime yet; `theseus title` and `theseus stats` read them".into());
+    }
     let Guest { path, img, run, pack, config, title } = load_guest(&a, t)?;
     let game = match &title {
         Some((program, modules)) => gamepack::select(&gamepack::packs_dir(), *program, modules)?,
@@ -1157,9 +1209,9 @@ fn package_moves_modules_and_original_roots_together() {
         npdm: vec![],
         modules: vec![(CODE_BASE, module("rtld")), (CODE_BASE + 0x3000, module("main"))],
     };
-    place_modules(&mut title, Target::Ps4);
+    place_modules(&mut title.modules, Target::Ps4);
     assert_eq!(title.image().entry, CODE_BASE);
-    place_modules(&mut title, Target::Ps4Pkg);
+    place_modules(&mut title.modules, Target::Ps4Pkg);
     let img = title.image();
     assert_eq!(img.entry, 0x4000_0000);
     assert_eq!(title.runtime_image().entry, img.entry);
