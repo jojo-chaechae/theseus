@@ -10,3 +10,4 @@ name = "horizon"
 
 [dependencies]
 theseus-image.workspace = true
+sha2 = "0.10"

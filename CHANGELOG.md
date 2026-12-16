@@ -8,6 +8,15 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   named by `ANDROID_NDK_HOME`; `tools/difftest.py --target android-arm64` runs the test programs
   under qemu-aarch64. No device or APK packaging yet.
 
+- `horizon` NSO segments flagged ZBIC (bit 7 of the flags) are decoded with a clean-room ZBIC zstd
+  decoder (`packs/source/horizon/src/zstd.rs`, from Longshot, GPL-3.0). Every segment's SHA-256 is
+  checked against the decompressed bytes, for both codecs.
+
+- `switch2` source pack (loader only): reads `.nup` title containers (superblock, SHA-256-checked
+  TOC, raw and zstd members, per-file hashes), selects the program as Eglantine does (a standalone
+  update boots alone; an update's ExeFS overrides the base's), and places its NSO modules as
+  `switch1` does. Keys are not needed. See [packs/source/switch2](packs/source/switch2/README.md).
+
 - `crates/vulkan::Gpu::headless` requests Vulkan 1.1 and enables `VK_EXT_custom_border_color`
   only after checking the extension, Vulkan 1.1 feature-query entrypoint and both feature bits.
 

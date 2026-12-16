@@ -6,6 +6,7 @@ members = [
     "packs/source/switch1",
     "packs/source/switch1/gpu",
     "packs/source/switch1/rt",
+    "packs/source/switch2",
 ]
 
 [workspace.package]
@@ -26,6 +27,7 @@ theseus-sdl = { path = "crates/sdl" }
 theseus-vulkan = { path = "crates/vulkan" }
 theseus-horizon = { path = "packs/source/horizon" }
 theseus-switch1 = { path = "packs/source/switch1" }
+theseus-switch2 = { path = "packs/source/switch2" }
 theseus-switch1-gpu = { path = "packs/source/switch1/gpu" }
 
 [profile.release]

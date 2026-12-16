@@ -6,6 +6,7 @@
 pub mod modules;
 pub mod npdm;
 pub mod nso;
+pub mod zstd;
 
 use std::fmt;
 

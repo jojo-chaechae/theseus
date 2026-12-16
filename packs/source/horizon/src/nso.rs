@@ -1,6 +1,7 @@
 //! NSO executables: three segments (text, rodata, data) plus bss, optionally LZ4-compressed.
 
 use crate::{Result, err, u32le};
+use sha2::{Digest, Sha256};
 
 pub struct Nso {
     pub name: String,
@@ -25,7 +26,18 @@ impl Nso {
             let Some(src) = b.get(file_off..file_off + stored) else {
                 return err(format!("{name}: segment {i} out of the file"));
             };
-            let data = if flags & (1 << i) != 0 { lz4_block(src, size)? } else { src.to_vec() };
+            let data = if flags & (1 << i) == 0 {
+                src.to_vec()
+            } else if flags & ZBIC_FLAG != 0 {
+                crate::zstd::decompress(crate::zstd::Dialect::Zbic, src, size)
+                    .map_err(|e| crate::Error(format!("{name}: segment {i}: ZBIC: {e}")))?
+            } else {
+                lz4_block(src, size).map_err(|e| crate::Error(format!("{name}: segment {i}: {}", e.0)))?
+            };
+            // The header holds each segment's SHA-256, of the decompressed bytes.
+            if Sha256::digest(&data)[..] != b[0xa0 + i * 0x20..0xc0 + i * 0x20] {
+                return err(format!("{name}: segment {i} fails its SHA-256"));
+            }
             *seg = (mem_off, data);
         }
         Ok(Nso {
@@ -42,6 +54,10 @@ impl Nso {
         (off + d.len() as u64 + self.bss_size).next_multiple_of(0x1000)
     }
 }
+
+/// NSO header flags bit 7: the compressed segments are ZBIC (zstd frames whose magic number is
+/// "ZBIC" in place of zstd's), as Switch 2 titles use.
+const ZBIC_FLAG: u32 = 1 << 7;
 
 /// LZ4 block format, decompressed to exactly `out_len` bytes.
 pub fn lz4_block(src: &[u8], out_len: usize) -> Result<Vec<u8>> {

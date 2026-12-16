@@ -27,6 +27,11 @@ AnyPS5's `TechnicalDebt.md`.
 - CRC32, AES, SHA-1/SHA-256 and polynomial multiplies are runtime calls (`rt_helper`) computed in
   portable Rust, an instruction at a time; x86 hosts could use SSE4.2 `crc32`, AES-NI and
   PCLMULQDQ inline ([helpers.rs](../../crates/a64/src/helpers.rs)). [perf]
+- On `switch2` titles the undecoded words are: PAuth (ARMv8.3, FEAT_PAuth: PACIA, PACIB,
+  PACGA, AUTxx, XPACI; `dac1xxxx` and `9ad1xxxx`), MTE (ARMv8.5, FEAT_MTE: STG, `d9200xxx`), and
+  Advanced SIMD by element (base ARMv8.0: SQDMLAL, `0f40xxxx` and `0f41xxxx`). Four Advanced SIMD words
+  (`6e83xxxx`, `6ef8fxxx`) are not yet classified against the tables. These trap when reached.
+  Zero words and `00008002` are data reached by discovery, not instructions. [correctness]
 - IC IVAU does not invalidate lifted code (see the runtime's code-at-run-time entry). [correctness]
 - FPSR is stored and read back, but no instruction sets its exception flags or QC: saturation and
   FP exceptions are never recorded ([lift_simd.rs](../../crates/a64/src/lift_simd.rs)). [silent-stub]
@@ -393,6 +398,13 @@ AnyPS5's `TechnicalDebt.md`.
   half-resolution sky no longer covers the frame (see the changelog); the interior looked dark and
   Link was not cel-shaded before. [correctness]
 - Real dumps are not part of any automated test. [test-gap]
+
+## Source pack: switch2
+
+- The `.nup` loader has no keys and reads the containers in place. Its TOC and member hashes are
+  verified, and the ZBIC segment decoder is verified against the segment hashes of four dumps.
+  Standalone update programs boot; add-on packages are not loaded. [correctness]
+- No OS layer, NVN2 or SM86 shader path yet: `theseus build` refuses `.nup` inputs. [builder]
 
 ## Source pack: a64-linux-test
 
