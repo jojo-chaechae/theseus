@@ -201,7 +201,18 @@ int pal_wait(uint32_t *addr, uint32_t expected, int64_t timeout_ns) {
 
 void pal_wake(uint32_t *addr, int32_t n) { syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0); }
 
-_Noreturn void pal_exit(int code) { _exit(code); }
+#if defined(__ANDROID__)
+// Defined by the APK's app shell (android_activity.c) and absent from the static executable: it
+// drains the program's output before the process ends.
+extern void theseus_android_exit(int code) __attribute__((weak));
+#endif
+
+_Noreturn void pal_exit(int code) {
+#if defined(__ANDROID__)
+    if (theseus_android_exit) theseus_android_exit(code);
+#endif
+    _exit(code);
+}
 
 static void (*fault_report)(uint64_t addr, uint64_t pc, int bus);
 

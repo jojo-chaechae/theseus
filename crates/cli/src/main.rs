@@ -32,12 +32,16 @@ build options:
   --target <name>  linux-x64 (the default); ps4: an ELF-loader payload that carries its guest
                    image, built with the OpenOrbis toolchain (OO_PS4_TOOLCHAIN) and the runtime
                    library tools/ps4-rtlib.sh builds; or ps4-pkg: the same as an installable
-                   fake package (-o <name>.pkg), for tools/ps4-pkg.py; or android-arm64: a static
-                   bionic executable (API 30): the runtime and the link use the NDK's clang
-                   (ANDROID_NDK_HOME), the lifted code the host clang or --cc; the runtime library
-                   is tools/android-rtlib.sh's
+                   fake package (-o <name>.pkg), for tools/ps4-pkg.py; or android-arm64 and
+                   android-x64: a static bionic executable (API 30): the runtime and the link use
+                   the NDK's clang (ANDROID_NDK_HOME), the lifted code the host clang or --cc; the
+                   runtime library is tools/android-rtlib.sh's (arm64 or x64); or
+                   android-arm64-apk and android-x64-apk: the same code as a shared library in a
+                   debug-signed APK (-o <name>.apk) that NativeActivity loads, for
+                   tools/difftest.py --target android-x64-apk
   --miss-log <path> where the built program logs code it had to interpret (default: <exe>.misses;
-                   for ps4 and ps4-pkg, /data/theseus/<exe name>.misses on the console)
+                   for ps4 and ps4-pkg, /data/theseus/<exe name>.misses on the console; for APKs,
+                   a file in the app's files directory, read back with run-as)
   --roots <file>   extra function starts, one hex address per line ('#' starts a comment);
                    the <exe>.misses log a built program writes is in this format
   --keys <file>    console keys for Switch titles (default: ~/.switch/prod.keys)
@@ -50,7 +54,9 @@ build options:
 
 environment:
   OO_PS4_TOOLCHAIN  the OpenOrbis PS4 toolchain, for --target ps4 and ps4-pkg
-  ANDROID_NDK_HOME  the Android NDK, for --target android-arm64
+  ANDROID_NDK_HOME  the Android NDK, for the android targets
+  ANDROID_HOME     the Android SDK (or ANDROID_SDK_ROOT), for the APK targets: aapt2, zipalign,
+                    apksigner and android.jar; default: the SDK the NDK lives in
   THESEUS_RUNTIME   runtime source folder (default: the repository's runtime/)
   THESEUS_RTLIB     the runtime's Rust half, libtheseus_rt.a or a platform pack's
                     (libtheseus_switch1_rt.a; default: next to this executable)
@@ -389,14 +395,26 @@ enum Target {
     /// A PS4 fake package (fpkg): an installed application, with far more memory than a payload.
     Ps4Pkg,
     /// An Android executable on arm64, linked statically against bionic (tools/difftest.py runs it
-    /// under qemu-aarch64; a device needs the APK packager).
+    /// under qemu-aarch64).
     AndroidArm64,
+    /// The same executable for x86-64 Android (emulators, ChromeOS); the same code path.
+    AndroidX64,
+    /// An APK for arm64 Android: the program as a shared library that NativeActivity loads
+    /// (runtime/pal/android_activity.c), packaged and debug-signed by `android_package`.
+    AndroidArm64Apk,
+    /// The APK for x86-64 Android, for the emulator that tools/difftest.py --target android-x64-apk
+    /// runs on.
+    AndroidX64Apk,
 }
 
-/// The bionic API level android-arm64 compiles against. 30 (Android 11) is the lowest at which the
-/// POSIX PAL compiles unchanged: pal_shm_new uses memfd_create, which bionic declares from 30.
+/// The bionic API level the android targets compile against. 30 (Android 11) is the lowest at which
+/// the POSIX PAL compiles unchanged: pal_shm_new uses memfd_create, which bionic declares from 30.
 /// Below it the PAL would need a syscall fallback.
 const ANDROID_API: u32 = 30;
+
+/// The package name every android APK is built with. One name: a new build replaces the last one
+/// installed (tools/difftest.py installs each program over the previous).
+const APK_PACKAGE: &str = "org.theseus.guest";
 
 impl Target {
     fn of(a: &Args) -> Result<Target, String> {
@@ -405,7 +423,13 @@ impl Target {
             "ps4" => Ok(Target::Ps4),
             "ps4-pkg" => Ok(Target::Ps4Pkg),
             "android-arm64" => Ok(Target::AndroidArm64),
-            t => Err(format!("unknown target {t} (linux-x64, ps4, ps4-pkg or android-arm64)")),
+            "android-x64" => Ok(Target::AndroidX64),
+            "android-arm64-apk" => Ok(Target::AndroidArm64Apk),
+            "android-x64-apk" => Ok(Target::AndroidX64Apk),
+            t => Err(format!(
+                "unknown target {t} (linux-x64, ps4, ps4-pkg, android-arm64, android-x64, android-arm64-apk \
+                 or android-x64-apk)"
+            )),
         }
     }
     // The uploaded package occupies <name>.pkg. Share <name>/ with the payload build.
@@ -425,10 +449,34 @@ impl Target {
             Target::Ps4 => "ps4",
             Target::Ps4Pkg => "ps4-pkg",
             Target::AndroidArm64 => "android-arm64",
+            Target::AndroidX64 => "android-x64",
+            Target::AndroidArm64Apk => "android-arm64-apk",
+            Target::AndroidX64Apk => "android-x64-apk",
         }
     }
     fn is_ps4(self) -> bool {
         matches!(self, Target::Ps4 | Target::Ps4Pkg)
+    }
+    fn is_android(self) -> bool {
+        self.android_arch().is_some()
+    }
+    fn is_apk(self) -> bool {
+        matches!(self, Target::AndroidArm64Apk | Target::AndroidX64Apk)
+    }
+    /// The machine of an android target, as its Rust and clang triples name it.
+    fn android_arch(self) -> Option<&'static str> {
+        match self {
+            Target::AndroidArm64 | Target::AndroidArm64Apk => Some("aarch64"),
+            Target::AndroidX64 | Target::AndroidX64Apk => Some("x86_64"),
+            _ => None,
+        }
+    }
+    /// The APK's library folder for this target's ABI.
+    fn apk_abi(self) -> &'static str {
+        match self.android_arch() {
+            Some("aarch64") => "arm64-v8a",
+            _ => "x86_64",
+        }
     }
 }
 
@@ -489,11 +537,20 @@ fn cc_flags(a: &Args, t: Target) -> Result<(String, Vec<String>), String> {
                     .map(String::from),
             );
         }
-        // The NDK's sysroot for this API, so that the host's headers and libraries are not used.
-        Target::AndroidArm64 => {
+        // The NDK's sysroot for this API, so that the host's headers and libraries are not used. The
+        // x86-64 flags are those of linux-x64: bionic has no libatomic for 16-byte compare-and-exchange.
+        Target::AndroidArm64 | Target::AndroidArm64Apk | Target::AndroidX64 | Target::AndroidX64Apk => {
             let tc = android_toolchain()?;
-            args.push(format!("--target=aarch64-linux-android{ANDROID_API}"));
+            let arch = t.android_arch().expect("an android target has an arch");
+            args.push(format!("--target={arch}-linux-android{ANDROID_API}"));
             args.push(format!("--sysroot={}", tc.join("sysroot").display()));
+            if arch == "x86_64" {
+                args.extend(["-mcx16".into(), "-mfma".into()]);
+            }
+            // The APK's program is a shared library.
+            if t.is_apk() {
+                args.push("-fPIC".into());
+            }
         }
     }
     Ok((cc, args))
@@ -511,7 +568,7 @@ fn cc_command(a: &Args, t: Target) -> Result<Command, String> {
 /// sysroot's libunwind and libgcc are on that driver's search path, not a host clang's. `--cc`
 /// and the host default apply to the lifted code only (see `cc_flags`).
 fn build_driver(a: &Args, t: Target) -> Result<Command, String> {
-    if t != Target::AndroidArm64 {
+    if !t.is_android() {
         return cc_command(a, t);
     }
     let (_, args) = cc_flags(a, t)?;
@@ -811,19 +868,18 @@ fn runtime_dir() -> PathBuf {
 /// The runtime's Rust half, built by cargo next to the `theseus` executable: crates/rt, or a
 /// platform pack's own library that contains it, with the system libraries that library needs.
 /// For ps4, crates/rt built for the console by tools/ps4-rtlib.sh, in the same target folder; for
-/// android-arm64, built for that triple by tools/android-rtlib.sh.
+/// the android targets, built for that triple by tools/android-rtlib.sh.
 fn rtlib(pack: &str, t: Target) -> Result<(PathBuf, &'static [&'static str]), String> {
-    let (name, libs): (_, &[&str]) = match (pack, t) {
+    if pack == "switch1" && t.is_android() {
+        return Err("switch1 has no android build yet (its runtime needs SDL and Vulkan for that target)".into());
+    }
+    let android_lib = t.android_arch().map(|arch| format!("{arch}-linux-android/release/libtheseus_rt.a"));
+    let (name, libs): (&str, &[&str]) = match (pack, t) {
         ("switch1", Target::LinuxX64) => ("libtheseus_switch1_rt.a", &["-lSDL3"]),
         (_, Target::LinuxX64) => ("libtheseus_rt.a", &[]),
-        ("switch1", Target::AndroidArm64) => {
-            return Err(
-                "switch1 has no android-arm64 build yet (its runtime needs SDL and Vulkan for that target)".into()
-            );
-        }
-        (_, Target::AndroidArm64) => ("aarch64-linux-android/release/libtheseus_rt.a", &[]),
         ("switch1", _) => ("x86_64-theseus-ps4/release/libtheseus_switch1_rt.a", &[]),
-        (_, _) => ("x86_64-theseus-ps4/release/libtheseus_rt.a", &[]),
+        (_, Target::Ps4 | Target::Ps4Pkg) => ("x86_64-theseus-ps4/release/libtheseus_rt.a", &[]),
+        (_, _) => (android_lib.as_deref().expect("an android target has a library"), &[]),
     };
     let linked = std::env::var_os("THESEUS_PS4_VULKAN")
         .filter(|_| pack == "switch1" && t == Target::Ps4Pkg)
@@ -835,7 +891,7 @@ fn rtlib(pack: &str, t: Target) -> Result<(PathBuf, &'static [&'static str]), St
             let dir = exe.parent().ok_or("locating the theseus executable")?;
             match t {
                 Target::LinuxX64 => dir.join(name),
-                Target::Ps4 | Target::Ps4Pkg | Target::AndroidArm64 => dir.join("..").join(name),
+                _ => dir.join("..").join(name),
             }
         }
     };
@@ -843,7 +899,7 @@ fn rtlib(pack: &str, t: Target) -> Result<(PathBuf, &'static [&'static str]), St
         let how = match t {
             Target::LinuxX64 => "build the workspace",
             Target::Ps4 | Target::Ps4Pkg => "run tools/ps4-rtlib.sh",
-            Target::AndroidArm64 => "run tools/android-rtlib.sh",
+            _ => "run tools/android-rtlib.sh",
         };
         return Err(format!("runtime library {} not found ({how}, or set THESEUS_RTLIB)", p.display()));
     }
@@ -872,16 +928,7 @@ fn ps4_link_args(cmd: &mut Command, t: Target, work: &Path, image: &Path) -> Res
                 .map_err(|e| format!("{}: {e}", link.display()))?;
         }
     }
-    // The guest image, carried in the program: the payload runs without the build's files.
-    let asm = work.join("image.S");
-    let text = format!(
-        ".section .rodata.theseus_image,\"a\"\n.globl theseus_image_data\n.balign 16\ntheseus_image_data:\n\
-         .incbin \"{}\"\n.Lend:\n.globl theseus_image_size\n.balign 8\ntheseus_image_size:\n\
-         .quad .Lend - theseus_image_data\n",
-        image.display()
-    );
-    std::fs::write(&asm, text).map_err(|e| format!("{}: {e}", asm.display()))?;
-    cmd.arg(&asm).arg("-isystem").arg(tc.join("include")).arg(format!("--sysroot={}", tc.display()));
+    cmd.arg(image_asm(work, image)?).arg("-isystem").arg(tc.join("include")).arg(format!("--sysroot={}", tc.display()));
     cmd.args(["-nostdlib", "-fuse-ld=lld", "-Wl,-pie,--no-dynamic-linker,-e,_start,--gc-sections"]);
     if t == Target::Ps4 {
         cmd.args(["-Wl,-z,max-page-size=0x4000,-z,separate-code"]);
@@ -904,6 +951,20 @@ fn ps4_link_args(cmd: &mut Command, t: Target, work: &Path, image: &Path) -> Res
     }
     cmd.arg(tc.join("lib/libclang_rt.builtins-x86_64.a"));
     Ok(())
+}
+
+/// Assembly that carries the guest image in the program (theseus_image_data, theseus_image_size): a
+/// payload or an APK runs without the build's files.
+fn image_asm(work: &Path, image: &Path) -> Result<PathBuf, String> {
+    let asm = work.join("image.S");
+    let text = format!(
+        ".section .rodata.theseus_image,\"a\"\n.globl theseus_image_data\n.balign 16\ntheseus_image_data:\n\
+         .incbin \"{}\"\n.Lend:\n.globl theseus_image_size\n.balign 8\ntheseus_image_size:\n\
+         .quad .Lend - theseus_image_data\n",
+        image.display()
+    );
+    std::fs::write(&asm, text).map_err(|e| format!("{}: {e}", asm.display()))?;
+    Ok(asm)
 }
 
 /// The source platform pack's runtime half for this image. Only one exists so far.
@@ -952,6 +1013,9 @@ fn build(args: &[String]) -> Result<(), String> {
     let out = PathBuf::from(a.value("-o").ok_or("build needs -o <exe>")?);
     let exe_name = out.file_name().map_or("".into(), |n| n.to_string_lossy().into_owned());
     let data_name = t.data_name(&exe_name)?;
+    if t.is_apk() && out.extension().is_none_or(|x| x != "apk") {
+        return Err(format!("{} output must be <name>.apk", t.name()));
+    }
     let work = match a.value("--work") {
         Some(w) => PathBuf::from(w),
         None => PathBuf::from(format!("{}.work", out.display())),
@@ -1002,14 +1066,18 @@ fn build(args: &[String]) -> Result<(), String> {
         // Where the runtime looks for the files written beside the image (romfs.bin, fonts.bin,
         // save data). The ps4 build embeds the image itself; the runner sends the rest
         // (tools/ps4-run.py or tools/ps4-pkg.py).
-        image_path: match t {
-            Target::LinuxX64 | Target::AndroidArm64 => image_path.display().to_string(),
-            Target::Ps4 | Target::Ps4Pkg => format!("/data/theseus/{data_name}/guest.elf"),
+        image_path: if t.is_ps4() {
+            format!("/data/theseus/{data_name}/guest.elf")
+        } else {
+            image_path.display().to_string()
         },
         miss_log: match (a.value("--miss-log"), t) {
             (Some(m), _) => m.to_string(),
-            (None, Target::LinuxX64 | Target::AndroidArm64) => format!("{}.misses", out_abs.display()),
+            // An APK's log is a file name: the app puts it in its files directory (see
+            // runtime/pal/android_activity.c), and tools/difftest.py reads it from there.
+            (None, _) if t.is_apk() => format!("{exe_name}.misses"),
             (None, Target::Ps4 | Target::Ps4Pkg) => format!("/data/theseus/{exe_name}.misses"),
+            (None, _) => format!("{}.misses", out_abs.display()),
         },
         sync: sync_policy(&a),
         platform_config: config,
@@ -1031,8 +1099,13 @@ fn build(args: &[String]) -> Result<(), String> {
         Target::LinuxX64 => cmd.arg("-DTHESEUS_PAL_POSIX").arg(rt.join("pal/posix.c")),
         Target::Ps4 => cmd.arg("-DTHESEUS_PAL_ORBIS").arg(rt.join("pal/orbis.c")),
         Target::Ps4Pkg => cmd.args(["-DTHESEUS_PAL_ORBIS", "-DTHESEUS_PAL_ORBIS_APP"]).arg(rt.join("pal/orbis.c")),
-        Target::AndroidArm64 => cmd.arg("-DTHESEUS_PAL_POSIX").arg(rt.join("pal/posix.c")),
+        Target::AndroidArm64 | Target::AndroidX64 | Target::AndroidArm64Apk | Target::AndroidX64Apk => {
+            cmd.arg("-DTHESEUS_PAL_POSIX").arg(rt.join("pal/posix.c"))
+        }
     };
+    if t.is_apk() {
+        cmd.arg(rt.join("pal/android_activity.c"));
+    }
     if t.is_ps4() {
         cmd.arg(rt.join("pal/orbis_media.c"));
     }
@@ -1063,15 +1136,28 @@ fn build(args: &[String]) -> Result<(), String> {
         Target::Ps4 | Target::Ps4Pkg => ps4_link_args(&mut cmd, t, &work, &image_path)?,
         // Static, so that the executable runs without bionic's dynamic linker, which a device
         // would not have for it. 16 KiB segments run on 4 KiB and 16 KiB page kernels alike.
-        Target::AndroidArm64 => {
+        Target::AndroidArm64 | Target::AndroidX64 => {
             cmd.args(["-static", "-Wl,-z,max-page-size=16384", "-lm"]);
+        }
+        // The program is a shared library that NativeActivity loads. The guest image is carried in it
+        // (the APK has no other files), and liblog carries the program's stdout and stderr to logcat.
+        Target::AndroidArm64Apk | Target::AndroidX64Apk => {
+            cmd.arg(image_asm(&work, &image_path)?);
+            cmd.args(["-shared", "-Wl,-z,max-page-size=16384", "-lm", "-llog"]);
         }
     }
     // A ps4 payload goes over the network and into the console through the loader's debugger
     // interface, both slow: it is sent without debug information, which stays in the work folder.
     let linked = match t {
-        Target::LinuxX64 | Target::AndroidArm64 => out.clone(),
         Target::Ps4 | Target::Ps4Pkg => work.join("payload.debug.elf"),
+        Target::AndroidArm64Apk | Target::AndroidX64Apk => {
+            let _ = std::fs::remove_dir_all(apk_root(&work));
+            let so = apk_root(&work).join("lib").join(t.apk_abi()).join("libtheseus.so");
+            let dir = so.parent().expect("a file in the APK's lib folder has a parent");
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            so
+        }
+        _ => out.clone(),
     };
     cmd.arg("-o").arg(&linked);
     let st = cmd.status().map_err(|e| format!("running the compiler: {e}"))?;
@@ -1093,6 +1179,9 @@ fn build(args: &[String]) -> Result<(), String> {
     if t == Target::Ps4Pkg {
         ps4_package(&work, &out, &exe_name)?;
     }
+    if t.is_apk() {
+        android_package(&work, &out, t)?;
+    }
     Ok(())
 }
 
@@ -1101,6 +1190,16 @@ fn run_tool(cmd: &mut Command) -> Result<(), String> {
     let st = cmd.status().map_err(|e| format!("running {name}: {e}"))?;
     if !st.success() {
         return Err(format!("{name} failed ({st})"));
+    }
+    Ok(())
+}
+
+/// run_tool with the tool's output captured: shown only when it fails.
+fn run_quiet(cmd: &mut Command) -> Result<(), String> {
+    let name = cmd.get_program().to_string_lossy().into_owned();
+    let out = cmd.output().map_err(|e| format!("running {name}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("{name} failed ({})\n{}", out.status, String::from_utf8_lossy(&out.stderr)));
     }
     Ok(())
 }
@@ -1184,6 +1283,164 @@ fn ps4_package(work: &Path, out: &Path, exe_name: &str) -> Result<(), String> {
     std::fs::rename(&built, out).map_err(|e| format!("{} to {}: {e}", built.display(), out.display()))?;
     eprintln!("theseus: {} is title {title_id}", out.display());
     Ok(())
+}
+
+/// The folder the APK's files are taken from: lib/<abi>/libtheseus.so, and nothing else.
+fn apk_root(work: &Path) -> PathBuf {
+    work.join("apk").join("root")
+}
+
+/// The Android SDK: ANDROID_HOME or ANDROID_SDK_ROOT, else the one the NDK lives in (<sdk>/ndk/<version>).
+fn android_sdk() -> Result<PathBuf, String> {
+    for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(p) = std::env::var_os(var) {
+            return Ok(PathBuf::from(p));
+        }
+    }
+    let ndk = std::env::var_os("ANDROID_NDK_HOME").ok_or("an APK needs ANDROID_HOME or ANDROID_NDK_HOME")?;
+    PathBuf::from(ndk)
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .ok_or("ANDROID_NDK_HOME: no SDK above it".into())
+}
+
+/// The newest entry of `dir` that holds `file`, by the numbers in its name ("36.0.0", "android-37.0").
+fn newest_with(dir: &Path, file: &str) -> Result<PathBuf, String> {
+    let mut best: Option<(Vec<u64>, PathBuf)> = None;
+    for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten() {
+        let path = e.path();
+        if !path.join(file).is_file() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        let key: Vec<u64> = name.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect();
+        if best.as_ref().is_none_or(|(k, _)| key > *k) {
+            best = Some((key, path));
+        }
+    }
+    best.map(|(_, p)| p).ok_or_else(|| format!("{}: no entry with {file}", dir.display()))
+}
+
+/// The debug signing key, a PKCS#12 file generated with openssl the first time and kept in
+/// $XDG_CONFIG_HOME/theseus (~/.config/theseus), outside the repository.
+fn android_debug_key() -> Result<PathBuf, String> {
+    let dir = match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(x) => PathBuf::from(x),
+        None => PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?).join(".config"),
+    }
+    .join("theseus");
+    let p12 = dir.join("android-debug.p12");
+    if p12.is_file() {
+        return Ok(p12);
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let (key, cert) = (dir.join("android-debug.key.pem"), dir.join("android-debug.cert.pem"));
+    run_quiet(
+        Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-sha256",
+                "-days",
+                "10000",
+                "-nodes",
+                "-subj",
+                "/CN=Theseus debug",
+                "-keyout",
+            ])
+            .arg(&key)
+            .arg("-out")
+            .arg(&cert),
+    )?;
+    run_quiet(
+        Command::new("openssl")
+            .args(["pkcs12", "-export", "-name", "theseus", "-passout", "pass:android", "-inkey"])
+            .arg(&key)
+            .arg("-in")
+            .arg(&cert)
+            .arg("-out")
+            .arg(&p12),
+    )?;
+    let _ = std::fs::remove_file(&key);
+    let _ = std::fs::remove_file(&cert);
+    Ok(p12)
+}
+
+/// Packages the program's shared library (apk_root/lib/<abi>/libtheseus.so) as the APK `out`: a
+/// manifest that starts android.app.NativeActivity with that library, compiled by aapt2 from the
+/// build-tools of the SDK; the library stored uncompressed and page-aligned by zipalign, and signed
+/// with the debug key. The package has no Java code, so no dex and no Gradle.
+fn android_package(work: &Path, out: &Path, t: Target) -> Result<(), String> {
+    let work = std::path::absolute(work).map_err(|e| format!("{}: {e}", work.display()))?;
+    let out = std::path::absolute(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let sdk = android_sdk()?;
+    let bt = newest_with(&sdk.join("build-tools"), "aapt2")?;
+    let tool = |name: &str| -> Result<PathBuf, String> {
+        let p = bt.join(name);
+        if p.is_file() { Ok(p) } else { Err(format!("{}: missing from the build-tools", p.display())) }
+    };
+    let (aapt2, zipalign, apksigner) = (tool("aapt2")?, tool("zipalign")?, tool("apksigner")?);
+    let jar = newest_with(&sdk.join("platforms"), "android.jar")?.join("android.jar");
+    let key = android_debug_key()?;
+
+    let dir = work.join("apk");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let manifest = dir.join("AndroidManifest.xml");
+    std::fs::write(&manifest, android_manifest()).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    let (base, aligned) = (dir.join("base.apk"), dir.join("aligned.apk"));
+    for stale in [&base, &aligned, &out] {
+        let _ = std::fs::remove_file(stale);
+    }
+    run_tool(
+        Command::new(&aapt2)
+            .arg("link")
+            .arg("-o")
+            .arg(&base)
+            .arg("--manifest")
+            .arg(&manifest)
+            .arg("-I")
+            .arg(&jar)
+            .args(["--min-sdk-version", &ANDROID_API.to_string(), "--target-sdk-version", "34"]),
+    )?;
+    // The library is stored, not deflated: zipalign can only page-align stored entries.
+    run_tool(
+        Command::new("zip").current_dir(apk_root(&work)).arg("-q").arg("-X").arg("-0").arg("-r").arg(&base).arg("lib"),
+    )?;
+    run_tool(Command::new(&zipalign).args(["-f", "-P", "16", "4"]).arg(&base).arg(&aligned))?;
+    run_quiet(
+        Command::new(&apksigner)
+            .args(["sign", "--ks-type", "PKCS12", "--ks-key-alias", "theseus", "--ks-pass", "pass:android"])
+            .args(["--key-pass", "pass:android", "--ks"])
+            .arg(&key)
+            .arg("--out")
+            .arg(&out)
+            .arg(&aligned),
+    )?;
+    run_tool(Command::new(&apksigner).arg("verify").arg(&out))?;
+    eprintln!("theseus: {} is {APK_PACKAGE} for {}", out.display(), t.name());
+    Ok(())
+}
+
+/// The APK's manifest: a debuggable package with no code, whose one activity is NativeActivity,
+/// loading the library named theseus (lib/<abi>/libtheseus.so). Debuggable, so that run-as can read
+/// the program's output files (tools/difftest.py).
+fn android_manifest() -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{APK_PACKAGE}"
+    android:versionCode="1" android:versionName="1.0">
+  <uses-sdk android:minSdkVersion="{ANDROID_API}" android:targetSdkVersion="34"/>
+  <application android:label="Theseus guest" android:hasCode="false" android:debuggable="true">
+    <activity android:name="android.app.NativeActivity" android:exported="true">
+      <meta-data android:name="android.app.lib_name" android:value="theseus"/>
+    </activity>
+  </application>
+</manifest>
+"#
+    )
 }
 
 #[test]
