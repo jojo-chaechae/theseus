@@ -4,9 +4,14 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
-- `theseus build --target android-arm64` builds a static bionic executable (API 30) with the NDK
-  named by `ANDROID_NDK_HOME`; `tools/difftest.py --target android-arm64` runs the test programs
-  under qemu-aarch64. No device or APK packaging yet.
+- `theseus build --target android-arm64` and `--target android-x64` build static bionic executables
+  (API 30) with the NDK named by `ANDROID_NDK_HOME`; `tools/difftest.py --target android-arm64` runs
+  the test programs under qemu-aarch64.
+
+- `theseus build --target android-arm64-apk` and `android-x64-apk` package the program as a
+  debug-signed APK: a shared library that NativeActivity loads, with its stdout and stderr in
+  logcat and in files. `tools/difftest.py --target android-x64-apk` runs the test programs on an
+  x86-64 emulator (`tools/android-emulator.sh`). No Vulkan renderer or input for Android yet.
 
 - `theseus title` and `theseus stats` take a `.nup`. `stats --rank` lists the undecoded words
   by count, with the first address each occurs at. `build` refuses `.nup` inputs for now.

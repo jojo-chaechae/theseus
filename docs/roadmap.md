@@ -19,7 +19,7 @@ brought up by community testers who have the hardware:
 | `android-arm64` | Android arm64 | Vulkan | 2 | APK; on-device build possible |
 | `linux-arm64` | Linux arm64 | Vulkan | 3 | Asahi, ARM laptops/SBCs; Asahi's TSO mode helps x86 sources |
 | `windows-arm64` | Windows arm64 | Vulkan | 3 | x18 is the TEB pointer: Switch code's x18 must be redirected in rewrite mode |
-| `android-x64` | Android x86-64 | Vulkan | 3 | Emulators, ChromeOS |
+| `android-x64` | Android x86-64 | Vulkan | 3 | Emulators, ChromeOS; builds and runs the test programs as APKs on an emulator; no renderer yet |
 | `macos-x64` | macOS x86-64 | Metal (via MoltenVK or native, see open decisions) | 3 | Intel Macs |
 | `macos-arm64` | macOS arm64 | Metal | 3 | 16 KiB pages |
 | `ios-arm64` | iOS / iPadOS arm64 | Metal | 3 | IPA; no JIT, so the runtime fallback is the interpreter; built and signed on a Mac |

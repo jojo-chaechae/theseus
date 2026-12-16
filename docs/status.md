@@ -162,10 +162,16 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   LSE, armv8.1-a) x 5 optimization levels x 3 build modes (lifted with no misses allowed; interpreter
   only; symbols stripped, then rebuilt from the miss log with no misses left), 195/195 matching
   qemu-aarch64 (stdout and exit code). Jump tables and SIMD enabled (`t_float`, `t_simd`, `t_crypto`).
-- `android-arm64` target (`theseus build --target android-arm64`, `tools/difftest.py --target
-  android-arm64`): static bionic executables at API 30, built with the NDK in `ANDROID_NDK_HOME`,
-  run under qemu-aarch64 user mode. All 210 difftest runs match the qemu-aarch64 reference (stdout
-  and exit code). No device, APK or Vulkan renderer yet ([dev/debt.md](dev/debt.md#tests-and-ci)).
+- `android-arm64` and `android-x64` targets (`theseus build --target android-arm64`, `tools/difftest.py
+  --target android-arm64`): static bionic executables at API 30, built with the NDK in
+  `ANDROID_NDK_HOME`. `android-arm64` runs under qemu-aarch64 user mode: all 210 difftest runs match
+  the qemu-aarch64 reference (stdout and exit code).
+- `android-arm64-apk` and `android-x64-apk` targets: the program as a debug-signed APK whose
+  NativeActivity loads the program's shared library (no Java, no Gradle). `tools/difftest.py --target
+  android-x64-apk` runs the test programs on an x86-64 emulator (`tools/android-emulator.sh start`):
+  210/210 difftest runs match the qemu-aarch64 reference (stdout and exit code). Not run on an arm64
+  device or a 16 KiB-page kernel; no Vulkan renderer, input or audio for Android yet
+  ([dev/debt.md](dev/debt.md#tests-and-ci)).
 
 ## Next: 0.2.0 (AArch64 front end complete for user code)
 

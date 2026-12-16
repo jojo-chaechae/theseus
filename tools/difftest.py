@@ -24,11 +24,18 @@ With --target android-arm64 the programs are built as static Android executables
 from the NDK in ANDROID_NDK_HOME; the runtime's Rust half from tools/android-rtlib.sh) and run under
 qemu-aarch64 in user mode, which needs no device. The output is compared with the same reference.
 
---build-only builds every program for the target without running anything (CI, which has no
-console, checks the ps4 build this way).
+With --target android-x64-apk each program is built as an APK (the program is a shared library that
+NativeActivity loads; runtime/pal/android_activity.c) and run on the x86_64 emulator or device that
+adb reaches (ANDROID_SERIAL picks one when there are several; tools/android-emulator.sh starts one).
+The APKs run one at a time: every program is the same package, so each run installs its APK,
+launches it, and reads the exit code, stdout, stderr and miss log back through run-as (the APK is
+debuggable). Needs ANDROID_NDK_HOME and the SDK's build-tools. qemu stays the reference.
 
-usage: tools/difftest.py [-k NAME] [-O LEVEL ...] [-m MODE ...] [-j JOBS] [--target ps4|android-arm64]
-                         [--build-only]
+--build-only builds every program for the target without running anything (CI, which has no
+console or emulator, checks the ps4 and android builds this way).
+
+usage: tools/difftest.py [-k NAME] [-O LEVEL ...] [-m MODE ...] [-j JOBS]
+                         [--target linux-x64|ps4|android-arm64|android-x64-apk] [--build-only]
 """
 
 import argparse
@@ -41,6 +48,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -133,7 +141,96 @@ class Ps4:
         return subprocess.CompletedProcess([exe], code, out[:at].decode(errors="replace"), "")
 
 
+class Android:
+    """Runs APKs on the emulator or device adb reaches. The output files and the miss log are in the
+    app's files directory, which run-as reads; the exit code is written last, so its presence means
+    the program finished and the other files are complete."""
+
+    PACKAGE = "org.theseus.guest"
+    TIMEOUT = 300  # seconds for one program; the programs themselves take well under a second
+
+    def __init__(self):
+        serial = os.environ.get("ANDROID_SERIAL")
+        self.adb_cmd = ["adb"] + (["-s", serial] if serial else [])
+        state = self.adb("get-state")
+        if state.returncode or state.stdout.strip() != "device":
+            sys.exit("--target android-x64-apk needs a running emulator or device "
+                     f"(tools/android-emulator.sh start): {(state.stderr or state.stdout).strip()}")
+        abi = self.adb("shell", "getprop", "ro.product.cpu.abi").stdout.strip()
+        if abi != "x86_64":
+            sys.exit(f"--target android-x64-apk needs an x86_64 device; this one is {abi or 'unknown'}")
+        self.lock = threading.Lock()  # one program on the device at a time
+        self.misses_by_exe = {}
+
+    def adb(self, *args, timeout=120):
+        return subprocess.run(self.adb_cmd + list(args), capture_output=True, text=True, timeout=timeout)
+
+    def read(self, name):
+        """The bytes of a file in the app's files directory; empty if it is not there. (exec-out does
+        not carry the device's exit status, so a missing file is told apart by its empty output.)"""
+        r = subprocess.run(self.adb_cmd + ["exec-out", "run-as", self.PACKAGE, "sh", "-c",
+                                           f"cat files/{name} 2>/dev/null"], capture_output=True, timeout=120)
+        return r.stdout
+
+    def install(self, apk):
+        """None, or the error text. An APK signed with another key cannot update the installed one."""
+        r = self.adb("install", "-r", str(apk), timeout=600)
+        if r.returncode and "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in r.stdout + r.stderr:
+            self.adb("uninstall", self.PACKAGE)
+            r = self.adb("install", "-r", str(apk), timeout=600)
+        if r.returncode == 0 and "Success" in r.stdout:
+            return None
+        return (r.stdout + r.stderr).strip() or "adb install failed"
+
+    def wait_for_exit(self):
+        """The exit file's bytes once the program has written it, or b"" if the process ended without
+        one or the program is still running after TIMEOUT."""
+        deadline, seen = time.monotonic() + self.TIMEOUT, False
+        while True:
+            data = self.read("exit")
+            if data:
+                return data
+            if self.adb("shell", "pidof", self.PACKAGE).stdout.strip():
+                seen = True
+            elif seen:
+                return self.read("exit")  # it may have written the file just before it ended
+            if time.monotonic() > deadline:
+                return b""
+            time.sleep(0.25)
+
+    def run(self, exe):
+        with self.lock:
+            err = self.install(exe)
+            if err:
+                self.misses_by_exe[str(exe)] = []
+                return subprocess.CompletedProcess([exe], -1, "", f"install failed: {err}")
+            self.adb("shell", "run-as", self.PACKAGE, "rm", "-f", *[
+                f"files/{n}" for n in ("exit", "stdout", "stderr", f"{exe.name}.misses")])
+            self.adb("shell", "am", "force-stop", self.PACKAGE)
+            self.adb("logcat", "-c")
+            launch = self.adb("shell", "am", "start", "-W", "-n", f"{self.PACKAGE}/android.app.NativeActivity")
+            if "Status: ok" not in launch.stdout:
+                self.misses_by_exe[str(exe)] = []
+                return subprocess.CompletedProcess([exe], -1, "", f"launch failed: {launch.stdout + launch.stderr}")
+            data = self.wait_for_exit()
+            if not data:
+                self.misses_by_exe[str(exe)] = []
+                log = self.adb("logcat", "-d", "-t", "300", "-s", "theseus:V", "AndroidRuntime:E",
+                               "DEBUG:E", "libc:E").stdout[-3000:]
+                return subprocess.CompletedProcess(
+                    [exe], -1, "", "no exit code: the program crashed or hung; logcat:\n" + log)
+            out = self.read("stdout")
+            err_out = self.read("stderr")
+            self.misses_by_exe[str(exe)] = self.read(f"{exe.name}.misses").decode().split()
+            return subprocess.CompletedProcess(
+                [exe], int(data.split()[0]), out.decode(errors="replace"), err_out.decode(errors="replace"))
+
+    def misses(self, exe):
+        return self.misses_by_exe.pop(str(exe), [])
+
+
 PS4 = None  # set by --target ps4, unless --build-only
+ANDROID = None  # set by --target android-x64-apk, unless --build-only
 TARGET = "linux-x64"
 BUILD_ONLY = False
 
@@ -141,21 +238,31 @@ BUILD_ONLY = False
 def misses(exe):
     if PS4:
         return PS4.misses(exe)
+    if ANDROID:
+        return ANDROID.misses(exe)
     log = pathlib.Path(f"{exe}.misses")
     return log.read_text().split() if log.exists() else []
 
 
 def target_opts(exe):
-    """The builder options that name the target (and, for ps4, where the program logs its misses)."""
+    """The builder options that name the target (and where the program logs its misses)."""
     if PS4:
         return PS4.build_opts(exe)
+    if TARGET.endswith("-apk"):
+        return ["--target", TARGET, "--miss-log", f"{exe.name}.misses"]
     return [] if TARGET == "linux-x64" else ["--target", TARGET]
+
+
+def exe_path(out, mode):
+    return out.with_suffix(f".{mode}.{'apk' if TARGET.endswith('-apk') else 'exe'}")
 
 
 def execute(exe):
     """Runs a built program where its target runs it."""
     if PS4:
         return PS4.run(exe)
+    if ANDROID:
+        return ANDROID.run(exe)
     if TARGET == "android-arm64":
         return run(["qemu-aarch64", str(exe)])
     return run([str(exe)])
@@ -202,7 +309,7 @@ def rebuild_from_log(theseus, elf, exe, out, got, m):
 
 def check_mode(theseus, mode, elf, out, expect_misses):
     """Returns (error text or None, run result, note)."""
-    exe = out.with_suffix(f".{mode}.exe")
+    exe = exe_path(out, mode)
     if mode == "lift":
         err, got, m = build_run(theseus, elf, exe)
         if err or not m:
@@ -228,7 +335,7 @@ def build_only(theseus, elf, name, modes):
     lines, passed, failed = [], 0, 0
     for mode in modes:
         opts = ["--target", TARGET, *(["--interp-only"] if mode == "interp" else [])]
-        r = run([str(theseus), "build", str(elf), "-o", str(OUT / f"{name}.{mode}.exe"), *opts])
+        r = run([str(theseus), "build", str(elf), "-o", str(OUT / f"{name}.{mode}.{'apk' if TARGET.endswith('-apk') else 'exe'}"), *opts])
         lines.append(f"{'BUILT' if not r.returncode else 'FAIL '}  {name} [{mode}]")
         if r.returncode:
             lines.append("  " + r.stderr[-3000:].strip().replace("\n", "\n  "))
@@ -274,8 +381,9 @@ def main():
     ap.add_argument("-m", dest="modes", action="append", choices=MODES, help="build modes (default: all)")
     ap.add_argument("-j", type=int, default=os.cpu_count() or 1, help="parallel jobs (default: CPU count)")
     ap.add_argument(
-        "--target", choices=["linux-x64", "ps4", "android-arm64"], default="linux-x64",
-        help="where the recompiled programs run (android-arm64: under qemu-aarch64)",
+        "--target", choices=["linux-x64", "ps4", "android-arm64", "android-x64-apk"], default="linux-x64",
+        help="where the recompiled programs run (android-arm64: under qemu-aarch64; "
+             "android-x64-apk: as APKs on the x86_64 emulator or device)",
     )
     ap.add_argument("--ps4-jobs", type=int, default=4, help="programs running on the console at once (default: 4)")
     ap.add_argument("--build-only", action="store_true", help="build for the target, run nothing")
@@ -286,13 +394,19 @@ def main():
     r = run(["cargo", "build", "--release", "-q"], cwd=ROOT)
     if r.returncode:
         sys.exit(r.stderr)
-    global PS4, TARGET, BUILD_ONLY
+    global PS4, ANDROID, TARGET, BUILD_ONLY
     TARGET, BUILD_ONLY = args.target, args.build_only
     if args.target == "ps4" and not BUILD_ONLY:
         PS4 = Ps4(args.ps4_jobs)
-    rtlib = {"ps4": "tools/ps4-rtlib.sh", "android-arm64": "tools/android-rtlib.sh"}.get(args.target)
+    if args.target == "android-x64-apk" and not BUILD_ONLY:
+        ANDROID = Android()
+    rtlib = {
+        "ps4": ["tools/ps4-rtlib.sh", "-q"],
+        "android-arm64": ["tools/android-rtlib.sh", "arm64", "-q"],
+        "android-x64-apk": ["tools/android-rtlib.sh", "x64", "-q"],
+    }.get(args.target)
     if rtlib:
-        r = subprocess.run([str(ROOT / rtlib), "-q"], capture_output=True, text=True)
+        r = subprocess.run([str(ROOT / rtlib[0]), *rtlib[1:]], capture_output=True, text=True)
         if r.returncode:
             sys.exit(r.stderr)
     theseus = ROOT / "target/release/theseus"

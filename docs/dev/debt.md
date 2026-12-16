@@ -425,13 +425,23 @@ AnyPS5's `TechnicalDebt.md`.
   installed tool ([main.rs](../../crates/cli/src/main.rs)). [builder]
 - The native libraries the Rust runtime needs are a fixed Linux list in the builder, not taken from
   the target ([main.rs](../../crates/cli/src/main.rs)). [builder] [portability]
-- `--target android-arm64` compiles the lifted code with the host's `clang` (or `--cc`), because the
-  NDK's LLVM 19 cannot select `llvm.canonicalize.v4f32`, which the lifter emits for quiet-NaN
-  results. The runtime and the link use the NDK's clang. Two compilers build one executable, and
-  the host clang's version is not pinned ([main.rs](../../crates/cli/src/main.rs)). [builder]
-  [portability]
+- `--target android-arm64` and `android-x64` compile the lifted code with the host's `clang` (or
+  `--cc`), because the NDK's LLVM 19 cannot select `llvm.canonicalize.v4f32`, which the lifter
+  emits for quiet-NaN results. The runtime and the link use the NDK's clang. Two compilers build
+  one executable, and the host clang's version is not pinned ([main.rs](../../crates/cli/src/main.rs)).
+  [builder] [portability]
+- The APK targets (`android-arm64-apk`, `android-x64-apk`) give every program the same package name,
+  `org.theseus.guest`, so an installed program is replaced by the next one. They are signed with a
+  debug key that the builder generates once into `~/.config/theseus` and never checks in; no
+  release signing, no Gradle, no Java code (NativeActivity with no-op callbacks, see
+  [android_activity.c](../../runtime/pal/android_activity.c)). The x86-64 build compiles with
+  `-mfma`, so it needs a host and emulator CPU with FMA ([main.rs](../../crates/cli/src/main.rs)).
+  [builder] [portability]
 - `switch1` has no `android-arm64` build: its runtime needs SDL and Vulkan for that target, and the
-  builder refuses it ([main.rs](../../crates/cli/src/main.rs)). [portability]
+  builder refuses it ([main.rs](../../crates/cli/src/main.rs)). [portability] Before it can run on
+  Android it needs the Vulkan renderer on `VK_KHR_android_surface` (the window), input from the
+  activity (today the callbacks in [android_activity.c](../../runtime/pal/android_activity.c) are
+  no-ops), and audio. The APK packaging is done; the renderer is not started. [portability]
 - `switch1` on `ps4` has about 1.47 GB in an ELF-loader process. There,
   the reference game presents its first frame and then fails to map physical memory (it maps
   about 1.5 GB in its first 40 s on Linux). `--target ps4-pkg` builds an installed application
@@ -526,7 +536,9 @@ AnyPS5's `TechnicalDebt.md`.
 - On arm64 CI only compiles the runtime and runs the Rust unit tests
   ([ci.yml](../../.github/workflows/ci.yml)). [test-gap]
 - `android-arm64` is not built in CI (no NDK there), and its difftests run only under qemu-aarch64
-  user mode: no device, no arm64 emulator image on this host, so an on-device run and 16 KiB page
-  kernels are untested. [test-gap]
+  user mode. Its APK has never run on a device, and 16 KiB page kernels are untested. [test-gap]
+- `android-x64-apk` difftests run on an x86-64 emulator (`tools/android-emulator.sh start`, then
+  `tools/difftest.py --target android-x64-apk`), one APK at a time, with software GPU. The emulator
+  is not in CI, so that runner is run by hand. Nothing is tested on real Android hardware. [test-gap]
 - CI runs tests only on linux-x64; windows-x64 waits for the runtime's Windows platform layer
   ([ci.yml](../../.github/workflows/ci.yml)). [test-gap]
