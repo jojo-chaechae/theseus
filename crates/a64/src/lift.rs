@@ -547,6 +547,12 @@ impl Lifter<'_> {
                 let r = self.b.helper(base + sz, &[acc, data], Ty::I32);
                 self.write(rd, r);
             }
+            Kind::PacGa { rd, rn, rm } => {
+                let a = self.read(rn, true);
+                let b = self.read(rm, true);
+                let r = self.b.helper(crate::helpers::PACGA, &[a, b], Ty::I64);
+                self.write(rd, r);
+            }
             Kind::Barrier => self.b.fence(),
             Kind::Mrs { rt, sysreg } => {
                 let v = if sysreg == sysreg::NZCV {

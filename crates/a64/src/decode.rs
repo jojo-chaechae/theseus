@@ -247,6 +247,12 @@ pub enum Kind {
     /// DC CVAC/CVAU/CIVAC/CVAP/CVADP and IC IVAU: cache maintenance, which needs nothing on a
     /// host that never executes guest memory.
     CacheMaint,
+    /// PACGA: a generic pointer-authentication code, computed by `helpers::PACGA`.
+    PacGa {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
     /// CRC32{B,H,W,X} and CRC32C{..}: `sz` is log2 of the data size in bytes.
     Crc32 {
         c: bool,
@@ -639,18 +645,42 @@ fn branch_sys(pc: u64, w: u32) -> Kind {
         return Kind::Msr { sysreg: bits(w, 19, 5), rt: rz(bits(w, 4, 0)) };
     }
     if w & 0xfe00_0000 == 0xd600_0000 {
-        let rn = rz(bits(w, 9, 5));
-        let op3 = bits(w, 15, 10);
-        return match bits(w, 24, 21) {
-            // BR / BLR, and the pointer-authentication forms (PAC is the identity here).
-            0 | 8 => Kind::Br { rn, link: false },
-            1 | 9 => Kind::Br { rn, link: true },
-            2 if op3 == 2 || op3 == 3 => Kind::Ret { rn: Reg::X(30) },
-            2 => Kind::Ret { rn },
+        let rn_raw = bits(w, 9, 5);
+        let rn = rz(rn_raw);
+        let (op2, op3, op4) = (bits(w, 20, 16), bits(w, 15, 10), bits(w, 4, 0));
+        if op2 != 0x1f {
+            return Kind::Unknown;
+        }
+        // The pointer-authentication forms (PAC and AUT are the identity, so they are the plain
+        // branches): BRAAZ/BRABZ, BLRAAZ/BLRABZ and RETAA/RETAB have op4 = 31 (no modifier register);
+        // BRAA/BRAB/BLRAA/BLRAB (opc 8 and 9) take the modifier in op4. RETAA/RETAB have Rn = 31.
+        return match (bits(w, 24, 21), op3) {
+            (0, 0) if op4 == 0 => Kind::Br { rn, link: false },
+            (1, 0) if op4 == 0 => Kind::Br { rn, link: true },
+            (2, 0) if op4 == 0 => Kind::Ret { rn },
+            (0, 2 | 3) if op4 == 31 => Kind::Br { rn, link: false },
+            (1, 2 | 3) if op4 == 31 => Kind::Br { rn, link: true },
+            (2, 2 | 3) if rn_raw == 31 && op4 == 31 => Kind::Ret { rn: Reg::X(30) },
+            (8, 2 | 3) => Kind::Br { rn, link: false },
+            (9, 2 | 3) => Kind::Br { rn, link: true },
             _ => Kind::Unknown,
         };
     }
     Kind::Unknown
+}
+
+/// Pointer authentication with one source register (PACIA .. AUTDZB, XPACI, XPACD). Pointers are
+/// never signed here, so PAC and AUT leave the register unchanged and XPAC clears nothing.
+fn pac_dp1(w: u32) -> Kind {
+    let op = bits(w, 15, 10);
+    let rn_is_31 = bits(w, 9, 5) == 31;
+    match op {
+        // PACIA/PACIB/PACDA/PACDB/AUTx: Rn is the modifier.
+        0..=7 => Kind::Hint,
+        // Z forms (PACIZA .. AUTDZB) and XPACI/XPACD: no modifier, Rn = 31.
+        8..=17 if rn_is_31 => Kind::Hint,
+        _ => Kind::Unknown,
+    }
 }
 
 fn dp_reg(w: u32) -> Kind {
@@ -658,6 +688,12 @@ fn dp_reg(w: u32) -> Kind {
     let rd = rz(bits(w, 4, 0));
     let rn = bits(w, 9, 5);
     let rm = rz(bits(w, 20, 16));
+    if w & 0xffff_0000 == 0xdac1_0000 {
+        return pac_dp1(w);
+    }
+    if w & 0xffe0_fc00 == 0x9ac0_3000 {
+        return Kind::PacGa { rd, rn: rz(rn), rm: rs(bits(w, 20, 16)) };
+    }
     if w & 0x1f00_0000 == 0x0a00_0000 {
         let opc = bits(w, 30, 29);
         let amount = bits(w, 15, 10);
@@ -861,6 +897,14 @@ fn ldst(pc: u64, w: u32) -> Kind {
     if w & 0x3f20_0c00 == 0x3820_0000 {
         return ldst_atomic(w);
     }
+    // LDRAA / LDRAB (opc key in bit 23): a 64-bit load through an authenticated base. Keys are
+    // the identity, so these are plain loads from Xn|SP + a signed 10-bit offset scaled by 8.
+    if w & 0xff20_0400 == 0xf820_0400 {
+        let off = sext(((bit(w, 22) as u64) << 9) | bits(w, 20, 12) as u64, 10) * 8;
+        let mode = if bit(w, 11) { IdxMode::Pre } else { IdxMode::Offset };
+        let addr = Addr::Imm { base: rs(rn), off, mode };
+        return Kind::Load { rt: rz(rt), size: 8, ext: LoadExt::Zero, addr };
+    }
     if bit(w, 26) {
         return crate::simd::decode_ldst(pc, w);
     }
@@ -932,6 +976,56 @@ mod tests {
         assert_eq!(decode_bit_masks(0, 0b111100, 0, 32), Some(0x5555_5555));
         // and x0, x0, #0xfffffffffffffff0 (N=1 immr=60 imms=59)
         assert_eq!(decode_bit_masks(1, 59, 60, 64), Some(0xffff_ffff_ffff_fff0));
+    }
+
+    #[test]
+    fn pointer_auth_words() {
+        // Hint-space and one-source PAC/AUT/XPAC: the identity, so no effect.
+        for w in [0xd503233f, 0xd50323ff, 0xdac10020, 0xdac12be2, 0xdac143e0, 0xdac147e0] {
+            assert_eq!(decode(0, w), Kind::Hint, "{w:#x}");
+        }
+        // Opcode 18 is unallocated.
+        assert_eq!(decode(0, 0xdac14800), Kind::Unknown);
+        // pacga x0, x1, x2
+        assert_eq!(decode(0, 0x9ac23020), Kind::PacGa { rd: Reg::X(0), rn: Reg::X(1), rm: Reg::X(2) });
+        // braa x0, x1; braaz x3; blraa x1, x2; blrabz x4
+        assert_eq!(decode(0, 0xd71f0801), Kind::Br { rn: Reg::X(0), link: false });
+        assert_eq!(decode(0, 0xd61f087f), Kind::Br { rn: Reg::X(3), link: false });
+        assert_eq!(decode(0, 0xd73f0822), Kind::Br { rn: Reg::X(1), link: true });
+        assert_eq!(decode(0, 0xd63f0c9f), Kind::Br { rn: Reg::X(4), link: true });
+        // retaa; retab
+        assert_eq!(decode(0, 0xd65f0bff), Kind::Ret { rn: Reg::X(30) });
+        assert_eq!(decode(0, 0xd65f0fff), Kind::Ret { rn: Reg::X(30) });
+        // br-class with op3 = 2 and op4 = 0 is not a pointer-authenticated form.
+        assert_eq!(decode(0, 0xd61f0800), Kind::Unknown);
+        // ldraa x0, [x1]; ldrab x2, [sp, #-8]!; ldraa x3, [x4, #4088]
+        assert_eq!(
+            decode(0, 0xf8200420),
+            Kind::Load {
+                rt: Reg::X(0),
+                size: 8,
+                ext: LoadExt::Zero,
+                addr: Addr::Imm { base: Reg::X(1), off: 0, mode: IdxMode::Offset }
+            }
+        );
+        assert_eq!(
+            decode(0, 0xf8ffffe2),
+            Kind::Load {
+                rt: Reg::X(2),
+                size: 8,
+                ext: LoadExt::Zero,
+                addr: Addr::Imm { base: Reg::Sp, off: -8, mode: IdxMode::Pre }
+            }
+        );
+        assert_eq!(
+            decode(0, 0xf83ff483),
+            Kind::Load {
+                rt: Reg::X(3),
+                size: 8,
+                ext: LoadExt::Zero,
+                addr: Addr::Imm { base: Reg::X(4), off: 4088, mode: IdxMode::Offset }
+            }
+        );
     }
 
     #[test]

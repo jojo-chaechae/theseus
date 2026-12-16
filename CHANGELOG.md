@@ -13,6 +13,15 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   logcat and in files. `tools/difftest.py --target android-x64-apk` runs the test programs on an
   x86-64 emulator (`tools/android-emulator.sh`). No Vulkan renderer or input for Android yet.
 
+- AArch64 pointer authentication decodes: the hint forms (`PACIASP`, `AUTIBSP`, ...), the one-source
+  `PACIA`..`AUTDZB` and `XPACI`/`XPACD`, `PACGA`, the `BRAA`/`BLRAB`/`BRAAZ`/`RETAA` branches and
+  returns, and `LDRAA`/`LDRAB`. Pointers are never signed, so these are the identity (see
+  debt.md). `difftest` covers them in `t_pauth.c`.
+
+- `theseus build --target android-arm64` builds a static bionic executable (API 30) with the NDK
+  named by `ANDROID_NDK_HOME`; `tools/difftest.py --target android-arm64` runs the test programs
+  under qemu-aarch64. No device or APK packaging yet.
+
 - `theseus title` and `theseus stats` take a `.nup`. `stats --rank` lists the undecoded words
   by count, with the first address each occurs at. `build` refuses `.nup` inputs for now.
 

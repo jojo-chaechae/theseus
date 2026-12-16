@@ -26,6 +26,9 @@ pub const PMULL8: u32 = 0x400;
 pub const PMULL64: u32 = 0x401;
 /// PMUL: the low 8 bits of sixteen 8x8 carry-less products.
 pub const PMUL8: u32 = 0x402;
+/// PACGA: a generic authentication code of two 64-bit values, with the low 32 bits zero. The
+/// architecture keys it; here it is a fixed deterministic mix, so it is not the hardware value.
+pub const PACGA: u32 = 0x500;
 
 /// Compute helper `id`; `None` for an unknown id.
 pub fn call(id: u32, a: &[u128; 3]) -> Option<u128> {
@@ -79,8 +82,16 @@ pub fn call(id: u32, a: &[u128; 3]) -> Option<u128> {
             let p = clmul((a[0] >> (8 * i)) as u8 as u64, (a[1] >> (8 * i)) as u8 as u64) & 0xff;
             acc | (p << (8 * i))
         }),
+        PACGA => pacga(a[0] as u64, a[1] as u64) as u128,
         _ => return None,
     })
+}
+
+fn pacga(x: u64, y: u64) -> u64 {
+    let mut h = (x ^ y.rotate_left(17)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h = (h ^ (h >> 31)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 29;
+    h & 0xffff_ffff_0000_0000
 }
 
 /// The reflected CRC of `bytes` little-endian data bytes, without pre- or post-inversion (Arm's
@@ -379,5 +390,14 @@ mod tests {
         assert_eq!(h(PMULL64, 1 << 63, 1 << 63, 0), 1 << 126);
         assert_eq!(h(PMULL8, 0xff03, 0xff03, 0), 0x5555_0005);
         assert_eq!(h(PMUL8, 0xff03, 0xff03, 0), 0x5505);
+    }
+
+    #[test]
+    fn pacga_low_bits_zero() {
+        for i in 0..64u128 {
+            let v = h(PACGA, i * 0x1234_5678_9abc, i, 0);
+            assert_eq!(v as u64 & 0xffff_ffff, 0);
+            assert_eq!(v, h(PACGA, i * 0x1234_5678_9abc, i, 0));
+        }
     }
 }

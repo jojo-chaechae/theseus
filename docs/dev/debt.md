@@ -27,8 +27,7 @@ AnyPS5's `TechnicalDebt.md`.
 - CRC32, AES, SHA-1/SHA-256 and polynomial multiplies are runtime calls (`rt_helper`) computed in
   portable Rust, an instruction at a time; x86 hosts could use SSE4.2 `crc32`, AES-NI and
   PCLMULQDQ inline ([helpers.rs](../../crates/a64/src/helpers.rs)). [perf]
-- On `switch2` titles the undecoded words are: PAuth (ARMv8.3, FEAT_PAuth: PACIA, PACIB,
-  PACGA, AUTxx, XPACI; `dac1xxxx` and `9ad1xxxx`), MTE (ARMv8.5, FEAT_MTE: STG, `d9200xxx`), and
+- On `switch2` titles the undecoded words are: MTE (ARMv8.5, FEAT_MTE: STG, `d9200xxx`), and
   Advanced SIMD by element (base ARMv8.0: SQDMLAL, `0f40xxxx` and `0f41xxxx`). Four Advanced SIMD words
   (`6e83xxxx`, `6ef8fxxx`) are not yet classified against the tables. These trap when reached.
   Zero words and `00008002` are data reached by discovery, not instructions. [correctness]
@@ -58,8 +57,14 @@ AnyPS5's `TechnicalDebt.md`.
 - `RET` returns through the host's return, assuming the guest returns to its caller. Code that
   changes LR to return elsewhere (longjmp-style unwinding, coroutines, hand-written trampolines)
   is not supported ([llvm/lib.rs](../../crates/llvm/src/lib.rs)). [correctness]
-- Pointer-authentication branches (`BRAA`, `RETAA`, ...) and hints (`PACIASP`, `AUTIASP`) are the
-  identity: authentication never fails ([decode.rs](../../crates/a64/src/decode.rs)). [silent-stub]
+- Pointers are never signed. PAC and AUT leave the register unchanged and XPAC clears nothing, so a
+  signed value equals the pointer and authentication never fails. Branch and return forms
+  (`BRAA`, `RETAA`, ...) are plain `BR`/`RET`, and `LDRAA`/`LDRAB` are plain loads from the
+  authenticated base. A program that tests for a corrupt pointer, or that compares signed values
+  with the reference, sees a difference ([decode.rs](../../crates/a64/src/decode.rs)). [correctness]
+- `PACGA` returns a fixed deterministic mix of its two operands with the low 32 bits zero; it is not
+  the keyed hash, so a value of `PACGA` that a program stores differs from the hardware
+  ([helpers.rs](../../crates/a64/src/helpers.rs)). [correctness]
 - The decoder is hand-written and checked only by a few unit tests and the difftests; it is not
   cross-checked against an instruction specification or llvm-mc over the encoding space. [test-gap]
 
