@@ -33,3 +33,18 @@ The hooks: on entry to slot 0x130, the requested interval becomes 1 and vi start
 host refresh rate; on entry to `updateInterval`, +0x30 is set to (time since the last call) /
 frame time, clamped to [0.1, 1], and +0x34 to the interval the function will compare against, so
 it applies that ratio.
+
+## PS4 scene transition
+
+The 1.6.0 opening can present at 60 FPS yet still fail during the transition around frames
+3,480–3,600. Check the application log, the driver breadcrumb and the kernel log together.
+With OpenGNM `e992657` and vulkan-ps4 `bc29a12`, the last reported frame was 3,480.
+The application exited with code 70 at `vkAllocateDescriptorSets`. The driver reported
+a full low-address arena and an 8,192-byte request for a 4,176-byte descriptor table.
+There was no GPU protection fault in that run, which ended before the earlier fault point.
+
+The renderer keeps six command slots and grows each slot's descriptor storage in batches
+of 256 sets. With the internal ring taking 1 MiB of the driver's 64 MiB arena, 8 KiB blocks
+leave room for 8,064 tables, or 31 complete batches. A synthetic host allocation run
+reproduced that limit. Use the next scene and sustained frame output to check allocator
+changes on hardware.
