@@ -22,14 +22,16 @@ AnyPS5's `TechnicalDebt.md`.
   and the RCpc unscaled forms (LDAPUR, STLUR) decode as unknown and trap when reached
   ([decode.rs](../../crates/a64/src/decode.rs)). [correctness]
 - Not decoded (trap when reached): FP16 arithmetic, SHA-512, SHA-3, SM3/SM4, FRECPX, FCVTXN,
-  URECPE/URSQRTE, SUQADD/USQADD, and the ARMv8.1+ SIMD extensions (SQRDMLAH, dot product, complex,
-  BF16, FRINT32/64, FJCVTZS) ([simd.rs](../../crates/a64/src/simd.rs)). [correctness]
+  URECPE/URSQRTE, SUQADD/USQADD, SQRDMLAH/SQRDMLSH in the three-same forms (the by-element forms
+  decode), scalar SQDMLAL/SQDMLSL/SQDMULL in the three-different form, and the ARMv8.1+ SIMD
+  extensions (dot product, complex, BF16, FRINT32/64, FJCVTZS)
+  ([simd.rs](../../crates/a64/src/simd.rs)). [correctness]
 - CRC32, AES, SHA-1/SHA-256 and polynomial multiplies are runtime calls (`rt_helper`) computed in
   portable Rust, an instruction at a time; x86 hosts could use SSE4.2 `crc32`, AES-NI and
   PCLMULQDQ inline ([helpers.rs](../../crates/a64/src/helpers.rs)). [perf]
-- On `switch2` titles the undecoded words are Advanced SIMD by element (base ARMv8.0: SQDMLAL,
-  `0f40xxxx` and `0f41xxxx`). Four Advanced SIMD words (`6e83xxxx`, `6ef8fxxx`) are not yet classified
-  against the tables. These trap when reached.
+- `6ef8fxxx` is FMINP (2D) and decodes. `6e83xxxx` (Q=1, U=1, size 10, Rm=v3, bit 21 clear) is
+  not identified: UDOT, FCMLA and FCADD all fit that prefix, and none is decoded. These trap when
+  reached.
   Zero words and `00008002` are data reached by discovery, not instructions. [correctness]
 - IC IVAU does not invalidate lifted code (see the runtime's code-at-run-time entry). [correctness]
 - FPSR is stored and read back, but no instruction sets its exception flags or QC: saturation and

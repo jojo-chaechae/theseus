@@ -1002,6 +1002,36 @@ impl Lifter<'_> {
         })
     }
 
+    /// SQRDMLAH (`sub` false) and SQRDMLSH (`sub` true): `acc +/- high(2*a*b)` with rounding, saturated.
+    /// The sum is `acc + floor((2ab + 2^(eb-1)) / 2^eb)` (or with `2ab` negated), which is computed
+    /// exactly in the doubled width and saturated once at the end.
+    fn sqrdmlh_acc(&mut self, acc: Val, a: Val, b: Val, sub: bool) -> Val {
+        let ty = self.b.ty(a);
+        let eb = ty.scalar().bits();
+        let wt = ty.with_elem(int_elem(2 * eb));
+        if wt.bits() > 128 {
+            let (al, ah) = self.split(a);
+            let (bl, bh) = self.split(b);
+            let (cl, ch) = self.split(acc);
+            let lo = self.sqrdmlh_acc(cl, al, bl, sub);
+            let hi = self.sqrdmlh_acc(ch, ah, bh, sub);
+            return self.concat(lo, hi);
+        }
+        let wa = self.b.cast(Cast::Sext, a, wt);
+        let wb = self.b.cast(Cast::Sext, b, wt);
+        let wc = self.b.cast(Cast::Sext, acc, wt);
+        let p = self.b.mul(wa, wb);
+        let r = self.kv(wt, 1u128 << (eb - 2));
+        // floor((2ab + 2^(eb-1)) / 2^eb) is floor((ab + 2^(eb-2)) / 2^(eb-1)); the subtract form
+        // uses (2^(eb-2) - ab) for the same reason.
+        let t = if sub { self.b.sub(r, p) } else { self.b.add(p, r) };
+        let k = self.kv(wt, (eb - 1) as u128);
+        let t = self.b.ashr(t, k);
+        let s = self.b.add(wc, t);
+        let s = self.clamp_s(s, eb, false);
+        self.b.trunc(s, ty.with_elem(int_elem(eb)))
+    }
+
     fn v2(&mut self, sh: Shape, op: V2, rd: u8, rn: u8) {
         let eb = sh.ebits();
         let it = ity(sh);
@@ -1420,7 +1450,40 @@ impl Lifter<'_> {
         let src = self.full(rm, int_elem(eb));
         let x = self.b.extract(src, idx as u32);
         let x = self.b.bitcast(x, e.ty());
-        let long = matches!(op, VI::Smull | VI::Umull | VI::Smlal | VI::Umlal | VI::Smlsl | VI::Umlsl);
+        if sh.scalar && matches!(op, VI::Sqdmull | VI::Sqdmlal | VI::Sqdmlsl) {
+            // Scalar long forms: one element of each source, a double-width destination.
+            let wt = Ty::vec(int_elem(2 * eb), 1);
+            let a = self.vread(rn, Ty::vec(int_elem(eb), 1));
+            let a = self.b.cast(Cast::Sext, a, wt);
+            let bv = self.b.bitcast(x, Ty::vec(int_elem(eb), 1));
+            let bw = self.b.cast(Cast::Sext, bv, wt);
+            let p = self.b.mul(a, bw);
+            let p = self.b.bin(BinOp::SaddSat, p, p);
+            let r = match op {
+                VI::Sqdmull => p,
+                VI::Sqdmlal => {
+                    let acc = self.vread(rd, wt);
+                    self.b.bin(BinOp::SaddSat, acc, p)
+                }
+                _ => {
+                    let acc = self.vread(rd, wt);
+                    self.b.bin(BinOp::SsubSat, acc, p)
+                }
+            };
+            return self.vwrite(rd, r);
+        }
+        let long = matches!(
+            op,
+            VI::Smull
+                | VI::Umull
+                | VI::Smlal
+                | VI::Umlal
+                | VI::Smlsl
+                | VI::Umlsl
+                | VI::Sqdmull
+                | VI::Sqdmlal
+                | VI::Sqdmlsl
+        );
         if long {
             let n = 64 / eb;
             let b = self.b.splat(x, n);
@@ -1430,7 +1493,10 @@ impl Lifter<'_> {
                 VI::Smlal => VD::Smlal,
                 VI::Umlal => VD::Umlal,
                 VI::Smlsl => VD::Smlsl,
-                _ => VD::Umlsl,
+                VI::Umlsl => VD::Umlsl,
+                VI::Sqdmull => VD::Sqdmull,
+                VI::Sqdmlal => VD::Sqdmlal,
+                _ => VD::Sqdmlsl,
             };
             return self.vd(sh.q, sh.es, vop, rd, rn, rm, b);
         }
@@ -1445,6 +1511,21 @@ impl Lifter<'_> {
                 if op == VI::Mla { self.b.add(d, p) } else { self.b.sub(d, p) }
             }
             VI::Sqdmulh | VI::Sqrdmulh => self.sqdmulh(a, b, op == VI::Sqrdmulh),
+            VI::Sqrdmlah | VI::Sqrdmlsh => {
+                let d = self.vread(rd, ty);
+                self.sqrdmlh_acc(d, a, b, op == VI::Sqrdmlsh)
+            }
+            VI::Sqdmull
+            | VI::Sqdmlal
+            | VI::Sqdmlsl
+            | VI::Smull
+            | VI::Umull
+            | VI::Smlal
+            | VI::Umlal
+            | VI::Smlsl
+            | VI::Umlsl => {
+                unreachable!("long forms are lowered above")
+            }
             VI::Fmul => self.b.fbin(FBinOp::Mul, a, b),
             VI::Fmulx => self.fmulx(a, b),
             VI::Fmla | VI::Fmls => {
@@ -1452,7 +1533,6 @@ impl Lifter<'_> {
                 let a = if op == VI::Fmls { self.b.fun(FUnOp::Neg, a) } else { a };
                 self.b.fma(a, b, d)
             }
-            _ => unreachable!(),
         };
         self.vwrite(rd, r);
     }

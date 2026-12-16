@@ -178,6 +178,49 @@ __attribute__((noinline)) static void by_elem(const u8 *pa, const u8 *pb, const 
     __asm__("sqrdmulh %s0, %s1, %2.s[1]" : "=w"(y) : "w"(vgetq_lane_s32(as, 0)), "w"(bs)); mix(y);
 }
 
+// Saturating doubling and rounding doubling multiply-accumulate by element. The H-size forms
+// take Vm from v0-v15 (the "x" constraint).
+__attribute__((noinline)) static void by_elem_sat_v(int16x8_t ah, int16x8_t bh, int32x4_t as, int32x4_t bs, int32x4_t cs) {
+    int64x2_t cd = vreinterpretq_s64_s32(cs);
+    MQ(vqdmull_laneq_s16(vget_low_s16(ah), bh, 3)); MQ(vqdmull_high_laneq_s16(ah, bh, 6));
+    MQ(vqdmlal_laneq_s16(cs, vget_low_s16(ah), bh, 5)); MQ(vqdmlal_high_laneq_s16(cs, ah, bh, 1));
+    MQ(vqdmlsl_laneq_s16(cs, vget_high_s16(ah), bh, 2)); MQ(vqdmlsl_high_laneq_s16(cs, ah, bh, 7));
+    MQ(vqdmull_laneq_s32(vget_low_s32(as), bs, 2)); MQ(vqdmull_high_laneq_s32(as, bs, 1));
+    MQ(vqdmlal_laneq_s32(cd, vget_low_s32(as), bs, 1)); MQ(vqdmlsl_high_laneq_s32(cd, as, bs, 3));
+    int16x8_t r16 = ah;
+    __asm__(".arch_extension rdma\nsqrdmlah %0.8h, %1.8h, %2.h[5]" : "+w"(r16) : "w"(ah), "x"(bh)); MQ(r16);
+    r16 = bh;
+    __asm__(".arch_extension rdma\nsqrdmlsh %0.4h, %1.4h, %2.h[2]" : "+w"(r16) : "w"(ah), "x"(bh)); MQ(r16);
+    int32x4_t r32 = cs;
+    __asm__(".arch_extension rdma\nsqrdmlah %0.4s, %1.4s, %2.s[3]" : "+w"(r32) : "w"(as), "w"(bs)); MQ(r32);
+    r32 = as;
+    __asm__(".arch_extension rdma\nsqrdmlsh %0.2s, %1.2s, %2.s[0]" : "+w"(r32) : "w"(as), "w"(bs)); MQ(r32);
+    // Scalar forms: the low element only.
+    r16 = ah;
+    __asm__(".arch_extension rdma\nsqrdmlah %h0, %h1, %2.h[4]" : "+w"(r16) : "w"(ah), "x"(bh)); MQ(r16);
+    r32 = cs;
+    __asm__(".arch_extension rdma\nsqrdmlsh %s0, %s1, %2.s[1]" : "+w"(r32) : "w"(as), "w"(bs)); MQ(r32);
+    int64x2_t r64 = cd;
+    __asm__("sqdmlal %d0, %s1, %2.s[1]" : "+w"(r64) : "w"(as), "w"(bs)); MQ(r64);
+    __asm__("sqdmlsl %d0, %s1, %2.s[3]" : "+w"(r64) : "w"(as), "w"(bs)); MQ(r64);
+    __asm__("sqdmull %s0, %h1, %2.h[3]" : "=w"(r32) : "w"(ah), "x"(bh)); MQ(r32);
+    __asm__("sqdmull %d0, %s1, %2.s[3]" : "=w"(r64) : "w"(as), "w"(bs)); MQ(r64);
+    __asm__("sqdmlal %s0, %h1, %2.h[3]" : "+w"(r32) : "w"(ah), "x"(bh)); MQ(r32);
+    __asm__("sqdmlsl %s0, %h1, %2.h[6]" : "+w"(r32) : "w"(ah), "x"(bh)); MQ(r32);
+}
+
+__attribute__((noinline)) static void by_elem_sat(const u8 *pa, const u8 *pb, const u8 *pc, const u8 *pd) {
+    by_elem_sat_v(vld1q_s16((const i16 *)pa), vld1q_s16((const i16 *)pb), vld1q_s32((const i32 *)pc),
+                  vld1q_s32((const i32 *)pd), vld1q_s32((const i32 *)pa));
+    // Integer minimum times minimum: the saturating and rounding corner cases.
+    int16x8_t mn = vdupq_n_s16(-32768), mx = vdupq_n_s16(32767);
+    int32x4_t smn = vdupq_n_s32((i32)0x80000000), smx = vdupq_n_s32(0x7fffffff);
+    by_elem_sat_v(mn, mn, smn, smn, smn);
+    by_elem_sat_v(mn, mx, smn, smx, smx);
+    by_elem_sat_v(mx, mx, smx, smx, smn);
+    by_elem_sat_v(vsetq_lane_s16(-32768, mx, 5), mn, vsetq_lane_s32((i32)0x80000000, smx, 1), smn, vdupq_n_s32(0x40000000));
+}
+
 __attribute__((noinline)) static void moves(const u8 *pa, const u8 *pb, u64 g) {
     int8x16_t a = vld1q_s8((const i8 *)pa), b = vld1q_s8((const i8 *)pb);
     int16x8_t ah = vreinterpretq_s16_s8(a), bh = vreinterpretq_s16_s8(b);
@@ -272,7 +315,7 @@ __attribute__((noinline)) static void fp_vec(const float *pa, const float *pb, c
     mixdbl(vaddq_f64(x, y)); mixdbl(vmulq_f64(x, y)); mixdbl(vdivq_f64(x, y)); mixdbl(vfmaq_f64(y, x, x)); mixdbl(vminnmq_f64(x, y));
     mixdbl(vmaxq_f64(x, y)); mixdbl(vsqrtq_f64(x)); mixdbl(vrndmq_f64(x)); mixdbl(vrecpeq_f64(x)); mixdbl(vrsqrteq_f64(y));
     MQ(vcvtq_s64_f64(x)); MQ(vcvtnq_u64_f64(y)); mixdbl(vcvtq_f64_s64(vreinterpretq_s64_f64(y))); MQ(vcgtq_f64(x, y));
-    mixdbl(vpaddq_f64(x, y)); mixdbl(vabdq_f64(x, y));
+    mixdbl(vpaddq_f64(x, y)); mixdbl(vabdq_f64(x, y)); mixdbl(vpminq_f64(x, y)); mixdbl(vpmaxq_f64(x, y));
     mixf(vmulq_laneq_f32(a, b, 3)); mixf(vfmaq_laneq_f32(c, a, b, 1)); mixf(vfmsq_laneq_f32(c, a, b, 2)); mixf(vmulxq_laneq_f32(a, b, 0));
     mixdbl(vmulq_laneq_f64(x, y, 1)); mixdbl(vfmaq_laneq_f64(y, x, y, 0));
     float r;
@@ -316,6 +359,7 @@ int main(void) {
         int_across(in[round % 8]);
         shifts(in[1], in[2]);
         by_elem(in[4], in[5], in[6]);
+        by_elem_sat(in[4], in[5], in[6], in[7]);
         moves(in[0], in[7], opaque(rng));
         memory(buf, in[3]);
     }

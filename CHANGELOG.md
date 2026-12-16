@@ -23,6 +23,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
   their granules. `difftest` covers them in `t_mte.c`, which needs the Linux test runtime's
   anonymous `mmap`.
 
+- AArch64 SIMD by-element saturating multiply-accumulates decode and lift: SQDMLAL, SQDMLSL and
+  SQDMULL (vector, `2` forms, and scalar), and SQRDMLAH and SQRDMLSH (vector and scalar).
+  `difftest` covers them in `t_simd.c`.
+
 - `theseus build --target android-arm64` builds a static bionic executable (API 30) with the NDK
   named by `ANDROID_NDK_HOME`; `tools/difftest.py --target android-arm64` runs the test programs
   under qemu-aarch64. No device or APK packaging yet.

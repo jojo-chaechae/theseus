@@ -309,6 +309,11 @@ pub enum VI {
     Umlsl,
     Sqdmulh,
     Sqrdmulh,
+    Sqdmull,
+    Sqdmlal,
+    Sqdmlsl,
+    Sqrdmlah,
+    Sqrdmlsh,
     Fmul,
     Fmla,
     Fmls,
@@ -1458,6 +1463,11 @@ fn indexed(w: u32, scalar: bool) -> Kind {
         (0b1010, true) => VI::Umull,
         (0b1100, false) => VI::Sqdmulh,
         (0b1101, false) => VI::Sqrdmulh,
+        (0b0011, false) => VI::Sqdmlal,
+        (0b0111, false) => VI::Sqdmlsl,
+        (0b1011, false) => VI::Sqdmull,
+        (0b1101, true) => VI::Sqrdmlah,
+        (0b1111, true) => VI::Sqrdmlsh,
         (0b0001, false) => VI::Fmla,
         (0b0101, false) => VI::Fmls,
         (0b1001, false) => VI::Fmul,
@@ -1478,7 +1488,11 @@ fn indexed(w: u32, scalar: bool) -> Kind {
             _ => return Kind::Unknown,
         }
     };
-    if scalar && !fp && !matches!(op, VI::Sqdmulh | VI::Sqrdmulh) {
+    let sq = matches!(
+        op,
+        VI::Sqdmulh | VI::Sqrdmulh | VI::Sqdmull | VI::Sqdmlal | VI::Sqdmlsl | VI::Sqrdmlah | VI::Sqrdmlsh
+    );
+    if scalar && !fp && !sq {
         return Kind::Unknown;
     }
     let sh = if scalar { Shape::scalar(es) } else { Shape::vec(q, es) };
@@ -1610,6 +1624,82 @@ mod tests {
         match decode(0x1000, w) {
             Kind::Simd(s) => s,
             k => panic!("{w:#010x} decoded as {k:?}"),
+        }
+    }
+
+    #[test]
+    fn by_element_saturating() {
+        // sqdmlal v0.4s, v1.4h, v2.h[3]
+        assert_eq!(
+            d(0x0f723020),
+            Simd::Index { sh: Shape::vec(false, 1), op: VI::Sqdmlal, rd: 0, rn: 1, rm: 2, idx: 3 }
+        );
+        // sqdmlal2 v0.4s, v1.8h, v2.h[3]
+        assert_eq!(
+            d(0x4f723020),
+            Simd::Index { sh: Shape::vec(true, 1), op: VI::Sqdmlal, rd: 0, rn: 1, rm: 2, idx: 3 }
+        );
+        // sqdmlsl v0.2d, v1.2s, v2.s[1]
+        assert_eq!(
+            d(0x0fa27020),
+            Simd::Index { sh: Shape::vec(false, 2), op: VI::Sqdmlsl, rd: 0, rn: 1, rm: 2, idx: 1 }
+        );
+        // sqdmull v0.2d, v1.2s, v2.s[1]
+        assert_eq!(
+            d(0x0fa2b020),
+            Simd::Index { sh: Shape::vec(false, 2), op: VI::Sqdmull, rd: 0, rn: 1, rm: 2, idx: 1 }
+        );
+        // sqdmull2 v0.4s, v1.8h, v2.h[7]
+        assert_eq!(
+            d(0x4f72b820),
+            Simd::Index { sh: Shape::vec(true, 1), op: VI::Sqdmull, rd: 0, rn: 1, rm: 2, idx: 7 }
+        );
+        // sqdmull s0, h1, v2.h[3]
+        assert_eq!(d(0x5f72b020), Simd::Index { sh: Shape::scalar(1), op: VI::Sqdmull, rd: 0, rn: 1, rm: 2, idx: 3 });
+        // sqdmlal s0, h1, v2.h[3]
+        assert_eq!(d(0x5f723020), Simd::Index { sh: Shape::scalar(1), op: VI::Sqdmlal, rd: 0, rn: 1, rm: 2, idx: 3 });
+        // sqdmlsl d0, s1, v2.s[1]
+        assert_eq!(d(0x5fa27020), Simd::Index { sh: Shape::scalar(2), op: VI::Sqdmlsl, rd: 0, rn: 1, rm: 2, idx: 1 });
+        // sqdmull d0, s1, v2.s[3]
+        assert_eq!(d(0x5fa2b820), Simd::Index { sh: Shape::scalar(2), op: VI::Sqdmull, rd: 0, rn: 1, rm: 2, idx: 3 });
+        // sqrdmlah v0.4h, v1.4h, v2.h[3]
+        assert_eq!(
+            d(0x2f72d020),
+            Simd::Index { sh: Shape::vec(false, 1), op: VI::Sqrdmlah, rd: 0, rn: 1, rm: 2, idx: 3 }
+        );
+        // sqrdmlah v0.8h, v1.8h, v2.h[7]
+        assert_eq!(
+            d(0x6f72d820),
+            Simd::Index { sh: Shape::vec(true, 1), op: VI::Sqrdmlah, rd: 0, rn: 1, rm: 2, idx: 7 }
+        );
+        // sqrdmlah v0.2s, v1.2s, v2.s[1]
+        assert_eq!(
+            d(0x2fa2d020),
+            Simd::Index { sh: Shape::vec(false, 2), op: VI::Sqrdmlah, rd: 0, rn: 1, rm: 2, idx: 1 }
+        );
+        // sqrdmlsh v0.4s, v1.4s, v2.s[3]
+        assert_eq!(
+            d(0x6fa2f820),
+            Simd::Index { sh: Shape::vec(true, 2), op: VI::Sqrdmlsh, rd: 0, rn: 1, rm: 2, idx: 3 }
+        );
+        // sqrdmlsh v0.4h, v1.4h, v2.h[3]
+        assert_eq!(
+            d(0x2f72f020),
+            Simd::Index { sh: Shape::vec(false, 1), op: VI::Sqrdmlsh, rd: 0, rn: 1, rm: 2, idx: 3 }
+        );
+        // sqrdmlah h0, h1, v2.h[3]
+        assert_eq!(d(0x7f72d020), Simd::Index { sh: Shape::scalar(1), op: VI::Sqrdmlah, rd: 0, rn: 1, rm: 2, idx: 3 });
+        // sqrdmlah s0, s1, v2.s[1]
+        assert_eq!(d(0x7fa2d020), Simd::Index { sh: Shape::scalar(2), op: VI::Sqrdmlah, rd: 0, rn: 1, rm: 2, idx: 1 });
+        // sqrdmlsh s0, s1, v2.s[3]
+        assert_eq!(d(0x7fa2f820), Simd::Index { sh: Shape::scalar(2), op: VI::Sqrdmlsh, rd: 0, rn: 1, rm: 2, idx: 3 });
+        // sqrdmlsh h0, h1, v2.h[5]
+        assert_eq!(d(0x7f52f820), Simd::Index { sh: Shape::scalar(1), op: VI::Sqrdmlsh, rd: 0, rn: 1, rm: 2, idx: 5 });
+        // fminp v0.2d, v1.2d, v24.2d (the 6ef8fxxx words)
+        assert_eq!(d(0x6ef8f420), Simd::V3 { sh: Shape::vec(true, 3), op: V3::Fminp, rd: 0, rn: 1, rm: 24 });
+        // Unallocated: size 00 for the long forms, U=1 opcode 0011, and scalar size 00.
+        for w in [0x0f003020u32, 0x2f003020, 0x5f003020] {
+            assert_eq!(decode(0x1000, w), Kind::Unknown, "{w:#010x}");
         }
     }
 

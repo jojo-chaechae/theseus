@@ -40,7 +40,7 @@ Current version: 0.1.0. Milestones and the v1.0.0 scope: [roadmap.md](roadmap.md
   (raw and zstd members, per-file SHA-256, program selection as Eglantine does), NSO with ZBIC
   segments. `theseus title` and `theseus stats` run on four dumps: the modules load, every segment
   hash matches, and discovery reaches 85% to 95% of the executable words. The undecoded words are
-  mostly zero words and data reached by traversal, plus SIMD by-element instructions
+  mostly zero words and data reached by traversal, plus the unidentified `6e83xxxx` SIMD words
   ([debt.md](dev/debt.md#cpu-front-end-aarch64)). No OS layer or NVN2 yet.
 - `switch1` loader ([packs/source/switch1](../packs/source/switch1/README.md)): NSP, NCA3
   (header and section decryption, key area and common-ticket title keys), ExeFS, NSO (LZ4), an
