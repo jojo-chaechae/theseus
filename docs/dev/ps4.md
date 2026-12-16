@@ -302,9 +302,10 @@ The renderer binds 18 constant buffers, 32 textures and 16 storage buffers per s
 The driver needs at least 66 bindings per set. Depth and stencil use separate read and
 write addresses in one allocation sized by `sceGnmDrtCalcByteSize`.
 
-The experimental driver and compiler live outside this repository. The local `theseus`
-branches of vulkan-ps4 and opengnm-psbc are at `1717dec` and `1480c19`. Build the latter
-on the PC and set `[tools] psbc` in `local.toml`. The driver build expects a directory
+The experimental driver and compiler live outside this repository. The local test checkouts
+use OpenGNM `e992657`, vulkan-ps4 `bc29a12` and opengnm-psbc `512543a`, with additional
+uncommitted changes in each checkout. These revisions alone do not reproduce the test build.
+Build opengnm-psbc on the PC and set `[tools] psbc` in `local.toml`. The driver build expects a directory
 containing `vulkan-ps4/`, `opengnm/` with its OpenOrbis `libopengnm.a`, and Vulkan headers
 under `vkh/vulkan/`. The default is `~/.cache/theseus/gnm-dev`.
 
@@ -312,6 +313,17 @@ under `vkh/vulkan/`. The default is `~/.cache/theseus/gnm-dev`.
 tools/ps4-vulkan.sh
 export THESEUS_PS4_VULKAN="$HOME/.cache/theseus/gnm-dev/out"
 ```
+
+Rebuild the renderer runtime with the driver. An older `libtheseus_switch1_rt.a` can reject
+custom sampler borders even when the driver advertises support. Keep host test libraries
+separate from the Orbis archive that the build script picks up.
+
+For vertex fetch, the compiler can encode 13 in the VS SGPRS field. This represents 112
+allocated registers after rounding. OpenGNM must preserve the field while limiting fetch
+descriptors to s0 through s103. Its `tests/test_helpers.c` decodes a second batch of loads
+to check slot reuse. The vulkan-ps4 `fetch_shader_test` checks that fields 12 and 13 produce
+a fetch shader and that fields 14 and 15 fail pipeline creation with a null handle. A shader
+that calls the fetch routine cannot run safely if the driver silently omits that routine.
 
 Use the usual `theseus build --target ps4-pkg` command with that variable set and
 `THESEUS_RTLIB` unset. The script builds a separate Rust runtime with the `renderer`
