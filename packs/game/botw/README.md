@@ -48,3 +48,17 @@ of 256 sets. With the internal ring taking 1 MiB of the driver's 64 MiB arena, 8
 leave room for 8,064 tables, or 31 complete batches. A synthetic host allocation run
 reproduced that limit. Use the next scene and sustained frame output to check allocator
 changes on hardware.
+
+With vulkan-ps4 `e9d094e`, the same 4,176-byte tables use 4,352-byte blocks. A host test
+with the 1 MiB ring reserved verified 15,179 tables (59 full batches). The next console run
+also included the previously missing fragment shader. The allocator error did not recur.
+The last reported frame was 3,480. The driver completed flip label 3,566 and timed out
+waiting for 3,567. The kernel reported `GPU_FAULT_SUBMITDONE_TIMEOUT_IN_RUN_ASYNC`.
+
+The runtime skipped a compute dispatch because its shader was missing. The installed
+compiler failed the workgroup memory limit check. An isolated build with the local
+opengnm-psbc workgroup limit change compiled the missing shader for both GPU modes.
+On a repeat launch of the same package with only that binary added, the runtime logged
+no missing shader, but the same kernel timeout occurred at flip label 3,561 waiting for
+3,562. Supplying the compute shader alone did not fix the timeout. Flip labels identify
+the last completed presentation, not the draw or dispatch responsible for the stall.
