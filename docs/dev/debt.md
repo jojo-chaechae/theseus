@@ -511,7 +511,10 @@ AnyPS5's `TechnicalDebt.md`.
   ([difftest.py](../../tools/difftest.py)). [test-gap]
 - CI only builds the test programs for `ps4`; running them needs a console
   (`tools/difftest.py --target ps4`) and is done by hand. [test-gap]
-- On arm64 CI only compiles the runtime and runs the Rust unit tests: there is no arm64 target
-  yet ([ci.yml](../../.github/workflows/ci.yml)). [test-gap]
+- On arm64 CI only compiles the runtime and runs the Rust unit tests
+  ([ci.yml](../../.github/workflows/ci.yml)). [test-gap]
+- `android-arm64` is not built in CI (no NDK there), and its difftests run only under qemu-aarch64
+  user mode: no device, no arm64 emulator image on this host, so an on-device run and 16 KiB page
+  kernels are untested. [test-gap]
 - CI runs tests only on linux-x64; windows-x64 waits for the runtime's Windows platform layer
   ([ci.yml](../../.github/workflows/ci.yml)). [test-gap]

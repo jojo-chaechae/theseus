@@ -20,10 +20,15 @@ local.toml ([consoles.ps4], see docs/dev/ps4.md): each is sent to its ELF loader
 back over the same connection, and its miss log is read over FTP. qemu stays the reference. This
 needs OO_PS4_TOOLCHAIN and builds the runtime library for the console (tools/ps4-rtlib.sh).
 
+With --target android-arm64 the programs are built as static Android executables (bionic, API 30,
+from the NDK in ANDROID_NDK_HOME; the runtime's Rust half from tools/android-rtlib.sh) and run under
+qemu-aarch64 in user mode, which needs no device. The output is compared with the same reference.
+
 --build-only builds every program for the target without running anything (CI, which has no
 console, checks the ps4 build this way).
 
-usage: tools/difftest.py [-k NAME] [-O LEVEL ...] [-m MODE ...] [-j JOBS] [--target ps4] [--build-only]
+usage: tools/difftest.py [-k NAME] [-O LEVEL ...] [-m MODE ...] [-j JOBS] [--target ps4|android-arm64]
+                         [--build-only]
 """
 
 import argparse
@@ -140,16 +145,31 @@ def misses(exe):
     return log.read_text().split() if log.exists() else []
 
 
+def target_opts(exe):
+    """The builder options that name the target (and, for ps4, where the program logs its misses)."""
+    if PS4:
+        return PS4.build_opts(exe)
+    return [] if TARGET == "linux-x64" else ["--target", TARGET]
+
+
+def execute(exe):
+    """Runs a built program where its target runs it."""
+    if PS4:
+        return PS4.run(exe)
+    if TARGET == "android-arm64":
+        return run(["qemu-aarch64", str(exe)])
+    return run([str(exe)])
+
+
 def build_run(theseus, elf, exe, *opts):
     """Build and run; returns (error text or None, run result, interpreted addresses)."""
     pathlib.Path(f"{exe}.misses").unlink(missing_ok=True)
     if PS4:
-        opts = (*opts, *PS4.build_opts(exe))
         PS4.clear_misses(exe)
-    r = run([str(theseus), "build", str(elf), "-o", str(exe), *opts])
+    r = run([str(theseus), "build", str(elf), "-o", str(exe), *opts, *target_opts(exe)])
     if r.returncode:
         return r.stderr[-3000:], None, []
-    got = PS4.run(exe) if PS4 else run([str(exe)])
+    got = execute(exe)
     return None, got, misses(exe)
 
 
@@ -253,7 +273,10 @@ def main():
     ap.add_argument("-O", dest="levels", action="append", help="optimization levels (default: all)")
     ap.add_argument("-m", dest="modes", action="append", choices=MODES, help="build modes (default: all)")
     ap.add_argument("-j", type=int, default=os.cpu_count() or 1, help="parallel jobs (default: CPU count)")
-    ap.add_argument("--target", choices=["linux-x64", "ps4"], default="linux-x64", help="where the recompiled programs run")
+    ap.add_argument(
+        "--target", choices=["linux-x64", "ps4", "android-arm64"], default="linux-x64",
+        help="where the recompiled programs run (android-arm64: under qemu-aarch64)",
+    )
     ap.add_argument("--ps4-jobs", type=int, default=4, help="programs running on the console at once (default: 4)")
     ap.add_argument("--build-only", action="store_true", help="build for the target, run nothing")
     args = ap.parse_args()
@@ -265,10 +288,11 @@ def main():
         sys.exit(r.stderr)
     global PS4, TARGET, BUILD_ONLY
     TARGET, BUILD_ONLY = args.target, args.build_only
-    if args.target == "ps4":
-        if not BUILD_ONLY:
-            PS4 = Ps4(args.ps4_jobs)
-        r = subprocess.run([str(ROOT / "tools/ps4-rtlib.sh"), "-q"], capture_output=True, text=True)
+    if args.target == "ps4" and not BUILD_ONLY:
+        PS4 = Ps4(args.ps4_jobs)
+    rtlib = {"ps4": "tools/ps4-rtlib.sh", "android-arm64": "tools/android-rtlib.sh"}.get(args.target)
+    if rtlib:
+        r = subprocess.run([str(ROOT / rtlib), "-q"], capture_output=True, text=True)
         if r.returncode:
             sys.exit(r.stderr)
     theseus = ROOT / "target/release/theseus"

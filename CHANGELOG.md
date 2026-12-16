@@ -4,6 +4,10 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- `theseus build --target android-arm64` builds a static bionic executable (API 30) with the NDK
+  named by `ANDROID_NDK_HOME`; `tools/difftest.py --target android-arm64` runs the test programs
+  under qemu-aarch64. No device or APK packaging yet.
+
 - `crates/vulkan::Gpu::headless` requests Vulkan 1.1 and enables `VK_EXT_custom_border_color`
   only after checking the extension, Vulkan 1.1 feature-query entrypoint and both feature bits.
 
