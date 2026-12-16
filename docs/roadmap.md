@@ -133,6 +133,9 @@ Each is one the maintainer owns and has dumped; the dumps' locations are in `loc
 
 ## Reference implementations by source
 
+For future backends, see the [PS3 and related projects](study.md#future-backend-references)
+reading list covering Cell, Xbox 360, N64, PS2, original Xbox, PC and PS5.
+
 | Source | Read first | License note |
 |---|---|---|
 | `switch1` | totk-pc-recomp, nxnative/BananaNative, Recompia (`nxrecomp`), LAS Recomp lineage; Eden (git.eden-emu.dev/eden-emu/eden, yuzu lineage): `src/core/file_sys`, `src/core/loader` and `src/core/crypto` for NSP/XCI/NCA/NSO and keys, `src/core/hle` for kernel and service behaviour, `src/shader_recompiler` for Maxwell | MIT / GPL-3.0; Eden GPL-3.0-or-later: compatible (check per-file headers when copying) |

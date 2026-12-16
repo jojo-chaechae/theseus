@@ -232,3 +232,47 @@ For a future Theseus frontend, start with how the loader feeds function discover
 discover functions in stripped executables. It also identifies jump tables. A Wii U source
 pack could pass those entry addresses to a PowerPC frontend that lifts to GIR. Compare
 `src/ppc.rs` and `runtime/ppc.h` for instruction decoding and paired-single semantics.
+
+## Future backend references
+
+This reading list follows the [ps3recomp README at e85647a](https://github.com/sp00nznet/ps3recomp/blob/e85647a33ce5f9391788f0e3f52ab395a7fe6a89/README.md).
+The questions below are for future source packs and renderers. The list records upstream
+documentation and repository metadata, without a code audit or a commitment to support a platform.
+
+### PS3 and Cell
+
+[ps3recomp](https://github.com/sp00nznet/ps3recomp) (MIT) separates PPU and SPU lifting.
+Start with its [SPU strategy](https://github.com/sp00nznet/ps3recomp#spu-strategy) and
+[porting guide](https://github.com/sp00nznet/ps3recomp/blob/e85647a33ce5f9391788f0e3f52ab395a7fe6a89/docs/GAME_PORTING_GUIDE.md).
+Trace one job from a PPU submission through DMA into SPU local storage and back to a completion
+event. That exercise should identify which state belongs in each CPU front end and which
+ordering guarantees the source runtime must provide. Compare PRX imports, NIDs and syscall
+behaviour with [RPCS3](https://github.com/RPCS3/rpcs3).
+
+For graphics, follow an RSX draw through the shared draw engine to D3D12, Metal and Vulkan.
+Compare how each handles a render target later sampled as a texture. Use the same sequence
+as a capture/replay test when deciding which synchronization belongs in CIR.
+
+### Related toolkits and ports
+
+| Source | References | Question for Theseus |
+|---|---|---|
+| Xbox 360 | [XenonRecomp](https://github.com/hedge-dev/XenonRecomp), [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk), [UnleashedRecomp](https://github.com/hedge-dev/UnleashedRecomp) | Which PowerPC operations can a Cell PPU and Xenon share? Compare the generated functions, runtime interfaces and port-specific patches. |
+| Nintendo 64 | [N64Recomp](https://github.com/N64Recomp/N64Recomp) | How are relocations and calls across overlays resolved when guest addresses are reused? |
+| PlayStation 2 | [PS2Recomp](https://github.com/ran-j/PS2Recomp) | Compare MIPS branch delay slots with the N64 case and isolate Emotion Engine extensions. |
+| Original Xbox and PC | [burnout3](https://github.com/sp00nznet/burnout3), [pcrecomp](https://github.com/sp00nznet/pcrecomp) | Where does x86 code discovery end and platform-specific library replacement begin? |
+| PlayStation 5 | [AnyPS5](https://github.com/boykopovar/AnyPS5) | Compare the relinker and PRX boundary with the x86-64 lift path. GPL-2.0-only, read for behaviour only. |
+
+For PS3 integration examples, compare [tornado](https://github.com/sp00nznet/tornado) for DMA
+and graphics resolves with [simpsonsarcade-ps3](https://github.com/sp00nznet/simpsonsarcade-ps3)
+and its [psnr](https://github.com/sp00nznet/psnr) network service for multiplayer.
+The README also links [rubberducky](https://github.com/sp00nznet/rubberducky) for symbol-based
+validation, [tokyojungle](https://github.com/sp00nznet/tokyojungle) for SPURS jobs,
+[vf5](https://github.com/sp00nznet/vf5), [flow](https://github.com/sp00nznet/flow),
+[youdontknowjack](https://github.com/sp00nznet/youdontknowjack),
+[twistedmetal](https://github.com/sp00nznet/twistedmetal) and a
+[community fork](https://github.com/gnome41/ps3recomp-dbz-budokai-hd).
+Use these to compare what stays in a port with what moves upstream into the runtime.
+
+These are reading references. Check each file's license and follow the
+[reuse rules](dev/conventions.md#legal) before bringing any code into Theseus.
