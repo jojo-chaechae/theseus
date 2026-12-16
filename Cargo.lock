@@ -124,6 +124,13 @@ name = "theseus-gir"
 version = "0.1.0"
 
 [[package]]
+name = "theseus-horizon"
+version = "0.1.0"
+dependencies = [
+ "theseus-image",
+]
+
+[[package]]
 name = "theseus-image"
 version = "0.1.0"
 
@@ -164,6 +171,7 @@ name = "theseus-switch1"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "theseus-horizon",
  "theseus-image",
 ]
 

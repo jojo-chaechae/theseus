@@ -10,4 +10,5 @@ name = "switch1"
 
 [dependencies]
 theseus-image.workspace = true
+theseus-horizon.workspace = true
 aes = "0.8"

@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "packs/source/switch1", "packs/source/switch1/gpu", "packs/source/switch1/rt"]
+members = [
+    "crates/*",
+    "packs/source/horizon",
+    "packs/source/switch1",
+    "packs/source/switch1/gpu",
+    "packs/source/switch1/rt",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,6 +24,7 @@ theseus-interp = { path = "crates/interp" }
 theseus-rt = { path = "crates/rt" }
 theseus-sdl = { path = "crates/sdl" }
 theseus-vulkan = { path = "crates/vulkan" }
+theseus-horizon = { path = "packs/source/horizon" }
 theseus-switch1 = { path = "packs/source/switch1" }
 theseus-switch1-gpu = { path = "packs/source/switch1/gpu" }
 

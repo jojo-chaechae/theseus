@@ -19,12 +19,14 @@ services a title needs to start.
   hierarchical SHA-256 data (0x40, 0x48). Holds `main.npdm` and the NSOs. An update's ExeFS
   replaces the base's whole.
 - **NSO**: three segments (text r-x, rodata r--, data rw- plus bss), each optionally LZ4 (block
-  format). Build ID at 0x40.
+  format). Build ID at 0x40. The NSO parser, the NPDM META header and the module layout below are
+  shared with `switch2` in [packs/source/horizon](../horizon/src/lib.rs).
 
 ## Layout
 
 By default modules are placed one after another from `CODE_BASE` (0x8000000, the start of the 39-bit code
-region) in the order rtld, main, subsdk0-9, sdk, each rounded up to a page. The image applies each
+region) in the order rtld, main, subsdk0-9, sdk, each rounded up to a page
+([horizon/src/modules.rs](../horizon/src/modules.rs)). The image applies each
 module's dynamic relocations (RELA, JMPREL, RELR; RELATIVE, ABS64, GLOB_DAT, JUMP_SLOT, symbols
 resolved across modules in load order) as rtld would, and treats every relocated pointer into code
 as a function start: vtables and function pointer tables are how most game code is reached.
