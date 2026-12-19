@@ -49,7 +49,9 @@ pub(crate) fn renderer() -> std::sync::MutexGuard<'static, Option<Renderer>> {
 
 #[cfg(feature = "renderer")]
 pub(crate) fn renderer() -> std::sync::MutexGuard<'static, Option<Renderer>> {
+    let t = crate::perf::start();
     let mut r = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    crate::perf::since(&crate::perf::RENDER_LOCK_NS, t);
     if r.is_none() {
         let new = Renderer::new(crate::host_gpu());
         let c = new.completion();
@@ -57,8 +59,13 @@ pub(crate) fn renderer() -> std::sync::MutexGuard<'static, Option<Renderer>> {
             .name("gpu completion".into())
             .spawn(move || {
                 c.run(|f| {
-                    if let Some(r) = RENDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                        f(r)
+                    let t = crate::perf::start();
+                    let mut guard = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+                    crate::perf::since(&crate::perf::RETIRE_LOCK_NS, t);
+                    if let Some(r) = guard.as_mut() {
+                        let t = crate::perf::start();
+                        f(r);
+                        crate::perf::since(&crate::perf::RETIRE_NS, t);
                     }
                 })
             })
@@ -100,7 +107,9 @@ pub fn read_frame(host: usize, area: [u32; 4], flip_v: bool, out: &mut Vec<u8>) 
 /// Presents `area` of a newer GPU color target directly through the display swapchain.
 pub fn present_frame(host: usize, area: [u32; 4], flip_v: bool) -> bool {
     let _maps = MapsRead::new();
+    let t = crate::perf::start();
     let mut r = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    crate::perf::since(&crate::perf::PRESENT_LOCK_NS, t);
     r.as_mut().is_some_and(|r| r.present_frame(host, area, flip_v))
 }
 
@@ -779,10 +788,14 @@ pub extern "C" fn gpu_queued() -> u64 {
 /// host GPU, not necessarily done).
 #[unsafe(no_mangle)]
 pub extern "C" fn gpu_wait_run(n: u64) {
+    #[cfg(feature = "renderer")]
+    let t = crate::perf::start();
     let mut q = queue();
     while q.run < n {
         q = QUEUE_MOVED.wait(q).unwrap_or_else(|e| e.into_inner());
     }
+    #[cfg(feature = "renderer")]
+    crate::perf::since(&crate::perf::DISPLAY_WAIT_NS, t);
 }
 
 /// Runs submissions in order as they are queued, each with the GPU page table held still, and
@@ -796,7 +809,11 @@ fn gpu_thread() {
             }
             q.jobs.pop_front().unwrap()
         };
+        #[cfg(feature = "renderer")]
+        let t = crate::perf::start();
         run_submission(&job);
+        #[cfg(feature = "renderer")]
+        crate::perf::since(&crate::perf::DECODE_NS, t);
     }
 }
 

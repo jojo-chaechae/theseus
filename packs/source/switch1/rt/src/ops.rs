@@ -136,9 +136,31 @@ pub struct Draw<'a> {
     pub indexed: bool,
     pub instances: u32,
     pub trace: bool,
+    /// The groups of 16 registers written since the stream's last draw, one bit each.
+    pub changed: [u64; 4],
+}
+
+/// The register groups (16 registers each, as in [`Draw::changed`]) of inclusive ranges.
+pub const fn reg_groups(ranges: &[(usize, usize)]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let mut i = 0;
+    while i < ranges.len() {
+        let mut g = ranges[i].0 >> 4;
+        while g <= ranges[i].1 >> 4 {
+            out[g >> 6] |= 1 << (g & 63);
+            g += 1;
+        }
+        i += 1;
+    }
+    out
 }
 
 impl Draw<'_> {
+    /// Whether a register of `groups` (from [`reg_groups`]) was written since the last draw.
+    pub fn touched(&self, groups: &[u64; 4]) -> bool {
+        self.changed.iter().zip(groups).any(|(c, g)| c & g != 0)
+    }
+
     /// The vertex program's attribute types, from the vertex attribute formats.
     pub fn attribs(&self) -> [shader::AttribType; 32] {
         std::array::from_fn(|i| match self.regs[0x458 + i] >> 27 & 7 {
@@ -148,10 +170,11 @@ impl Draw<'_> {
         })
     }
 
-    /// The vertex program's options, with its constant buffers and textures in `set`.
-    pub fn vertex_options(&self, set: u32) -> shader::Options {
+    /// The vertex program's options, with its constant buffers and textures in `set` and the
+    /// attribute types `attribs` ([`Self::attribs`]).
+    pub fn vertex_options_with(&self, set: u32, attribs: [shader::AttribType; 32]) -> shader::Options {
         let depth_minus_one_to_one = self.regs[0x35f] == 0;
-        shader::Options { descriptor_set: set, attribs: self.attribs(), depth_minus_one_to_one, ..Default::default() }
+        shader::Options { descriptor_set: set, attribs, depth_minus_one_to_one, ..Default::default() }
     }
 
     /// The fragment program's options, with each attached render target's numeric kind and its

@@ -123,9 +123,13 @@ pub(crate) fn send(b: &mut Batch) {
             .unwrap_or_else(|e| fatal(format!("the GPU render thread: {e}")));
     });
     let mut s = stream();
+    #[cfg(feature = "renderer")]
+    let tw = crate::perf::start();
     while s.full.len() >= STREAM_DEPTH {
         s = STREAM_MOVED.wait(s).unwrap_or_else(|e| e.into_inner());
     }
+    #[cfg(feature = "renderer")]
+    crate::perf::since(&crate::perf::SEND_WAIT_NS, tw);
     let next = s.free.pop().unwrap_or_default();
     s.full.push_back(std::mem::replace(b, next));
     s.sent += 1;
@@ -135,12 +139,24 @@ pub(crate) fn send(b: &mut Batch) {
 /// Waits until the render thread has run every batch sent.
 pub(crate) fn wait_run() {
     let mut s = stream();
+    #[cfg(feature = "renderer")]
+    let t = crate::perf::start();
     while s.run < s.sent {
         s = STREAM_MOVED.wait(s).unwrap_or_else(|e| e.into_inner());
     }
+    #[cfg(feature = "renderer")]
+    crate::perf::since(&crate::perf::RUN_WAIT_NS, t);
 }
 
 fn render_thread() {
+    #[cfg(not(feature = "host"))]
+    {
+        unsafe extern "C" {
+            fn perf_sample_here(name: *const std::ffi::c_char);
+        }
+        // SAFETY: a C string; the runtime only reads it.
+        unsafe { perf_sample_here(c"render".as_ptr()) };
+    }
     let mut replay = Replay::new();
     loop {
         let mut b = {
@@ -151,10 +167,14 @@ fn render_thread() {
             s.full.pop_front().unwrap()
         };
         {
+            #[cfg(feature = "renderer")]
+            let t = crate::perf::start();
             let _maps = MapsRead::new();
             for op in &b.ops {
                 replay.run(op, &b);
             }
+            #[cfg(feature = "renderer")]
+            crate::perf::since(&crate::perf::REPLAY_NS, t);
         }
         b.ops.clear();
         b.regs.clear();
@@ -175,6 +195,8 @@ struct Replay {
     cbufs: [[(u64, u32); 18]; 5],
     /// Guest memory the GPU wrote since the last draw: host address and size.
     dirty: Vec<(usize, usize)>,
+    /// Per engine, the groups of 16 registers written since its last draw ([`Draw::changed`]).
+    touched: [[u64; 4]; 8],
     dump: Option<std::path::PathBuf>,
     dumped: std::collections::HashSet<u64>,
     trace: u32,
@@ -186,6 +208,7 @@ impl Replay {
             regs: vec![[0; NREGS]; 8],
             cbufs: [[(0, 0); 18]; 5],
             dirty: vec![],
+            touched: [[!0; 4]; 8],
             dump: std::env::var_os("THESEUS_DUMP_SHADERS").map(std::path::PathBuf::from),
             dumped: Default::default(),
             trace: std::env::var("THESEUS_TRACE_GPU").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -196,8 +219,10 @@ impl Replay {
         match *op {
             Op::Regs { sub, start, end } => {
                 let r = &mut self.regs[sub as usize];
+                let t = &mut self.touched[sub as usize];
                 for &(m, v) in &b.regs[start as usize..end as usize] {
                     r[m as usize] = v;
+                    t[m as usize >> 10] |= 1 << (m as usize >> 4 & 63);
                 }
             }
             Op::Cbuf { stage, slot, va, size } => self.cbufs[stage as usize][slot as usize] = (va, size),
@@ -432,6 +457,8 @@ impl Replay {
         }
         let base = va_of(r[0x582], r[0x583]);
         let count = (r[0x487] & 0xf) as usize;
+        let changed = std::mem::take(&mut self.touched[sub]);
+        let r = &self.regs[sub];
         let mut colors = [None; 8];
         if count > colors.len() {
             fatal(format!("a draw with {count} color targets"));
@@ -452,6 +479,7 @@ impl Replay {
             indexed,
             instances,
             trace: self.trace != 0,
+            changed,
         };
         let mut g = renderer();
         let rd = g.as_mut().unwrap();

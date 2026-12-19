@@ -104,18 +104,48 @@ const BUFFER_POOL: u64 = 256 << 20;
 #[cfg(not(feature = "host"))]
 const BUFFER_POOL: u64 = 32 << 20;
 #[cfg(feature = "host")]
-const IMAGE_POOL: usize = 96;
+const IMAGE_POOL: (usize, u64) = (96, u64::MAX);
+/// The game makes about 50 transient color targets a frame (some 450 KiB each); fewer kept
+/// images had most of them remade, at a direct memory mapping and unmapping each.
 #[cfg(not(feature = "host"))]
-const IMAGE_POOL: usize = 8;
+const IMAGE_POOL: (usize, u64) = (256, 96 << 20);
 /// Draws recorded before sending a command buffer to the queue.
 const SPLIT: u32 = 300;
 
-/// Keep the most recently returned resources. Otherwise unused sizes from loading can
-/// occupy the whole pool and every resource returned during gameplay gets dropped.
-fn trim_pool<T>(pool: &mut Vec<T>, limit: usize) {
-    if pool.len() > limit {
-        pool.drain(..pool.len() - limit);
-    }
+/// Draws per command buffer; `split` beside the image overrides it while tuning.
+fn split_limit() -> u32 {
+    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        #[cfg(not(feature = "host"))]
+        {
+            use std::ffi::{CStr, c_char};
+            unsafe extern "C" {
+                fn beside_image(out: *mut c_char, size: usize, name: *const c_char);
+            }
+            let mut out = [0 as c_char; 4096];
+            // SAFETY: the buffer's size is passed; the name is a C string.
+            unsafe { beside_image(out.as_mut_ptr(), out.len(), c"split".as_ptr()) };
+            // SAFETY: beside_image wrote a terminated string.
+            let path = unsafe { CStr::from_ptr(out.as_ptr()) }.to_string_lossy().into_owned();
+            if let Ok(v) = std::fs::read_to_string(&path).unwrap_or_default().trim().parse::<u32>() {
+                return v.max(1);
+            }
+        }
+        SPLIT
+    })
+}
+
+/// Keep the most recently returned images, up to `limit` images and bytes in all. Otherwise
+/// unused sizes from loading can occupy the whole pool and every image returned during gameplay
+/// gets dropped.
+fn trim_images(pool: &mut Vec<Image>, (count, bytes): (usize, u64)) {
+    let mut total = 0;
+    let keep = pool.iter().rev().take(count).take_while(|i| {
+        total += i.bytes;
+        total <= bytes
+    });
+    let drop = pool.len() - keep.count();
+    pool.drain(..drop);
 }
 
 /// Keep the most recently returned buffers, up to `limit` bytes in all.
@@ -136,6 +166,7 @@ fn pooled(pool: &mut Vec<Buffer>, gpu: &Arc<Gpu>, need: u64, readback: bool) -> 
         return pool.remove(i);
     }
     let size = need.next_power_of_two().max(1 << 16);
+    perf::add(&perf::DEVICE_SITES[usize::from(!readback)], 1);
     let b = if readback {
         Buffer::readback(gpu, size, vk::BufferUsageFlags::TRANSFER_DST)
     } else {
@@ -213,6 +244,55 @@ struct Texture {
     /// Levels (and layers, as indexes into the level list) holding a copy of a target: its host
     /// address and version.
     copied: HashMap<usize, (usize, u64)>,
+    /// A check is with the [`Hasher`], or its hash came back and is not looked at yet.
+    queued: bool,
+    answer: Option<u64>,
+}
+
+/// Hashes textures that are due for a check on a thread of its own, where nothing tells which
+/// memory was written (no write watch): the render thread only compares the hash it gets back,
+/// at a later draw, and hashes again itself when it differs. Hashing took a twentieth of the
+/// render thread on the PS4.
+type Hashed = std::sync::Arc<std::sync::Mutex<Vec<([u32; 8], u64)>>>;
+
+struct Hasher {
+    jobs: Option<std::sync::mpsc::Sender<([u32; 8], usize, usize)>>,
+    done: Hashed,
+}
+
+impl Hasher {
+    fn new() -> Hasher {
+        let (jobs, rx) = std::sync::mpsc::channel::<([u32; 8], usize, usize)>();
+        let done = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let out = done.clone();
+        // A small stack: hashing needs little, and the console refuses a default-sized
+        // thread once the title's own threads are up (thread spawn failed with EAGAIN
+        // under a second title but not the reference game). Without a thread at all,
+        // hash inline: the answers are the same, only later.
+        let spawned =
+            std::thread::Builder::new().name("gpu texture hash".into()).stack_size(512 * 1024).spawn(move || {
+                for (key, host, size) in rx {
+                    let h = tex::hash(Renderer::mem(host, size));
+                    out.lock().unwrap_or_else(|e| e.into_inner()).push((key, h));
+                }
+            });
+        let jobs = match spawned {
+            Ok(_) => Some(jobs),
+            Err(e) => {
+                eprintln!("theseus: switch1: gpu: texture hash thread unavailable ({e}), hashing inline");
+                None
+            }
+        };
+        Hasher { jobs, done }
+    }
+
+    fn queue(&self, key: [u32; 8], host: usize, size: usize) {
+        let queued = self.jobs.as_ref().is_some_and(|jobs| jobs.send((key, host, size)).is_ok());
+        if !queued {
+            let h = tex::hash(Renderer::mem(host, size));
+            self.done.lock().unwrap_or_else(|e| e.into_inner()).push((key, h));
+        }
+    }
 }
 
 /// A depth copy and the transfer buffer used to refresh it on the same queue.
@@ -269,7 +349,6 @@ struct Slot {
     cmd: vk::CommandBuffer,
     /// Earlier command buffers in the same slot, all covered by its final fence.
     sent: Vec<vk::CommandBuffer>,
-    ready: Vec<vk::CommandBuffer>,
     fence: vk::Fence,
     /// The timeline value its last submission signals.
     value: u64,
@@ -308,14 +387,22 @@ struct Bindings {
 }
 
 impl Bindings {
-    /// Whether `self` and `other` hold the same entries, byte for byte (padding that differs
-    /// only costs a set).
-    fn same(&self, other: &Bindings) -> bool {
-        let bytes = |b: &Bindings| {
-            // SAFETY: plain data, read as bytes.
-            unsafe { std::slice::from_raw_parts(std::ptr::from_ref(b).cast::<u8>(), std::mem::size_of::<Bindings>()) }
-        };
-        bytes(self) == bytes(other)
+    /// The entries a program of `cbufs` (a mask), `storage` and `textures` reads, as words in
+    /// `out`: two sets written from the same words are the same.
+    fn used(&self, cbufs: u32, storage: usize, textures: usize, out: &mut Vec<u64>) {
+        use vk::Handle;
+        out.clear();
+        let buffer =
+            |out: &mut Vec<u64>, b: &vk::DescriptorBufferInfo| out.extend([b.buffer.as_raw(), b.offset, b.range]);
+        for n in (0..shader::CBUFS as usize).filter(|n| cbufs >> n & 1 != 0) {
+            buffer(out, &self.buffers[n]);
+        }
+        for b in &self.storage[..storage] {
+            buffer(out, b);
+        }
+        for i in &self.images[..textures] {
+            out.extend([i.sampler.as_raw(), i.image_view.as_raw()]);
+        }
     }
 
     fn template(gpu: &Gpu, layout: vk::DescriptorSetLayout, shader: &Shader) -> Option<vk::DescriptorUpdateTemplate> {
@@ -414,29 +501,54 @@ struct Writeback {
     before: Vec<u8>,
 }
 
+/// Indices read in place: host address, bytes and restart index.
+type IndexKey = (usize, usize, Option<u32>);
+
 /// Guest memory copied into the submission's stream. Writes stamp each 64 KiB
 /// page they touch. Pages 4 GiB apart share a stamp, which only costs a recopy.
 struct Uploads {
     entries: HashMap<(usize, usize), (u64, (vk::Buffer, u64))>,
+    /// The index range of indices read in place (host, bytes, restart index): instanced meshes
+    /// draw the same indices many times in a submission.
+    ranges: HashMap<IndexKey, (u64, (u32, u32))>,
     generation: u64,
     written: Box<[u64]>,
 }
 
 impl Default for Uploads {
     fn default() -> Self {
-        Self { entries: HashMap::default(), generation: 0, written: vec![0; 65536].into_boxed_slice() }
+        Self {
+            entries: HashMap::default(),
+            ranges: HashMap::default(),
+            generation: 0,
+            written: vec![0; 65536].into_boxed_slice(),
+        }
     }
 }
 
 impl Uploads {
     fn get(&self, host: usize, len: usize) -> Option<(vk::Buffer, u64)> {
         let &(generation, binding) = self.entries.get(&(host, len))?;
-        (generation == self.generation || WritePages::pages(host, len).all(|p| self.written[p & 0xffff] <= generation))
-            .then_some(binding)
+        self.current(generation, host, len).then_some(binding)
+    }
+
+    fn range(&self, host: usize, len: usize, restart: Option<u32>) -> Option<(u32, u32)> {
+        let &(generation, range) = self.ranges.get(&(host, len, restart))?;
+        self.current(generation, host, len).then_some(range)
+    }
+
+    /// Whether nothing was written over `len` bytes at `host` since `generation`.
+    fn current(&self, generation: u64, host: usize, len: usize) -> bool {
+        generation == self.generation || WritePages::pages(host, len).all(|p| self.written[p & 0xffff] <= generation)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.ranges.clear();
     }
 
     fn invalidate(&mut self, host: usize, len: usize) {
-        if self.entries.is_empty() || len == 0 {
+        if self.entries.is_empty() && self.ranges.is_empty() || len == 0 {
             return;
         }
         self.generation += 1;
@@ -604,8 +716,42 @@ impl Pinned {
     }
 }
 
+/// The last draw's attachments as `draw_inner` found them, reused while its surfaces, the GPU
+/// page table and the targets ([`Renderer::targets_changed`]) are the same. Every color target
+/// is still `newer` then; the depth target's version is renewed per draw.
+#[derive(Default)]
+struct Attachments {
+    surfaces: Vec<Option<Surface>>,
+    depth_surface: Option<Surface>,
+    changed: u64,
+    maps: u64,
+    colors: Vec<(vk::ImageView, vk::Format, Kind)>,
+    depth: Option<(usize, (vk::ImageView, vk::Format, vk::ImageAspectFlags))>,
+    area: (u32, u32),
+    drawing: Vec<usize>,
+}
+
 /// Reuse the backing storage while rebuilding draw state. Cleared before each draw,
 /// including after an early return. Only a cache miss copies the key into Pipelines.
+/// The blend registers: per-target masks (0x3e4, 0x680-0x687), enables (0x4d8-0x4df), the
+/// shared (0x4cf-0x4d7) and per-target (0x4b9, 0x780-0x7bf) equations.
+const BLEND_REGS: [u64; 4] =
+    crate::ops::reg_groups(&[(0x3e4, 0x3e4), (0x4b9, 0x4b9), (0x4cf, 0x4df), (0x680, 0x687), (0x780, 0x7bf)]);
+/// The vertex attribute formats.
+const ATTRIB_REGS: [u64; 4] = crate::ops::reg_groups(&[(0x458, 0x477)]);
+
+/// Values derived from registers, kept while no draw writes those registers.
+#[derive(Default)]
+struct DrawMemo {
+    /// The vertex attribute types.
+    attribs: Option<[AttribType; 32]>,
+    /// The blend states (in the scratch's `blends` and the key) and the formats and kinds of the
+    /// attachments they were made for.
+    blends: Option<Vec<(vk::Format, Kind)>>,
+    /// The last pipeline and its key.
+    pipeline: Option<(Key, vk::Pipeline)>,
+}
+
 #[derive(Default)]
 struct DrawScratch {
     colors: Vec<(vk::ImageView, vk::Format, Kind)>,
@@ -668,6 +814,7 @@ pub struct Renderer {
     zero: Buffer,
     /// Textures by header, samplers by entry.
     textures: HashMap<[u32; 8], Texture>,
+    hasher: Option<Hasher>,
     samples: Box<[Option<Sample>]>,
     /// The texture header and sampler pools.
     pinned: [Pinned; 2],
@@ -685,6 +832,10 @@ pub struct Renderer {
     /// Storage buffers compute programs wrote, to be written to guest memory when done.
     writebacks: Vec<Writeback>,
     spare: Vec<Image>,
+    /// Split command buffers whose slot's fence has signalled, shared by all slots. Each one
+    /// holds the driver's whole command memory (4 MiB on the PS4), so one list for every slot
+    /// keeps their number at what is in flight, not at each slot's worst frame.
+    spare_cmds: Vec<vk::CommandBuffer>,
     samplers: HashMap<[u32; 8], vk::Sampler>,
     /// Submissions so far.
     epoch: u64,
@@ -694,9 +845,17 @@ pub struct Renderer {
     code_stamp: u64,
     /// By descriptor update template: the entries last written with it, the set, and the
     /// submission it was recorded in.
-    last_sets: HashMap<u64, (Box<Bindings>, vk::DescriptorSet, u64)>,
+    last_sets: HashMap<u64, (Vec<u64>, vk::DescriptorSet, u64)>,
+    /// What the last draw derived from registers no draw wrote since, to reuse
+    /// ([`Draw::changed`]).
+    memo: DrawMemo,
+    /// The words of the set being looked up ([`Bindings::used`]).
+    set_words: Vec<u64>,
     /// The stamp each 64 KiB page (aliased every 4 GiB) last had a program compared in.
     code_pages: Box<[u64; 65536]>,
+    /// The 64 KiB pages (aliased every 4 GiB) the command stream or a copy back ever wrote
+    /// ([`written`](Self::written)): constant buffers there are copied, not read in place.
+    stream_pages: Box<[bool; 65536]>,
     /// Changes whenever a new target or GPU write could overlap a cached texture view.
     hazards: u64,
     /// The host ranges of the latest changes of `hazards` (its value after, start, end), oldest
@@ -712,6 +871,10 @@ pub struct Renderer {
     dump_secs: Option<std::ops::Range<u64>>,
     /// Host addresses of the colour targets the draw being recorded renders to.
     drawing: Vec<usize>,
+    /// Changes whenever a target is made, dropped or written back, which is what keeps the last
+    /// draw's attachments ([`Attachments`]) current.
+    targets_changed: u64,
+    attachments: Option<Box<Attachments>>,
     started: std::time::Instant,
 }
 
@@ -783,7 +946,6 @@ impl Renderer {
                 .map(|cmd| Slot {
                     cmd,
                     sent: vec![],
-                    ready: vec![],
                     fence: check(
                         d.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None),
                         "vkCreateFence",
@@ -848,6 +1010,7 @@ impl Renderer {
             pinned: [Pinned::default(); 2],
             mappings: crate::gpu::Mappings::default(),
             textures: HashMap::default(),
+            hasher: None,
             parts: HashMap::default(),
             compare_copies: HashMap::default(),
             stage_pool: vec![],
@@ -861,13 +1024,19 @@ impl Renderer {
             epoch: 1,
             code_stamp: 1,
             last_sets: HashMap::default(),
+            memo: DrawMemo::default(),
+            set_words: vec![],
             code_pages: vec![0; 65536].into_boxed_slice().try_into().unwrap(),
+            stream_pages: vec![false; 65536].into_boxed_slice().try_into().unwrap(),
             hazards: 0,
             hazard_log: Vec::new(),
             draws: 0,
             since_submit: 0,
+            spare_cmds: vec![],
             dump: dump_draws(),
             drawing: vec![],
+            targets_changed: 0,
+            attachments: None,
             dump_secs: std::env::var("THESEUS_DUMP_SECS").ok().and_then(|v| {
                 let (a, b) = v.split_once('-')?;
                 Some(a.parse().ok()?..b.parse::<u64>().ok()? + 1)
@@ -906,13 +1075,13 @@ impl Renderer {
         if !self.recording {
             // SAFETY: the slot's last submission was waited for above.
             unsafe {
-                s.ready.append(&mut s.sent);
+                self.spare_cmds.append(&mut s.sent);
                 s.keep.clear();
                 s.imports.clear();
                 self.stage_pool.append(&mut s.stage);
                 trim_buffers(&mut self.stage_pool, BUFFER_POOL);
                 self.spare.append(&mut s.dead);
-                trim_pool(&mut self.spare, IMAGE_POOL);
+                trim_images(&mut self.spare, IMAGE_POOL);
                 s.images.clear();
                 s.cursor = (0, 0);
                 s.next_set = 0;
@@ -1095,6 +1264,13 @@ impl Renderer {
     /// is checked for changes once per epoch, not at each submission to the host GPU (a
     /// settle or flush makes one of those in the middle of a guest's).
     pub fn end_guest_submission(&mut self) {
+        if let Some(h) = &self.hasher {
+            for (key, hash) in std::mem::take(&mut *h.done.lock().unwrap_or_else(|e| e.into_inner())) {
+                if let Some(t) = self.textures.get_mut(&key) {
+                    (t.queued, t.answer) = (false, Some(hash));
+                }
+            }
+        }
         self.epoch += 1;
         self.code_stamp += 1;
         self.submit();
@@ -1103,7 +1279,7 @@ impl Renderer {
     /// Submits what was recorded.
     pub fn submit(&mut self) {
         perf::add(&perf::SUBMITS, 1);
-        self.uploads.entries.clear();
+        self.uploads.clear();
         self.since_submit = 0;
         if !self.recording {
             return;
@@ -1200,10 +1376,10 @@ impl Renderer {
         let s = &mut self.slots[self.current];
         s.sent.push(s.cmd);
         let d = &self.gpu.device;
-        // SAFETY: ready buffers were returned after the slot's fence signalled. The pool
+        // SAFETY: spare buffers were returned after their slot's fence signalled. The pool
         // permits individual resets, including the implicit reset at begin.
         unsafe {
-            s.cmd = s.ready.pop().unwrap_or_else(|| {
+            s.cmd = self.spare_cmds.pop().unwrap_or_else(|| {
                 check(
                     d.allocate_command_buffers(
                         &vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1),
@@ -1331,6 +1507,7 @@ impl Renderer {
             for h in stale {
                 // Recorded work may still use the image.
                 let t = self.targets.remove(&h).unwrap();
+                self.targets_changed += 1;
                 self.slots[self.current].dead.push(t.image);
             }
         }
@@ -1362,6 +1539,7 @@ impl Renderer {
             if let Some(i) = spare(&mut self.spare, f, vk::ImageAspectFlags::COLOR) {
                 Ok(i)
             } else {
+                perf::add(&perf::DEVICE_SITES[4], 1);
                 Image::with(
                     &g,
                     &ImageInfo {
@@ -1429,6 +1607,7 @@ impl Renderer {
         let start = self.target_ranges.partition_point(|&(_, end)| end <= host);
         self.target_ranges.splice(start..start + replaced, [(host, host + size)]);
         self.hazard(lo, hi);
+        self.targets_changed += 1;
         self.targets.insert(host, Target { surface: s, host, size, image, newer, version: write_count() });
         if newer {
             self.drop_covered(host, size);
@@ -1538,6 +1717,7 @@ impl Renderer {
             t.surface.write(&buf.bytes()[..rows], Self::mem(t.host, t.size));
             perf::since(&perf::WRITEBACK_NS, tw);
             t.newer = false;
+            self.targets_changed += 1;
             self.read_pool.push(buf);
             trim_buffers(&mut self.read_pool, BUFFER_POOL);
         }
@@ -2063,11 +2243,13 @@ impl Renderer {
             | vk::BufferUsageFlags::INDEX_BUFFER;
         let s = &mut self.slots[self.current];
         let buf = if len > CHUNK {
+            perf::add(&perf::DEVICE_SITES[2], 1);
             s.keep.push(Buffer::new(&self.gpu, len, usage).unwrap_or_else(|e| fatal(e)));
             (s.keep.len() - 1, 0)
         } else {
             loop {
                 if s.cursor.0 == s.streams.len() {
+                    perf::add(&perf::DEVICE_SITES[3], 1);
                     s.streams.push(Buffer::new(&self.gpu, CHUNK, usage).unwrap_or_else(|e| fatal(e)));
                 }
                 let off = s.cursor.1.next_multiple_of(ALIGN);
@@ -2215,6 +2397,9 @@ impl Renderer {
     /// The GPU wrote `len` bytes of guest memory at host address `host`: copies of it are stale.
     pub fn written(&mut self, host: usize, len: usize) {
         self.uploads.invalidate(host, len);
+        for p in WritePages::pages(host, len).take(65536) {
+            self.stream_pages[p & 0xffff] = true;
+        }
         if len != 0 && WritePages::pages(host, len).take(65536).any(|p| self.code_pages[p & 0xffff] == self.code_stamp)
         {
             self.code_stamp += 1;
@@ -2415,7 +2600,19 @@ impl Renderer {
             if size == 0 {
                 fatal(format!("constant buffer {n} at {va:#x} is not mapped"));
             }
-            let (buffer, offset) = self.guest(host, size as usize);
+            let tcb = perf::start();
+            // Read in place where only the program writes (between submissions, as on the
+            // hardware): memory the command stream writes changes between the draws recorded
+            // together, and in-place reads would make each such write wait for the GPU.
+            let size = size as usize;
+            let in_place = (host as u64).is_multiple_of(ALIGN)
+                && !WritePages::pages(host, size).take(65536).any(|p| self.stream_pages[p & 0xffff]);
+            let (buffer, offset) = match in_place.then(|| self.direct(host, size)).flatten() {
+                Some(b) => b,
+                None => self.guest(host, size),
+            };
+            let size = size as u32;
+            perf::since(&perf::CBUF_NS, tcb);
             if env_flag!("THESEUS_TRACE_CBUF") {
                 let words = Self::mem(host, (size as usize).min(0x1c0))
                     .chunks(4)
@@ -2493,26 +2690,30 @@ impl Renderer {
         // The set written last with this template, if it was made for the same entries in what
         // is being recorded (sets are not changed once written).
         let key = vk::Handle::as_raw(template);
+        let sh = &self.shaders[i].shader;
+        data.used(sh.cbufs, sh.storage.len(), sh.textures.len(), &mut self.set_words);
         if let Some((last, set, at)) = self.last_sets.get(&key)
             && *at == self.submitted
             && self.recording
-            && last.same(data)
+            && *last == self.set_words
         {
             return *set;
         }
+        let ttpl = perf::start();
         let set = self.descriptor_set();
         // SAFETY: the set is unused, and all entries in this shader's template
         // point at the corresponding initialized fields of data.
         unsafe { self.gpu.device.update_descriptor_set_with_template(set, template, std::ptr::from_ref(data).cast()) };
+        perf::since(&perf::TPL_NS, ttpl);
         let at = self.submitted;
         match self.last_sets.entry(key) {
             std::collections::hash_map::Entry::Occupied(mut e) => {
                 let e = e.get_mut();
-                *e.0 = *data;
+                e.0.clone_from(&self.set_words);
                 (e.1, e.2) = (set, at);
             }
             std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert((Box::new(*data), set, at));
+                e.insert((self.set_words.clone(), set, at));
             }
         }
         set
@@ -2572,6 +2773,16 @@ impl Renderer {
             raw |= word(slot as usize, offset);
         }
         let (ti, si) = tex::handle(raw, linked);
+        if env_flag!("THESEUS_LIST_TEX")
+            && (self.dump.as_ref().is_some_and(|(_, r)| r.contains(&self.draws))
+                || self.dump_secs.as_ref().is_some_and(|r| r.contains(&self.started.elapsed().as_secs())))
+        {
+            // Debug: where each handle came from.
+            eprintln!(
+                "[handle] draw {} stage {stage} cbuf {} offset {:#x} or {:?} raw {raw:#x} linked {linked}",
+                self.draws, t.cbuf as i32, t.handle_offset, t.or
+            );
+        }
         if ti > r[0x55f] || si > r[0x559] {
             fatal(format!(
                 "texture handle {raw:#x} is past its pools ({:#x} headers, {:#x} samplers)",
@@ -2928,6 +3139,7 @@ impl Renderer {
                 fatal(format!("{} cannot sample texture format {:?}", g.name, f.vk));
             }
             let cube = matches!(tic.kind, Kind::Cube | Kind::CubeArray);
+            perf::add(&perf::DEVICE_SITES[5], 1);
             let image = Image::with(
                 &g,
                 &ImageInfo {
@@ -2960,6 +3172,8 @@ impl Renderer {
                     direct: None,
                     stable: 0,
                     copied: HashMap::default(),
+                    queued: false,
+                    answer: None,
                 },
             );
         }
@@ -2967,12 +3181,25 @@ impl Renderer {
         // A texture that has not changed for a while is checked every few submissions instead of at
         // each (up to 24): a change then shows up a fraction of a frame late, and re-hashing the
         // whole of memory every submission took a fifth of the render thread.
-        if registration != t.registration || epoch.wrapping_sub(t.checked) > t.stable.min(23) {
+        if let Some(h) = t.answer.filter(|_| registration == t.registration) {
+            let t = self.textures.get_mut(tw).unwrap();
+            t.answer = None;
+            if h == t.hash {
+                t.stable += 1;
+            } else {
+                self.check_texture(tw, tic, &f, &list, mem, fresh, registration);
+            }
+        } else if !t.queued && (registration != t.registration || epoch.wrapping_sub(t.checked) > t.stable.min(23)) {
             let written = self.last_write(host, size);
             let t = self.textures.get_mut(tw).unwrap();
             if !fresh && registration == t.registration && written.is_some_and(|w| w <= t.seen) {
                 (t.checked, t.stable) = (epoch, t.stable + 1);
                 perf::add(&perf::HASHES_SKIPPED, 1);
+            } else if !fresh && registration == t.registration && written.is_none() {
+                (t.checked, t.queued) = (epoch, true);
+                self.hasher.get_or_insert_with(Hasher::new).queue(*tw, host, size);
+                perf::add(&perf::HASHES, 1);
+                perf::add(&perf::HASH_BYTES, size as u64);
             } else {
                 t.seen = self.write_scans;
                 self.check_texture(tw, tic, &f, &list, mem, fresh, registration);
@@ -3126,6 +3353,7 @@ impl Renderer {
                 }
             }
             let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+            perf::add(&perf::DEVICE_SITES[6], 1);
             let buf = Buffer::new(&self.gpu, at, usage).unwrap_or_else(|e| fatal(e));
             let copies = |aspect| {
                 regions
@@ -3247,6 +3475,7 @@ impl Renderer {
             if cube {
                 flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
             }
+            perf::add(&perf::DEVICE_SITES[6], 1);
             let image = Image::with(
                 &self.gpu,
                 &ImageInfo {
@@ -3534,14 +3763,22 @@ impl Renderer {
         {
             return;
         }
+        if d.touched(&ATTRIB_REGS) {
+            self.memo.attribs = None;
+        }
+        if d.touched(&BLEND_REGS) {
+            self.memo.blends = None;
+        }
         let t = perf::start();
         let mut scratch = self.scratch.take().unwrap_or_default();
         self.draw_inner(d, &mut scratch);
+        let tpost = perf::start();
         self.scratch = Some(scratch);
         self.since_submit += 1;
-        if self.since_submit >= SPLIT {
+        if self.since_submit >= split_limit() {
             self.split();
         }
+        perf::since(&perf::POST_NS, tpost);
         perf::add(&perf::DRAWS, 1);
         perf::since(&perf::DRAW_NS, t);
     }
@@ -3554,7 +3791,6 @@ impl Renderer {
         buffers.clear();
         offsets.clear();
         strides.clear();
-        blends.clear();
         key.attributes.clear();
         key.bindings.clear();
         key.colors.clear();
@@ -3571,11 +3807,13 @@ impl Renderer {
         }
 
         // Programs.
-        let vo = d.vertex_options(0);
+        let vo = d.vertex_options_with(0, *self.memo.attribs.get_or_insert_with(|| d.attribs()));
         let fo = d.fragment_options(1);
         let (attribs, minus_one) = (vo.attribs, vo.depth_minus_one_to_one);
+        let tprog = perf::start();
         let vi = self.shader(Stage::Vertex, d.vertex, &vo);
         let fi = d.fragment.map(|va| self.shader(Stage::Fragment, va, &fo));
+        perf::since(&perf::PROG_NS, tprog);
         let (Some(vi), true) = (vi, fi != Some(None)) else {
             return;
         };
@@ -3585,30 +3823,60 @@ impl Renderer {
             return;
         }
         // Attachments.
-        let mut area = (u32::MAX, u32::MAX);
-        self.drawing.clear();
-        for c in d.colors {
-            colors.push(match *c {
-                Some(s) => {
-                    let (_, _, kind) = color_format(s.format).unwrap();
-                    let t = self.target(s);
-                    t.newer = true;
-                    area = (area.0.min(t.image.width), area.1.min(t.image.height));
-                    let out = (t.image.view, t.image.format, kind);
-                    let host = t.host;
-                    self.drawing.push(host);
-                    out
-                }
-                None => (vk::ImageView::null(), vk::Format::UNDEFINED, Kind::Float),
-            });
-        }
-        let depth = d.depth.map(|s| {
-            let t = self.target(s);
-            t.newer = true;
-            t.version = write_count();
-            area = (area.0.min(t.image.width), area.1.min(t.image.height));
-            (t.image.view, t.image.format, t.image.aspect)
+        let tatt = perf::start();
+        let maps = crate::gpu::maps_generation();
+        let memo = self.attachments.take().filter(|a| {
+            (a.changed, a.maps, a.depth_surface) == (self.targets_changed, maps, d.depth) && a.surfaces == d.colors
         });
+        let mut area = (u32::MAX, u32::MAX);
+        let depth;
+        if let Some(a) = memo {
+            colors.extend_from_slice(&a.colors);
+            self.drawing.clone_from(&a.drawing);
+            area = a.area;
+            depth = a.depth.map(|(host, out)| {
+                self.targets.get_mut(&host).unwrap().version = write_count();
+                out
+            });
+            self.attachments = Some(a);
+        } else {
+            let before = self.targets_changed;
+            self.drawing.clear();
+            for c in d.colors {
+                colors.push(match *c {
+                    Some(s) => {
+                        let (_, _, kind) = color_format(s.format).unwrap();
+                        let t = self.target(s);
+                        t.newer = true;
+                        area = (area.0.min(t.image.width), area.1.min(t.image.height));
+                        let out = (t.image.view, t.image.format, kind);
+                        let host = t.host;
+                        self.drawing.push(host);
+                        out
+                    }
+                    None => (vk::ImageView::null(), vk::Format::UNDEFINED, Kind::Float),
+                });
+            }
+            let depth_at = d.depth.map(|s| {
+                let t = self.target(s);
+                t.newer = true;
+                t.version = write_count();
+                area = (area.0.min(t.image.width), area.1.min(t.image.height));
+                (t.host, (t.image.view, t.image.format, t.image.aspect))
+            });
+            depth = depth_at.map(|d| d.1);
+            // Finding a target may drop or write back another of this draw's: a lookup that changed
+            // any is not remembered.
+            let mut a = self.attachments.take().unwrap_or_default();
+            a.changed = if self.targets_changed == before { self.targets_changed } else { u64::MAX };
+            a.surfaces.clear();
+            a.surfaces.extend_from_slice(d.colors);
+            a.depth_surface = d.depth;
+            (a.maps, a.area, a.depth) = (maps, area, depth_at);
+            a.colors.clone_from(colors);
+            a.drawing.clone_from(&self.drawing);
+            self.attachments = Some(a);
+        }
         if area.0 == u32::MAX {
             // Nothing to rasterize into: such a draw only has side effects through global stores,
             // which are not implemented (debt.md).
@@ -3617,9 +3885,11 @@ impl Renderer {
             return;
         }
         let has = |a| depth.is_some_and(|d| d.2.contains(a));
+        perf::since(&perf::ATT_NS, tatt);
 
         // Textures, after the attachments (a draw may sample its depth buffer) and before what is
         // copied into the stream (finding one may submit what was recorded).
+        let ttex = perf::start();
         let data = &mut **bindings;
         for (stage, i) in [Some(vi), fi].into_iter().flatten().enumerate() {
             for n in 0..self.shaders[i].shader.textures.len() {
@@ -3627,8 +3897,10 @@ impl Renderer {
                 data[stage].image(n, self.sampled(d, stage, &t));
             }
         }
+        perf::since(&perf::TEX_NS, ttex);
 
         // Indices: copied, u8 widened to u16, the restart index made all ones; their range.
+        let tind = perf::start();
         let topology = pipeline::topology(r[0x586] & 0xffff);
         let restart = r[0x591] & 1 != 0 && pipeline::restartable(topology);
         // Quads (topology 7) are drawn as two triangles each, through an index buffer.
@@ -3669,10 +3941,17 @@ impl Renderer {
                 && host.is_multiple_of(size as usize)
                 && marker.is_none_or(|m| m == u32::MAX >> (32 - 8 * size));
             if in_place && let Some((buf, off)) = self.direct(host, src.len()) {
-                let (min, max) = if size == 2 {
-                    index_range(src, marker, |b| u16::from_le_bytes(b) as u32)
-                } else {
-                    index_range(src, marker, u32::from_le_bytes)
+                let (min, max) = match self.uploads.range(host, src.len(), marker) {
+                    Some(range) => range,
+                    None => {
+                        let range = if size == 2 {
+                            index_range(src, marker, |b| u16::from_le_bytes(b) as u32)
+                        } else {
+                            index_range(src, marker, u32::from_le_bytes)
+                        };
+                        self.uploads.ranges.insert((host, src.len(), marker), (self.uploads.generation, range));
+                        range
+                    }
                 };
                 if min > max {
                     return;
@@ -3721,12 +4000,14 @@ impl Renderer {
             }
             (count, first, first + count as i64, None)
         };
+        perf::since(&perf::INDICES_NS, tind);
         if lo < 0 {
             fatal(format!("a draw of vertices from {lo}"));
         }
 
         // Vertex attributes the program reads and the bindings they read from: a vertex stream,
         // or zeros (constant attributes and disabled streams).
+        let tvb = perf::start();
         let reads = self.shaders[vi].shader.inputs;
         for loc in (0..32).filter(|l| reads >> l & 1 != 0) {
             let a = r[0x458 + loc];
@@ -3792,13 +4073,17 @@ impl Renderer {
             strides.push(stride);
         }
 
+        perf::since(&perf::VB_NS, tvb);
+        let tdesc = perf::start();
         let mut sets = [vk::DescriptorSet::null(); 2];
         for (stage, i) in [Some(vi), fi].into_iter().flatten().enumerate() {
             sets[stage] = self.descriptors(i, &d.cbufs[stage], &mut data[stage]);
         }
         let sets = &sets[..1 + usize::from(fi.is_some())];
+        perf::since(&perf::DESC_NS, tdesc);
 
         // The pipeline.
+        let tpipe = perf::start();
         key.vertex = self.shaders[vi].module;
         key.fragment = fi.map(|f| self.shaders[f].module);
         key.class = pipeline::topology_class(topology);
@@ -3812,17 +4097,45 @@ impl Renderer {
             .get_or_init(|| std::env::var("THESEUS_NO_BLEND").ok())
             .as_ref()
             .is_some_and(|v| *v == format!("{:x}", d.vertex & 0xf_ffff_ffff));
-        blends.extend(colors.iter().enumerate().map(|(i, c)| {
-            let mut b = pipeline::blend_attachment(r, i);
+        // Blend states depend on the blend registers and the attachments' formats only.
+        let same = |m: &Vec<(vk::Format, Kind)>| {
+            m.len() == colors.len() && m.iter().zip(colors.iter()).all(|(m, c)| *m == (c.1, c.2))
+        };
+        if no_blend || !self.memo.blends.as_ref().is_some_and(same) {
+            blends.clear();
+            blends.extend(colors.iter().enumerate().map(|(i, c)| {
+                let mut b = pipeline::blend_attachment(r, i);
+                if no_blend {
+                    b = b.blend_enable(false);
+                }
+                // Integer formats do not blend.
+                if c.2 == Kind::Float || c.1 == vk::Format::UNDEFINED { b } else { b.blend_enable(false) }
+            }));
+            key.set_blends(blends);
+            let m = self.memo.blends.get_or_insert_default();
+            m.clear();
+            m.extend(colors.iter().map(|c| (c.1, c.2)));
             if no_blend {
-                b = b.blend_enable(false);
+                self.memo.blends = None;
             }
-            // Integer formats do not blend.
-            if c.2 == Kind::Float || c.1 == vk::Format::UNDEFINED { b } else { b.blend_enable(false) }
-        }));
-        key.set_blends(blends);
-        let pipe = self.pipelines.get(&self.gpu, key);
+        }
+        let pipe = match &mut self.memo.pipeline {
+            Some((k, p)) if *k == *key => *p,
+            memo => {
+                let p = self.pipelines.get(&self.gpu, key);
+                match memo {
+                    Some((k, old)) => {
+                        k.clone_from(key);
+                        *old = p;
+                    }
+                    None => *memo = Some((key.clone(), p)),
+                }
+                p
+            }
+        };
+        perf::since(&perf::PIPE_NS, tpipe);
 
+        let tcmd = perf::start();
         // The dynamic rendering, unless the last draw's is still open.
         let depth_view = depth.map(|d| (d.0, d.2));
         let views = colors.iter().map(|c| c.0);
@@ -4071,6 +4384,7 @@ impl Renderer {
                 None => dev.cmd_draw(c, count, d.instances, 0, 0),
             }
         }
+        perf::since(&perf::CMD_NS, tcmd);
         // A comparison or cropped view sampled by this draw holds the pre-draw pixels.
         // Publish the new color versions only after recording the draw.
         for host in &self.drawing {
@@ -4249,6 +4563,15 @@ impl Renderer {
                 .map(|w| f32::from_le_bytes(w.try_into().unwrap()))
                 .collect::<Vec<_>>();
             eprintln!("[cbuf] draw {} cb0 {cb0:x} {size:#x}: {:?}", self.draws, &words[..words.len().min(64)]);
+            let (c3, size3) = d.cbufs[1][3];
+            if c3 != 0 {
+                let w = Self::mem(crate::gpu::translate(c3, size3 as u64) as usize, (size3 as usize).min(160));
+                let hex = w
+                    .chunks(4)
+                    .map(|w| format!("{:08x}", u32::from_le_bytes(w.try_into().unwrap())))
+                    .collect::<Vec<_>>();
+                eprintln!("[cbuf] draw {} c3 {c3:x}: {}", self.draws, hex.join(" "));
+            }
             for k in 0..(size / 16) {
                 if let Some((host, len)) = Self::storage_range(cb0, k * 16) {
                     let w = Self::mem(host, len.min(64))
@@ -4399,6 +4722,20 @@ impl Renderer {
                     zero[1] as f64 * 100.0 / n as f64,
                     zero[2] as f64 * 100.0 / n as f64
                 );
+                if n <= 16 {
+                    // Debug: a small table's every value.
+                    let all: Vec<String> = buf
+                        .bytes()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|p| {
+                            let v = u32::from_le_bytes(*p);
+                            format!("({:.4} {:.4} {:.4})", f(v & 0x7ff, 6), f(v >> 11 & 0x7ff, 6), f(v >> 22, 5))
+                        })
+                        .collect();
+                    eprintln!("[raw]   values {}", all.join(" "));
+                }
                 if inf.4 > 0 {
                     eprintln!(
                         "[raw]   {}x{}: {} infinite pixels, x {}..={} y {}..={}",
@@ -4482,7 +4819,17 @@ fn dump_draws() -> Option<(std::path::PathBuf, std::ops::Range<u64>)> {
 /// Pixels of `format` as RGBA8 (floats clamped to 0-1), for writing out.
 fn to_rgba(format: vk::Format, bytes: &[u8]) -> Option<Vec<u8>> {
     use vk::Format as F;
-    let unorm = |x: f32| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    // Debug: THESEUS_DUMP_TONEMAP writes floats as v/(1+v), as the GNM backend's dumps do.
+    // THESEUS_DUMP_TONEMAP=signed: 0.5 + 0.5 x/(1+|x|).
+    let tonemap = std::env::var("THESEUS_DUMP_TONEMAP").ok();
+    let unorm = |x: f32| {
+        let y = match tonemap.as_deref() {
+            Some("signed") => 0.5 + 0.5 * x / (1.0 + x.abs()),
+            Some(_) => x.max(0.0) / (1.0 + x.max(0.0)),
+            None => x,
+        };
+        (y.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    };
     // An unsigned float of `m` mantissa bits and 5 exponent bits.
     let small = |v: u32, m: u32| {
         let (e, f) = ((v >> m) as i32, (v & ((1 << m) - 1)) as f32 / (1 << m) as f32);
@@ -4523,6 +4870,9 @@ fn to_rgba(format: vk::Format, bytes: &[u8]) -> Option<Vec<u8>> {
         // Single-channel floats are shown as grey of x / (1 + x), so any range stays ordered.
         F::R16_SFLOAT | F::R32_SFLOAT => {
             let grey = |x: f32| {
+                if tonemap.is_some() {
+                    return unorm(if x.is_nan() { 0.0 } else { x });
+                }
                 let x = if x.is_nan() { 0.0 } else { x.max(0.0) };
                 unorm(if x.is_infinite() { 1.0 } else { x / (1.0 + x) })
             };
@@ -4622,19 +4972,120 @@ fn copy_indices<const N: usize>(
 
 /// The smallest and largest index in `src`, without the restart index.
 fn index_range<const N: usize>(src: &[u8], restart: Option<u32>, decode: impl Fn([u8; N]) -> u32) -> (u32, u32) {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: the CPU has AVX2.
-        return unsafe { index_range_avx2(src, restart, decode) };
-    }
-    index_range_any(src, restart, decode)
+    let t = perf::start();
+    let area = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                match (N, restart) {
+                    // SAFETY: SSE4.1 is present.
+                    (2, None) => Some(unsafe { index_range_u16_sse::<false>(src) }),
+                    (2, Some(0xffff)) => Some(unsafe { index_range_u16_sse::<true>(src) }),
+                    (4, None) => Some(unsafe { index_range_u32_sse::<false>(src) }),
+                    (4, Some(u32::MAX)) => Some(unsafe { index_range_u32_sse::<true>(src) }),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            None
+        }
+    };
+    let out = area.unwrap_or_else(|| index_range_any(src, restart, decode));
+    perf::since(&perf::IDX_NS, t);
+    out
 }
 
-/// [`index_range`] compiled for AVX2, which has unsigned minimum and maximum.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn index_range_avx2<const N: usize>(src: &[u8], restart: Option<u32>, decode: impl Fn([u8; N]) -> u32) -> (u32, u32) {
-    index_range_any(src, restart, decode)
+#[target_feature(enable = "sse4.1")]
+unsafe fn index_range_u16_sse<const RESTART: bool>(src: &[u8]) -> (u32, u32) {
+    use std::arch::x86_64::*;
+    let mut mn = _mm_set1_epi16(-1);
+    let mut mx = _mm_setzero_si128();
+    let ones = _mm_set1_epi16(-1);
+    let body = src.len() / 16 * 16;
+    let mut i = 0;
+    while i < body {
+        // SAFETY: 16 bytes remain in `src` and unaligned load is fine.
+        let v = unsafe { _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i) };
+        mn = _mm_min_epu16(mn, v);
+        let vmax = if RESTART { _mm_andnot_si128(_mm_cmpeq_epi16(v, ones), v) } else { v };
+        mx = _mm_max_epu16(mx, vmax);
+        i += 16;
+    }
+    let (mut min, mut max) = (u32::MAX, 0u32);
+    if body > 0 {
+        let mut a = [0u16; 8];
+        let mut b = [0u16; 8];
+        // SAFETY: arrays are 16 bytes.
+        unsafe {
+            _mm_storeu_si128(a.as_mut_ptr() as *mut __m128i, mn);
+            _mm_storeu_si128(b.as_mut_ptr() as *mut __m128i, mx);
+        }
+        for v in a {
+            let v = v as u32;
+            if !RESTART || v != 0xffff {
+                min = min.min(v);
+            }
+        }
+        for v in b {
+            max = max.max(v as u32);
+        }
+    }
+    for &c in src[body..].as_chunks::<2>().0 {
+        let v = u16::from_le_bytes(c) as u32;
+        if !RESTART || v != 0xffff {
+            min = min.min(v);
+            max = max.max(v);
+        }
+    }
+    (min, max)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn index_range_u32_sse<const RESTART: bool>(src: &[u8]) -> (u32, u32) {
+    use std::arch::x86_64::*;
+    let mut mn = _mm_set1_epi32(-1);
+    let mut mx = _mm_setzero_si128();
+    let ones = _mm_set1_epi32(-1);
+    let body = src.len() / 16 * 16;
+    let mut i = 0;
+    while i < body {
+        // SAFETY: 16 bytes remain in `src` and unaligned load is fine.
+        let v = unsafe { _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i) };
+        mn = _mm_min_epu32(mn, v);
+        let vmax = if RESTART { _mm_andnot_si128(_mm_cmpeq_epi32(v, ones), v) } else { v };
+        mx = _mm_max_epu32(mx, vmax);
+        i += 16;
+    }
+    let (mut min, mut max) = (u32::MAX, 0u32);
+    if body > 0 {
+        let mut a = [0u32; 4];
+        let mut b = [0u32; 4];
+        // SAFETY: arrays are 16 bytes.
+        unsafe {
+            _mm_storeu_si128(a.as_mut_ptr() as *mut __m128i, mn);
+            _mm_storeu_si128(b.as_mut_ptr() as *mut __m128i, mx);
+        }
+        for v in a {
+            min = min.min(v);
+        }
+        for v in b {
+            max = max.max(v);
+        }
+    }
+    for &c in src[body..].as_chunks::<4>().0 {
+        let v = u32::from_le_bytes(c);
+        if !RESTART || v != u32::MAX {
+            min = min.min(v);
+            max = max.max(v);
+        }
+    }
+    (min, max)
 }
 
 #[inline(always)]
@@ -4676,5 +5127,88 @@ fn copy_guest(dst: &mut [u8], host: usize) {
             dst[at..at + n].fill(0);
         }
         at += n;
+    }
+}
+
+#[cfg(test)]
+mod index_range_tests {
+    use super::*;
+
+    fn u16s(v: &[u16]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    fn u32s(v: &[u32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn index_range_u16_matches_any() {
+        let cases: &[&[u16]] = &[
+            &[],
+            &[7],
+            &[10, 2, 8, 3],
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+            &[0xffff],
+            &[0x8000, 0x7fff, 0x1234, 0xabcd, 0, 0xffff],
+            &[65535, 65534, 32768, 32767, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        ];
+        for &values in cases {
+            let src = u16s(values);
+            let expected = index_range_any::<2>(&src, None, |b| u16::from_le_bytes(b) as u32);
+            assert_eq!(index_range::<2>(&src, None, |b| u16::from_le_bytes(b) as u32), expected, "{values:?}");
+        }
+    }
+
+    #[test]
+    fn index_range_u32_matches_any() {
+        let cases: &[&[u32]] = &[
+            &[],
+            &[7],
+            &[10, 2, 8, 3],
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+            &[u32::MAX],
+            &[0x8000_0000, 0x7fff_ffff, 0x1234_5678, 0xdead_beef, 0, u32::MAX],
+            &[u32::MAX, u32::MAX - 1, 0x8000_0000, 0x7fff_ffff, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        ];
+        for &values in cases {
+            let src = u32s(values);
+            let expected = index_range_any::<4>(&src, None, u32::from_le_bytes);
+            assert_eq!(index_range::<4>(&src, None, u32::from_le_bytes), expected, "{values:?}");
+        }
+    }
+
+    #[test]
+    fn index_range_restart_skips_marker() {
+        let cases: &[&[u16]] = &[
+            &[],
+            &[0xffff],
+            &[0xffff; 16],
+            &[5, 0xffff, 2, 9, 0xffff],
+            &[0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 7, 3, 0xffff],
+        ];
+        for &values in cases {
+            let src = u16s(values);
+            let expected = index_range_any::<2>(&src, Some(0xffff), |b| u16::from_le_bytes(b) as u32);
+            let got = index_range::<2>(&src, Some(0xffff), |b| u16::from_le_bytes(b) as u32);
+            assert_eq!(got, expected, "{values:?}");
+        }
+    }
+
+    #[test]
+    fn index_range_u32_restart_skips_marker() {
+        let cases: &[&[u32]] = &[
+            &[],
+            &[u32::MAX],
+            &[u32::MAX; 8],
+            &[5, u32::MAX, 2, 9, u32::MAX],
+            &[u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX, 7, 3, u32::MAX, 1, 0],
+        ];
+        for &values in cases {
+            let src = u32s(values);
+            let expected = index_range_any::<4>(&src, Some(u32::MAX), u32::from_le_bytes);
+            let got = index_range::<4>(&src, Some(u32::MAX), u32::from_le_bytes);
+            assert_eq!(got, expected, "{values:?}");
+        }
     }
 }
