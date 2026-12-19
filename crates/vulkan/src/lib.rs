@@ -7,7 +7,13 @@
 
 use ash::{ext, khr, vk};
 use std::ffi::{CStr, c_char};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+
+/// Device memory allocations made (imports of host memory not counted), for profiling.
+pub static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+/// Their bytes.
+pub static ALLOCATED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 mod present;
 pub use ash;
@@ -231,6 +237,8 @@ impl Gpu {
             let name = props.device_name_as_c_str().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
             let dext = unsafe { instance.enumerate_device_extension_properties(physical) }
                 .map_err(vkerr("vkEnumerateDeviceExtensionProperties"))?;
+            let host_ext =
+                dext.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == ext::external_memory_host::NAME));
             let mut custom_border_color =
                 dext.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == ext::custom_border_color::NAME));
             if custom_border_color && props.api_version >= vk::API_VERSION_1_1 {
@@ -255,6 +263,9 @@ impl Gpu {
                 custom_border_color = false;
             }
             let mut dext_names: Vec<*const c_char> = Vec::new();
+            if host_ext {
+                dext_names.push(ext::external_memory_host::NAME.as_ptr());
+            }
             if custom_border_color {
                 dext_names.push(ext::custom_border_color::NAME.as_ptr());
             }
@@ -271,6 +282,20 @@ impl Gpu {
             }
             // SAFETY: the selected family supports graphics and the queried features.
             let device = unsafe { instance.create_device(physical, &info, None) }.map_err(vkerr("vkCreateDevice"))?;
+            let host_memory = host_ext.then(|| {
+                let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+                let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hp);
+                // SAFETY: valid physical device and property chain.
+                unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
+                (
+                    ext::external_memory_host::Device::new(&instance, &device),
+                    if hp.min_imported_host_pointer_alignment != 0 {
+                        hp.min_imported_host_pointer_alignment
+                    } else {
+                        4096
+                    },
+                )
+            });
             Ok::<_, String>((
                 physical,
                 family,
@@ -278,11 +303,12 @@ impl Gpu {
                 name,
                 props.limits.max_sampler_anisotropy,
                 device,
+                host_memory,
                 custom_border_color,
             ))
         };
-        let (physical, family, features, name, max_anisotropy, device, custom_border_color) =
-            open().inspect_err(|_| {
+        let (physical, family, features, name, max_anisotropy, device, host_memory, custom_border_color) = open()
+            .inspect_err(|_| {
                 // SAFETY: no device was created.
                 unsafe { instance.destroy_instance(None) };
             })?;
@@ -302,7 +328,7 @@ impl Gpu {
             swapchain: false,
             mirror_clamp_to_edge: false,
             custom_border_color,
-            host_memory: None,
+            host_memory,
         })
     }
 
@@ -347,6 +373,8 @@ impl Gpu {
     fn allocate(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags) -> Result<vk::DeviceMemory> {
         let ty = self.memory_type(req.memory_type_bits, want)?;
         let info = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
+        ALLOCATIONS.fetch_add(1, Relaxed);
+        ALLOCATED_BYTES.fetch_add(req.size, Relaxed);
         // SAFETY: valid device and allocate info.
         unsafe { self.device.allocate_memory(&info, None) }.map_err(vkerr("vkAllocateMemory"))
     }
@@ -549,6 +577,8 @@ pub struct Image {
     pub height: u32,
     pub levels: u32,
     pub layers: u32,
+    /// Bytes of device memory it holds.
+    pub bytes: u64,
     views: Vec<(View, vk::ImageView)>,
 }
 
@@ -600,6 +630,7 @@ impl Image {
                 height: i.height,
                 levels: i.levels,
                 layers: i.layers,
+                bytes: req.size,
                 views: vec![],
             };
             d.bind_image_memory(image, memory, 0).map_err(vkerr("vkBindImageMemory"))?;

@@ -116,6 +116,8 @@ struct KObj {
     int pause_req;      // SetThreadActivity(paused): park at the next svc boundary
     int parked, in_svc; // parked in a safepoint; between a svc's entry and exit safepoints
     pthread_cond_t pcond;
+    // Temporary profiling: wall time not blocked in a kernel wait or sleep.
+    uint64_t perf_start_ns, perf_blocked_ns, perf_block_since, perf_prev_active_ns;
 
     // K_EVENT_R: signaled; K_EVENT_W: peer is the readable end
     int signaled;
@@ -138,6 +140,7 @@ extern pthread_mutex_t klock;
 
 // Registers the main thread; SIGUSR1 then prints every thread's wait to stderr.
 void kernel_start(uint32_t *main_handle);
+void dump_waits(int sig); // kernel.c: SIGUSR1 handler, also the input script's dump verb
 KObj *self(void);
 // Called with klock held.
 uint32_t handle_new(KObj *o);
@@ -186,6 +189,21 @@ void svc_signal_event(ThCtx *c);
 void svc_clear_event(ThCtx *c);
 void svc_reset_signal(ThCtx *c);
 void svc_create_transfer_memory(ThCtx *c);
+
+int perf_active(void);
+void perf_sample_here(const char *name);
+int perf_main_thread(void);
+void perf_note_svc(uint32_t imm, uint64_t wall_ns, uint64_t block_ns);
+void perf_note_yield(uint64_t ns);
+void perf_note_block(uint64_t ns);
+void perf_ipc_note(const char *name, uint64_t ns);
+void perf_ipc_dump(void);
+void perf_nv_note(int dev, uint32_t group, uint32_t nr, uint64_t ns);
+void perf_nv_lock_note(uint64_t ns);
+void perf_gpu_queue_note(uint64_t ns);
+void perf_nv_dump(void);
+void perf_nvn_note(const char *name, uint64_t ns);
+void perf_nvn_dump(void);
 
 // ---- IPC -----------------------------------------------------------------------------------
 
@@ -279,6 +297,7 @@ uint64_t gpu_queued(void);
 void gpu_wait_run(uint64_t n);
 void gpu_maps_read(int lock);
 void nvdrv_syncpt_reach(uint32_t id, uint32_t inc);
+void perf_note_fence(uint64_t ns);
 void *gpu_translate(uint64_t va, uint64_t size);
 // (horizon.c) Copies a live normal region under the mapping lock, returning 0 if not copied.
 int gpu_copy_normal(void *dst, uint64_t addr, uint64_t size);

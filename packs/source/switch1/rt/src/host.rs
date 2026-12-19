@@ -23,6 +23,8 @@ unsafe extern "C" {
     fn gpu_host_seq() -> u64;
     fn gpu_host_changes(seq: *mut u64, out: *mut u64, max: i32) -> i32;
     fn gpu_host_region(addr: u64, lo: *mut u64, hi: *mut u64) -> i32;
+    /// Makes mapped memory present before the GPU reads it (runtime/include/theseus/pal.h).
+    fn pal_prefault(addr: *const u8, size: u64);
 }
 
 /// An import of the bytes from its key up to `hi`, or a record that they cannot be imported.
@@ -139,6 +141,8 @@ fn import(gpu: &Arc<Gpu>, host: usize, align: usize) -> (usize, Import) {
         | vk::BufferUsageFlags::STORAGE_BUFFER
         | vk::BufferUsageFlags::UNIFORM_BUFFER
         | vk::BufferUsageFlags::TRANSFER_SRC;
+    // SAFETY: guest memory the runtime has mapped. The GPU cannot fault pages in.
+    unsafe { pal_prefault(lo as *const u8, (hi - lo) as u64) };
     // SAFETY: mapped guest memory; the import is dropped (and the buffer kept only until the GPU
     // is done with it) once the runtime reports the pages changed.
     match unsafe { HostBuffer::import(gpu, lo as *mut u8, (hi - lo) as u64, usage) } {

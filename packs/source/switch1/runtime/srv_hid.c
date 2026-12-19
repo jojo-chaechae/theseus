@@ -60,14 +60,20 @@ static struct {
 // separated by spaces, each held for PRESS_MS (or <hold> seconds) from that many seconds after hid
 // starts. Buttons are named as on the controller (nn::hid::NpadButton bits); sleft, sup, sright and
 // sdown push the left stick all the way (and set its direction bits, as the controller does).
-enum { PRESS_MS = 100, MAX_PRESSES = 256, STICK_BITS = 16, STICK_MAX = 0x7fff };
+// "<seconds>:exit" ends the process at that time instead (pal_exit(0)), so a timed run on a console
+// ends cleanly rather than being killed. "<seconds>:dump" logs what every guest thread waits for
+// (kernel.c dump_waits) at that time.
+enum { PRESS_MS = 100, MAX_PRESSES = 256, MAX_DUMPS = 8, STICK_BITS = 16, STICK_MAX = 0x7fff };
 static struct {
     uint64_t at_ms[MAX_PRESSES];
     uint64_t hold_ms[MAX_PRESSES];
     uint64_t buttons[MAX_PRESSES];
     int n;
-    uint64_t start; // pal_now_ns
-} input;
+    uint64_t start;   // pal_now_ns
+    uint64_t exit_ms; // when "exit" is due; UINT64_MAX for never
+    uint64_t dump_ms[MAX_DUMPS];
+    int ndumps, dumps_done;
+} input = {.exit_ms = UINT64_MAX};
 
 static uint64_t button_bit(const char *name, size_t len) {
     static const char *const names[] = {"a", "b", "x", "y", "lstick", "rstick", "l", "r",
@@ -106,6 +112,17 @@ static void input_parse(void) {
         if (end == s || *end != ':' || at < 0) rt_fatal("switch1: hid: THESEUS_INPUT: expected <seconds>:<buttons> at \"%s\"", s);
         if (input.n == MAX_PRESSES) rt_fatal("switch1: hid: THESEUS_INPUT has more than %d presses", MAX_PRESSES);
         s = end + 1;
+        if (strncasecmp(s, "exit", 4) == 0 && (s[4] == ' ' || !s[4])) {
+            input.exit_ms = (uint64_t)(at * 1000);
+            s += 4;
+            continue;
+        }
+        if (strncasecmp(s, "dump", 4) == 0 && (s[4] == ' ' || !s[4])) {
+            if (input.ndumps == MAX_DUMPS) rt_fatal("switch1: hid: THESEUS_INPUT has more than %d dumps", MAX_DUMPS);
+            input.dump_ms[input.ndumps++] = (uint64_t)(at * 1000);
+            s += 4;
+            continue;
+        }
         uint64_t buttons = 0;
         for (;;) {
             size_t len = strcspn(s, "+ *");
@@ -128,6 +145,15 @@ static void input_parse(void) {
 
 static uint64_t input_buttons(void) {
     uint64_t ms = (pal_now_ns() - input.start) / 1000000;
+    while (input.dumps_done < input.ndumps && ms >= input.dump_ms[input.dumps_done]) {
+        fprintf(stderr, "switch1: hid: THESEUS_INPUT: dump at %.1f s\n", ms / 1000.0);
+        dump_waits(0);
+        input.dumps_done++;
+    }
+    if (ms >= input.exit_ms) {
+        fprintf(stderr, "switch1: hid: THESEUS_INPUT: exit at %.1f s\n", ms / 1000.0);
+        pal_exit(0);
+    }
     uint64_t b = 0;
     for (int i = 0; i < input.n; i++)
         if (ms >= input.at_ms[i] && ms < input.at_ms[i] + input.hold_ms[i]) b |= input.buttons[i];
@@ -302,6 +328,13 @@ static void *sampler(void *arg) {
             int32_t stick[4];
             uint64_t scripted = input_buttons();
             uint64_t live = switch1_input(stick);
+            // A script drives the pad alone: a held live button would swallow its presses' edges.
+            if (input.n && live) {
+                static int told;
+                if (!told++) rt_log("theseus: switch1: hid: live buttons %#llx ignored under THESEUS_INPUT\n", (unsigned long long)live);
+                live = 0;
+                memset(stick, 0, sizeof stick);
+            }
             uint64_t frame = vi_frames();
             uint64_t rising = live & ~prev_live;
             prev_live = live;

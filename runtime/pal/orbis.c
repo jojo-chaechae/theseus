@@ -15,6 +15,8 @@
 
 #include <stdint.h>
 
+uint64_t pal_maps_generation;
+
 typedef long fb_ssize_t;
 
 // FreeBSD (amd64) values.
@@ -41,7 +43,9 @@ enum {
     FB_CLOCK_MONOTONIC = 4,
     FB_SIGBUS = 10,
     FB_SIGSEGV = 11,
+    FB_SIGPROF = 27,
     FB_SIGUSR1 = 30,
+    FB_SA_RESTART = 0x2,
     FB_SA_NODEFER = 0x10,
     FB_SA_SIGINFO = 0x40,
     FB_UMTX_OP_WAIT_UINT_PRIVATE = 15,
@@ -58,9 +62,10 @@ struct fb_sigaction {
     uint32_t mask[4];
 };
 
-// siginfo_t.si_addr, and the saved rip in ucontext_t (uc_sigmask, then mcontext_t with mc_rip
-// after the 15 general registers, mc_onstack, and the trapno, addr, flags and err words).
-enum { FB_SI_ADDR = 24, FB_UC_RIP = 16 + 20 * 8 };
+// siginfo_t.si_addr, and the saved rip in ucontext_t. The console's signal frame has 64 bytes
+// before mcontext_t; mc_rip is word 20 of mcontext_t (after mc_onstack, the 15 general registers,
+// and the trapno/fs/gs, addr, flags/es/ds and err words).
+enum { FB_SI_ADDR = 24, FB_UC_RIP = 64 + 20 * 8 };
 
 // FreeBSD 9's struct stat: st_mode (16 bits) and st_size; and struct dirent's d_name (after a
 // 32-bit d_fileno, d_reclen, d_type and d_namlen).
@@ -100,6 +105,7 @@ _Noreturn void _exit(int code);
 // libSceLibcInternal
 int snprintf(char *s, uint64_t n, const char *fmt, ...);
 void *memset(void *s, int c, uint64_t n);
+void *memmove(void *d, const void *s, uint64_t n);
 void *memcpy(void *d, const void *s, uint64_t n);
 void *opendir(const char *path);
 void *readdir(void *dir);
@@ -122,11 +128,18 @@ size_t pal_thread_stack_size(void) { return 8u << 20; }
 #ifdef THESEUS_PAL_ORBIS_APP
 // Direct memory, in 16 KiB pages kept on a free stack and taken from the system in 64 MiB pieces
 // as needed. A guest mapping is made of runs of physical pages; unmapping returns its pages.
+//
+// Mappings are committed lazily: pal_map_fixed reserves the address range and records it, and the
+// first access to a page faults and maps a free page there, zero-filled. Direct memory is all the
+// console has (no demand paging), and a Switch title sizes its heap to the whole application pool
+// whether or not it touches it. The kernel does not fault on behalf of system calls (they fail with
+// EFAULT) and the GPU cannot fault at all, so memory they reach goes through pal_prefault first.
 
 enum {
     DM_PAGE = 16 << 10,
     DM_PIECE = 64 << 20,
     DM_PROT_CPU_RW = 3,
+    DM_PROT_CPU_GPU_RW = 0x33,
     DM_MAP_FIXED = 0x10,
     DM_MAP_NO_OVERWRITE = 0x80,
     DM_WB_ONION = 0,
@@ -136,6 +149,7 @@ uint64_t sceKernelGetDirectMemorySize(void);
 int sceKernelAllocateDirectMemory(int64_t start, int64_t end, uint64_t len, uint64_t align, int type, int64_t *phys);
 int sceKernelReleaseDirectMemory(int64_t phys, uint64_t len);
 int sceKernelMapDirectMemory(void **addr, uint64_t len, int prot, int flags, int64_t phys, uint64_t align);
+int sceKernelReserveVirtualRange(void **addr, uint64_t len, int flags, uint64_t align);
 int sceKernelDebugOutText(int channel, const char *text);
 
 struct dm_query {
@@ -180,25 +194,87 @@ static int dm_reserve(uint64_t n) {
     return 0;
 }
 
-static void dm_unmap_range(uint64_t addr, uint64_t size);
+// Reserved ranges not yet wholly committed, sorted and disjoint, under the lock.
+enum { LAZY_MAX = 4096 };
+static struct lazy_range {
+    uint64_t lo, hi;
+} lazy[LAZY_MAX];
+static int nlazy;
 
-int pal_map_fixed(uint64_t addr, uint64_t size) {
-    uint64_t n = size / DM_PAGE;
-    if ((addr | size) % DM_PAGE) return FB_EINVAL;
-    dm_lock();
-    int e = dm_reserve(n);
-    if (e) {
-        dm_unlock();
-        return e;
+// The index of the first range that ends after addr.
+static int lazy_at(uint64_t addr) {
+    int lo = 0, hi = nlazy;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (lazy[mid].hi <= addr) lo = mid + 1;
+        else hi = mid;
     }
+    return lo;
+}
+
+static int lazy_add(uint64_t lo, uint64_t hi) {
+    int i = lazy_at(lo);
+    int join_prev = i > 0 && lazy[i - 1].hi == lo, join_next = i < nlazy && lazy[i].lo == hi;
+    if (join_prev && join_next) {
+        lazy[i - 1].hi = lazy[i].hi;
+        memmove(&lazy[i], &lazy[i + 1], (uint64_t)(nlazy - i - 1) * sizeof lazy[0]);
+        nlazy--;
+    } else if (join_prev) {
+        lazy[i - 1].hi = hi;
+    } else if (join_next) {
+        lazy[i].lo = lo;
+    } else {
+        if (nlazy == LAZY_MAX) return 0;
+        memmove(&lazy[i + 1], &lazy[i], (uint64_t)(nlazy - i) * sizeof lazy[0]);
+        lazy[i] = (struct lazy_range){lo, hi};
+        nlazy++;
+    }
+    return 1;
+}
+
+// Forgets [lo, hi). Splitting a range when the table is full drops its upper part: faults there
+// are then reported instead of committed, which costs nothing but a missing page.
+static void lazy_remove(uint64_t lo, uint64_t hi) {
+    for (int i = lazy_at(lo); i < nlazy && lazy[i].lo < hi;) {
+        struct lazy_range r = lazy[i];
+        if (r.lo < lo && r.hi > hi) {
+            lazy[i].hi = lo;
+            if (nlazy < LAZY_MAX) {
+                memmove(&lazy[i + 2], &lazy[i + 1], (uint64_t)(nlazy - i - 1) * sizeof lazy[0]);
+                lazy[i + 1] = (struct lazy_range){hi, r.hi};
+                nlazy++;
+            }
+            return;
+        }
+        if (r.lo < lo) {
+            lazy[i++].hi = lo;
+        } else if (r.hi > hi) {
+            lazy[i].lo = hi;
+            return;
+        } else {
+            memmove(&lazy[i], &lazy[i + 1], (uint64_t)(nlazy - i - 1) * sizeof lazy[0]);
+            nlazy--;
+        }
+    }
+}
+
+static int dm_committed(uint64_t page) {
+    struct dm_query q;
+    return !sceKernelVirtualQuery((void *)page, 0, &q, sizeof q) && (q.bits & 2) && q.start <= page;
+}
+
+// Under the lock: maps n free pages at addr, which must be free or reserved, replacing a
+// reservation. Returns 0 or an error number; on an error, what was mapped stays mapped.
+static int dm_commit(uint64_t addr, uint64_t n, int flags, uint64_t *done_out) {
+    int e = dm_reserve(n);
     uint64_t done = 0;
-    while (done < n) {
+    while (!e && done < n) {
         uint32_t first = dm.free[dm.count - 1];
         uint64_t run = 1;
         while (done + run < n && dm.free[dm.count - 1 - run] == first + run) run++;
         void *at = (void *)(addr + done * DM_PAGE);
-        int r = sceKernelMapDirectMemory(&at, run * DM_PAGE, DM_PROT_CPU_RW, DM_MAP_FIXED | DM_MAP_NO_OVERWRITE,
-                                         (int64_t)first * DM_PAGE, DM_PAGE);
+        int r = sceKernelMapDirectMemory(&at, run * DM_PAGE, DM_PROT_CPU_GPU_RW, flags, (int64_t)first * DM_PAGE,
+                                         DM_PAGE);
         if (r) {
             e = dm_errno(r);
             break;
@@ -206,19 +282,79 @@ int pal_map_fixed(uint64_t addr, uint64_t size) {
         dm.count -= run;
         done += run;
     }
-    dm_unlock();
-    if (e) {
-        dm_unmap_range(addr, done * DM_PAGE);
-        return e;
+    if (done_out) *done_out = done;
+    return e;
+}
+
+// From the fault handler: commits the pages of the 64 KiB around addr that lie in a lazy range.
+// Returns 0 when addr is not in one (a real fault).
+static int dm_fault(uint64_t addr) {
+    dm_lock();
+    int i = lazy_at(addr);
+    if (i == nlazy || lazy[i].lo > addr) {
+        dm_unlock();
+        return 0;
     }
-    memset((void *)addr, 0, size); // pages come back from earlier mappings
+    uint64_t lo = addr & ~(uint64_t)(4 * DM_PAGE - 1), hi = lo + 4 * DM_PAGE;
+    if (lo < lazy[i].lo) lo = lazy[i].lo;
+    if (hi > lazy[i].hi) hi = lazy[i].hi;
+    for (uint64_t p = lo; p < hi; p += DM_PAGE) {
+        if (dm_committed(p)) continue; // another thread got here first, or committed earlier
+        if (dm_commit(p, 1, DM_MAP_FIXED, NULL)) {
+            static const char msg[] = "theseus: out of direct memory for a guest page\n";
+            write(2, msg, sizeof msg - 1);
+            pal_exit(70);
+        }
+        memset((void *)p, 0, DM_PAGE); // pages come back from earlier mappings
+    }
+    dm_unlock();
+    return 1;
+}
+
+static void dm_unmap_range(uint64_t addr, uint64_t size);
+static void on_fault(int sig, void *si, void *uc);
+
+int pal_map_fixed(uint64_t addr, uint64_t size) {
+    if ((addr | size) % DM_PAGE) return FB_EINVAL;
+    static int handler;
+    if (!__atomic_exchange_n(&handler, 1, __ATOMIC_ACQ_REL)) {
+        // Before anything touches the range; pal_on_fault adds reporting to the same handler.
+        struct fb_sigaction sa = {on_fault, FB_SA_SIGINFO | FB_SA_NODEFER, {0}};
+        sigaction(FB_SIGSEGV, &sa, NULL);
+    }
+    void *at = (void *)addr;
+    int r = sceKernelReserveVirtualRange(&at, size, DM_MAP_FIXED | DM_MAP_NO_OVERWRITE, DM_PAGE);
+    if (r) return dm_errno(r);
+    dm_lock();
+    int ok = lazy_add(addr, addr + size);
+    if (!ok) {
+        // No room to record it: commit it all now.
+        uint64_t done;
+        int e = dm_commit(addr, size / DM_PAGE, DM_MAP_FIXED, &done);
+        dm_unlock();
+        if (e) {
+            dm_unmap_range(addr, size);
+            return e;
+        }
+        memset((void *)addr, 0, size);
+        return 0;
+    }
+    dm_unlock();
     return 0;
+}
+
+void pal_prefault(const void *addr, uint64_t size) {
+    if (!size) return;
+    for (uint64_t p = (uint64_t)addr & ~(uint64_t)(DM_PAGE - 1); p < (uint64_t)addr + size; p += DM_PAGE)
+        (void)*(volatile const char *)p;
 }
 
 // Returns the direct memory pages of [addr, addr + size) to the free stack and unmaps the range.
 static void dm_unmap_range(uint64_t addr, uint64_t size) {
+    __atomic_fetch_add(&pal_maps_generation, 1, __ATOMIC_RELAXED);
     uint64_t end = addr + size;
     dm_lock();
+    lazy_remove(addr, end);
     for (uint64_t a = addr; a < end;) {
         struct dm_query q;
         if (sceKernelVirtualQuery((void *)a, 1, &q, sizeof q) || q.start >= end) break; // the next mapping
@@ -254,7 +390,12 @@ void *pal_map(size_t size) {
     return p == (void *)-1 ? NULL : p;
 }
 
-void pal_unmap(uint64_t addr, uint64_t size) { munmap((void *)addr, size); }
+void pal_unmap(uint64_t addr, uint64_t size) {
+    __atomic_fetch_add(&pal_maps_generation, 1, __ATOMIC_RELAXED);
+    munmap((void *)addr, size);
+}
+
+void pal_prefault(const void *addr, uint64_t size) { (void)addr, (void)size; }
 #endif
 
 // shm_open(SHM_ANON): an object no other process can open (docs/dev/ps4.md).
@@ -294,10 +435,25 @@ int pal_map_file(const char *path, const uint8_t **data, size_t *size) {
     return 0;
 }
 
+// The monotonic clock from the time-stamp counter: clock_gettime is a system call here, and the
+// renderer and the guest's tick reads called it often enough to show in profiles. The counter is
+// invariant and the same on every core; libkernel gives its rate.
+uint64_t sceKernelGetTscFrequency(void);
+
 uint64_t pal_now_ns(void) {
-    struct fb_timespec ts;
-    clock_gettime(FB_CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+    static uint64_t base_ns, base_tsc, mult; // ns per tick in 32.32 fixed point
+    if (!__atomic_load_n(&mult, __ATOMIC_ACQUIRE)) {
+        struct fb_timespec ts;
+        clock_gettime(FB_CLOCK_MONOTONIC, &ts);
+        uint64_t f = sceKernelGetTscFrequency();
+        if (!f) return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+        // Racing first calls compute the same rate; the base of either is a moment of the clock.
+        base_tsc = __builtin_ia32_rdtsc();
+        base_ns = (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+        __atomic_store_n(&mult, (uint64_t)(((unsigned __int128)1000000000u << 32) / f), __ATOMIC_RELEASE);
+    }
+    uint64_t d = __builtin_ia32_rdtsc() - base_tsc;
+    return base_ns + (uint64_t)(((unsigned __int128)d * mult) >> 32);
 }
 
 // FreeBSD's error numbers from EAGAIN (35) to EILSEQ (86) as Linux's (0: none).
@@ -355,6 +511,66 @@ void pal_dir_close(void *dir) { closedir(dir); }
 void pal_on_user_signal(void (*handler)(int)) {
     struct fb_sigaction sa = {(void (*)(int, void *, void *))handler, 0, {0}};
     sigaction(FB_SIGUSR1, &sa, NULL);
+}
+
+static void (*profile_report)(uint64_t pc, uint64_t top);
+
+// The program's code, from the module list: system code reports the program's caller.
+static uint64_t program_lo, program_hi;
+
+// mc_rsp follows mc_rip, mc_cs and mc_rflags. In system code (libkernel, the C library) the
+// first word on the stack that points into the program's code is taken for the return address
+// of its call into the system; frames are not linked, so it is a guess that a stale word can
+// mislead. Only the first 128 words are looked at, well inside any thread's stack.
+static void on_profile(int sig, void *si, void *uc) {
+    (void)sig, (void)si;
+    uint64_t pc = *(uint64_t *)((char *)uc + FB_UC_RIP), top = 0;
+    uint64_t *rsp = *(uint64_t **)((char *)uc + FB_UC_RIP + 24);
+    if (rsp && pc >= 0x800000000ull) {
+        for (int i = 0; i < 128 && !top; i++)
+            if (rsp[i] >= program_lo && rsp[i] < program_hi) top = rsp[i];
+    }
+    profile_report(pc, top);
+}
+
+// Loaded modules, for symbolizing samples outside the payload: libkernel and the C library.
+typedef struct {
+    void *address;
+    uint32_t size;
+    int32_t prot;
+} ModuleSegment;
+typedef struct {
+    size_t size;
+    char name[256];
+    ModuleSegment segments[4];
+    uint32_t nsegments;
+    uint8_t fingerprint[20];
+} ModuleInfo;
+int32_t sceKernelGetModuleList(int32_t *array, size_t size, size_t *available);
+int32_t sceKernelGetModuleInfo(int32_t handle, ModuleInfo *info);
+
+void pal_on_profile_signal(void (*report)(uint64_t pc, uint64_t top)) {
+    profile_report = report;
+    int32_t mods[64];
+    size_t n = 0;
+    if (sceKernelGetModuleList(mods, 64, &n) == 0) {
+        for (size_t i = 0; i < n && i < 64; i++) {
+            ModuleInfo m = {.size = sizeof m};
+            if (sceKernelGetModuleInfo(mods[i], &m) != 0) continue;
+            for (uint32_t k = 0; k < m.nsegments && k < 4; k++) {
+                if (i == 0 && m.segments[k].prot == 5) {
+                    program_lo = (uint64_t)m.segments[k].address;
+                    program_hi = program_lo + m.segments[k].size;
+                }
+                char line[384];
+                int len = snprintf(line, sizeof line, "[prof] module %s segment %u at %p size %#x prot %d\n", m.name,
+                                   k, m.segments[k].address, m.segments[k].size, m.segments[k].prot);
+                if (len > 0) write(2, line, (uint64_t)len < sizeof line ? (uint64_t)len : sizeof line - 1);
+            }
+        }
+    }
+    struct fb_sigaction sa = {on_profile, FB_SA_RESTART | FB_SA_SIGINFO, {0}};
+    sigaction(FB_SIGPROF, &sa, NULL);
 }
 
 // The ELF loader binds the payload to libkernel and the C library only; there is nothing else to
@@ -494,7 +710,10 @@ void pal_wake(uint32_t *addr, int32_t n) { _umtx_op(addr, FB_UMTX_OP_WAKE_PRIVAT
 static void (*fault_report)(uint64_t addr, uint64_t pc, int bus);
 
 static void on_fault(int sig, void *si, void *uc) {
-    fault_report(*(uint64_t *)((char *)si + FB_SI_ADDR), *(uint64_t *)((char *)uc + FB_UC_RIP), sig == FB_SIGBUS);
+#ifdef THESEUS_PAL_ORBIS_APP
+    if (sig == FB_SIGSEGV && dm_fault(*(uint64_t *)((char *)si + FB_SI_ADDR))) return;
+#endif
+    if (fault_report) fault_report(*(uint64_t *)((char *)si + FB_SI_ADDR), *(uint64_t *)((char *)uc + FB_UC_RIP), sig == FB_SIGBUS);
     struct fb_sigaction dfl = {0};
     sigaction(sig, &dfl, NULL);
     raise(sig);

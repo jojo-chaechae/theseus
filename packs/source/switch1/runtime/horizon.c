@@ -322,8 +322,31 @@ uint64_t new_tls(void) {
 
 // ---- process start -----------------------------------------------------------------------
 
+#ifdef THESEUS_PAL_ORBIS
+// The console starts the app with no environment: env.txt beside the image sets variables, one
+// NAME=VALUE per line.
+static void load_env_file(void) {
+    char path[4096], line[4096];
+    beside_image(path, sizeof path, "env.txt");
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *eq = strchr(line, '=');
+        if (!eq || eq == line) continue;
+        *eq = 0;
+        if (setenv(line, eq + 1, 1)) rt_fatal("switch1: env.txt: cannot set %s", line);
+        rt_log("theseus: switch1: env.txt sets %s=%s\n", line, eq + 1);
+    }
+    fclose(f);
+}
+#endif
+
 void plat_start(ThCtx *c, uint64_t stack_top) {
     (void)stack_top; // the main thread's stack goes in the stack region instead
+#ifdef THESEUS_PAL_ORBIS
+    load_env_file();
+#endif
     if (theseus_platform_config_size != sizeof cfg) rt_fatal("switch1: no title settings in this build");
     memcpy(&cfg, theseus_platform_config, sizeof cfg);
     if (memcmp(cfg.magic, "TSW1", 4) != 0 || cfg.version != 3) rt_fatal("switch1: title settings of another version");
@@ -760,6 +783,8 @@ void plat_svc(ThCtx *c, uint32_t imm) {
     static int trace = -1;
     if (trace < 0) trace = getenv("THESEUS_TRACE_SVC") != NULL;
     kernel_svc_enter(c);
+    int prof = perf_active() && perf_main_thread();
+    uint64_t pt0 = prof ? pal_now_ns() : 0, pb0 = prof ? self()->perf_blocked_ns : 0;
     if (trace && imm != 0x21 && imm != 0x18 && imm != 0x1a && imm != 0x1b && imm != 0x1c && imm != 0x1d && imm != 0x0b && imm != 0x1e) {
         uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], a3 = c->x[3];
         svc_dispatch(c, imm);
@@ -776,6 +801,7 @@ void plat_svc(ThCtx *c, uint32_t imm) {
     } else {
         svc_dispatch(c, imm);
     }
+    if (prof) perf_note_svc(imm, pal_now_ns() - pt0, self()->perf_blocked_ns - pb0);
     kernel_svc_leave();
 }
 

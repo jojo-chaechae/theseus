@@ -46,6 +46,57 @@ void video_run(int chan, int vic, const uint32_t *w, uint32_t n); // video.c
 
 static pthread_mutex_t nv_lock = PTHREAD_MUTEX_INITIALIZER;
 
+#define PERF_NV 64
+typedef struct {
+    int dev;
+    uint32_t group, nr;
+    uint64_t calls, ns;
+} PerfNv;
+static PerfNv perf_nv[PERF_NV];
+static uint64_t perf_nv_lock_ns, perf_gq_calls, perf_gq_ns;
+
+void perf_nv_note(int dev, uint32_t group, uint32_t nr, uint64_t ns) {
+    for (int i = 0; i < PERF_NV; i++) {
+        if (!perf_nv[i].calls) {
+            perf_nv[i] = (PerfNv){dev, group, nr, 1, ns};
+            return;
+        }
+        if (perf_nv[i].dev == dev && perf_nv[i].group == group && perf_nv[i].nr == nr) {
+            perf_nv[i].calls++;
+            perf_nv[i].ns += ns;
+            return;
+        }
+    }
+}
+
+void perf_nv_lock_note(uint64_t ns) { perf_nv_lock_ns += ns; }
+
+void perf_gpu_queue_note(uint64_t ns) {
+    perf_gq_calls++;
+    perf_gq_ns += ns;
+}
+
+void perf_nv_dump(void) {
+    PerfNv top[12] = {{0}};
+    for (int i = 0; i < PERF_NV; i++) {
+        if (!perf_nv[i].calls) continue;
+        for (int k = 0; k < 12; k++)
+            if (perf_nv[i].ns > top[k].ns) {
+                for (int j = 11; j > k; j--) top[j] = top[j - 1];
+                top[k] = perf_nv[i];
+                break;
+            }
+        perf_nv[i] = (PerfNv){0};
+    }
+    for (int k = 0; k < 12 && top[k].calls; k++)
+        rt_log("[nv] dev=%d %c/%02x calls=%llu time=%.1fms\n", top[k].dev, (int)top[k].group, top[k].nr,
+               (unsigned long long)top[k].calls, top[k].ns / 1e6);
+    if (perf_nv_lock_ns) rt_log("[nvlock] time=%.1fms\n", perf_nv_lock_ns / 1e6);
+    if (perf_gq_calls)
+        rt_log("[gq] calls=%llu time=%.1fms\n", (unsigned long long)perf_gq_calls, perf_gq_ns / 1e6);
+    perf_nv_lock_ns = perf_gq_calls = perf_gq_ns = 0;
+}
+
 #define MAX_FDS 256
 static int fds[MAX_FDS]; // device per fd; 0: closed
 
@@ -335,6 +386,7 @@ static uint32_t syncpt_submit(uint32_t id, uint32_t inc) {
 static int fence_wait(uint32_t id, uint32_t value, uint32_t ms) {
     if (fence_reached(id, value)) return 1;
     if (!ms) return 0;
+    uint64_t wt0 = pal_now_ns();
     uint64_t until = pal_now_ns() + (uint64_t)(ms == ~0u ? 10000 : ms) * 1000000;
     pthread_mutex_unlock(&nv_lock);
     pthread_mutex_lock(&syncpt_lock);
@@ -347,6 +399,9 @@ static int fence_wait(uint32_t id, uint32_t value, uint32_t ms) {
     while (!fence_reached(id, value) && !timed_out) timed_out = pal_cond_wait_until(&syncpt_moved, &syncpt_lock, until);
     pthread_mutex_unlock(&syncpt_lock);
     pthread_mutex_lock(&nv_lock);
+    uint64_t waited = pal_now_ns() - wt0;
+    perf_note_fence(waited);
+    perf_note_block(waited);
     if (!fence_reached(id, value) && ms == ~0u)
         rt_fatal("switch1: nvdrv: syncpoint %u has not reached %u (at %u) after 10 s of GPU work", id, value, syncpt_now(id));
     return fence_reached(id, value);
@@ -788,7 +843,10 @@ static uint32_t gpu_ioctl(int fd, uint32_t group, uint32_t nr, uint8_t *a, Buf i
             if ((uint64_t)n * 8 > avail) rt_fatal("switch1: nvdrv: a submission of %u entries with room for %llu", n, (unsigned long long)(avail / 8));
             uint32_t inc = (flags & 2 ? 2 : 0) + (flags & 0x100 ? w[5] : 0);
             syncpt_max[ch->syncpt] += inc;
+            int prof = perf_active() && perf_main_thread();
+            uint64_t q0 = prof ? pal_now_ns() : 0;
             gpu_queue(e, n, ch->syncpt, inc);
+            if (prof) perf_gpu_queue_note(pal_now_ns() - q0);
             uint32_t f[3] = {0, ch->syncpt, syncpt_max[ch->syncpt]};
             memcpy(a + 12, f, 12);
             return NV_SUCCESS;
@@ -899,6 +957,8 @@ static uint32_t host1x_ioctl(int fd, uint32_t group, uint32_t nr, uint8_t *a, ui
 static uint32_t ioctl(int fd, uint32_t code, Buf in, Buf out, Buf in2, Buf out2) {
     int dev = fd > 0 && fd < MAX_FDS ? fds[fd] : 0;
     if (!dev) return NV_BAD_VALUE;
+    int prof = perf_active() && perf_main_thread();
+    uint64_t t0 = prof ? pal_now_ns() : 0;
     uint32_t size = (code >> 16) & 0x3fff, nr = code & 0xff, group = (code >> 8) & 0xff;
     // Only the calling thread needs scratch space, and only for this ioctl. A static TLS
     // buffer charges every host thread for 64 KiB even if it never calls the driver.
@@ -913,7 +973,9 @@ static uint32_t ioctl(int fd, uint32_t code, Buf in, Buf out, Buf in2, Buf out2)
     if (trace < 0) trace = getenv("THESEUS_TRACE_NV") != NULL;
     if (trace) rt_log("[nv] %s %#x\n", dev_name(dev), code);
     uint32_t rc = 0xffffffff;
+    uint64_t l0 = prof ? pal_now_ns() : 0;
     pthread_mutex_lock(&nv_lock);
+    if (prof) perf_nv_lock_note(pal_now_ns() - l0);
     switch (dev) {
     case DEV_NVMAP: if (group == 0x01) rc = nvmap_ioctl(nr, arg); break;
     case DEV_CTRL: rc = ctrl_ioctl(group, nr, arg); break;
@@ -933,6 +995,7 @@ static uint32_t ioctl(int fd, uint32_t code, Buf in, Buf out, Buf in2, Buf out2)
         rt_fatal("switch1: nvdrv: %s ioctl %#x (group %#x, command %#x, %u bytes) is not implemented",
                  dev_name(dev), code, group, nr, size);
     if (code >> 31) memcpy((void *)out.addr, arg, out.size < sizeof arg ? out.size : sizeof arg);
+    if (prof) perf_nv_note(dev, group, nr, pal_now_ns() - t0);
     return rc;
 }
 

@@ -36,6 +36,17 @@ void *pal_map(size_t size);
 // Unmaps [addr, addr + size) (page multiples); what in it was not mapped stays unmapped.
 void pal_unmap(uint64_t addr, uint64_t size);
 
+// Bumped whenever the PAL unmaps host pages (decommit): translations cached against
+// host addresses (the GNM backend's guest() cache, its prefault memo) validate
+// against this together with the pack's GPU page-table generation. Decommitted
+// pages must not be handed to the GPU from a stale cache.
+extern uint64_t pal_maps_generation;
+
+// Makes memory from pal_map_fixed in [addr, addr + size) present before a system call or a device
+// (the GPU) reads or writes it. Hosts that commit such memory on first touch only from a fault
+// handler need this; elsewhere it does nothing.
+void pal_prefault(const void *addr, uint64_t size);
+
 // Anonymous shared memory: pal_shm_new makes size bytes (a page multiple), zero-filled, and returns
 // a handle or -1 (pal_errno says why); pal_map_shared maps all of it read-write, at exactly *addr
 // (failing instead of replacing a mapping, as pal_map_fixed) or, when *addr is 0, anywhere, which
@@ -111,6 +122,12 @@ void pal_on_fault(void (*report)(uint64_t addr, uint64_t pc, int bus));
 // A handler for SIGUSR1 (a debugging aid: `kill -USR1` asks for a report), where the host has the
 // signal; elsewhere nothing.
 void pal_on_user_signal(void (*handler)(int));
+
+#if defined(THESEUS_PAL_ORBIS)
+// report gets the interrupted pc and, when the pc is in system code, a guess at the program's
+// call into it (the first word on the stack that points into the program's code; 0 if none).
+void pal_on_profile_signal(void (*report)(uint64_t pc, uint64_t top));
+#endif
 
 // Shared libraries by name, for optional features (codecs): pal_dlopen returns NULL where the
 // library is missing or the host cannot load libraries (the PS4's ELF loader); pal_dlsym returns

@@ -55,7 +55,14 @@ void *pal_map(size_t size) {
     return p == MAP_FAILED ? NULL : p;
 }
 
-void pal_unmap(uint64_t addr, uint64_t size) { munmap((void *)addr, size); }
+uint64_t pal_maps_generation;
+
+void pal_unmap(uint64_t addr, uint64_t size) {
+    __atomic_fetch_add(&pal_maps_generation, 1, __ATOMIC_RELAXED);
+    munmap((void *)addr, size);
+}
+
+void pal_prefault(const void *addr, uint64_t size) { (void)addr, (void)size; }
 
 int pal_shm_new(uint64_t size) {
     int fd = memfd_create("theseus-shared", MFD_CLOEXEC);

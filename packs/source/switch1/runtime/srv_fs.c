@@ -67,6 +67,7 @@ static void romfs_storage(SObj *self, Req *r) {
             r->rc = FS_OUT_OF_RANGE;
             return;
         }
+        pal_prefault((const void *)b.addr, size);
         for (uint64_t done = 0; done < size;) {
             ssize_t n = pread(romfs->fd, (void *)(b.addr + done), size - done, (off_t)(off + done));
             if (n <= 0) rt_fatal("switch1: reading the RomFS: %s", n ? strerror(pal_errno()) : "unexpected end");
@@ -149,6 +150,7 @@ static void file_handle(SObj *self, Req *r) {
         uint64_t off = in_u64(r, 8), size = in_u64(r, 16);
         Buf b = buf_out(r, 0);
         if (size > b.size) size = b.size;
+        pal_prefault((const void *)b.addr, size);
         uint64_t done = 0;
         while (done < size) {
             ssize_t n = pread(f->fd, (void *)(b.addr + done), size - done, (off_t)(off + done));
@@ -162,6 +164,7 @@ static void file_handle(SObj *self, Req *r) {
     case 1: { // Write(option, offset, size) A buffer
         uint64_t off = in_u64(r, 8), size = in_u64(r, 16);
         Buf b = buf_in(r, 0);
+        pal_prefault((const void *)b.addr, size < b.size ? size : b.size);
         if (size > b.size) size = b.size;
         for (uint64_t done = 0; done < size;) {
             ssize_t n = pwrite(f->fd, (const void *)(b.addr + done), size - done, (off_t)(off + done));

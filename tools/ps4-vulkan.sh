@@ -33,4 +33,6 @@ llvm-ar rcs "$build/libvulkan-ps4.a" "$build"/*.o
 tools/ps4-rtlib.sh --features renderer --target-dir "$root/target"
 cp "$root/target/x86_64-theseus-ps4/release/libtheseus_switch1_rt.a" "$root/opengnm/libopengnm.a" "$build/"
 mv "$build"/*.a "$out/"
+rm -rf "$out/include"
+cp -r "$root/opengnm/include" "$out/include"
 echo "Use THESEUS_PS4_VULKAN=$out with theseus build --target ps4-pkg"

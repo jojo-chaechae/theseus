@@ -294,7 +294,8 @@ def fetch_shots(ps4, name, out_dir):
 
 
 def prepare_perf(ps4, name, enable):
-    """Creates or removes /data/theseus/<name>/perf.enabled on the console to toggle [perf] logging."""
+    """Creates or removes /data/theseus/<name>/perf.enabled on the console to toggle [perf] logging.
+    `enable` is its content: the thread the sampling profiler samples ("1": the guest's main thread)."""
     remote = f"/data/theseus/{name}"
 
     def op(f):
@@ -303,7 +304,7 @@ def prepare_perf(ps4, name, enable):
         if "perf.enabled" in _ftp_names(f):
             f.delete("perf.enabled")
         if enable:
-            f.storbinary("STOR perf.enabled", io.BytesIO(b"1\n"))
+            f.storbinary("STOR perf.enabled", io.BytesIO(f"{enable}\n".encode()))
 
     ps4.ftp(op)
 
@@ -323,14 +324,33 @@ def prepare_input(ps4, name, script):
     ps4.ftp(op)
 
 
+def prepare_env(ps4, name, pairs):
+    """Creates or removes /data/theseus/<name>/env.txt on the console: environment variables the
+    app sets at start, one NAME=VALUE per line."""
+    remote = f"/data/theseus/{name}"
+
+    def op(f):
+        if not _ftp_cd(f, remote, bool(pairs)):
+            return
+        if "env.txt" in _ftp_names(f):
+            f.delete("env.txt")
+        if pairs:
+            f.storbinary("STOR env.txt", io.BytesIO("".join(f"{p}\n" for p in pairs).encode()))
+
+    ps4.ftp(op)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("pkg", type=pathlib.Path)
     ap.add_argument("--work", type=pathlib.Path, help="the build's --work folder (default: <pkg>.work)")
     ap.add_argument("--shaders", type=pathlib.Path, help="the shader store (default: <work>/shaders)")
     ap.add_argument("--shots", type=pathlib.Path, help="capture 1 fps PNG screenshots from the console into DIR")
-    ap.add_argument("--perf", action="store_true", help="enable per-second [perf] renderer timing on the console")
+    ap.add_argument("--perf", nargs="?", const="1", metavar="THREAD",
+                    help="enable per-second [perf] renderer timing on the console; THREAD 'render' points the [pc] sampler at the renderer instead of the guest's main thread; 'fps' counts frames only, with no timers or sampler")
     ap.add_argument("--input", help="scripted player 1 input passed to the console (same syntax as THESEUS_INPUT)")
+    ap.add_argument("--env", action="append", default=[], metavar="NAME=VALUE",
+                    help="set an environment variable in the app (repeatable)")
     ap.add_argument("--timeout", type=float, default=0, help="stop reading after this many seconds (0: never)")
     ap.add_argument("--no-upload", action="store_true", help="install the package already on the console")
     ap.add_argument("--no-install", action="store_true", help="start the installed title again")
@@ -350,12 +370,16 @@ def main():
     work = a.work or pathlib.Path(f"{a.pkg}.work")
     if a.work and not work.is_dir():
         die(f"missing work directory: {work}")
+    for p in a.env:
+        if "=" not in p or p.startswith("="):
+            sys.exit(f"ps4-pkg: --env {p}: expected NAME=VALUE")
     store = a.shaders or work / "shaders"
     compile_store(store)
     send_binaries(ps4, a.pkg.stem, store)
     prepare_shots(ps4, a.pkg.stem, a.shots is not None)
     prepare_perf(ps4, a.pkg.stem, a.perf)
     prepare_input(ps4, a.pkg.stem, a.input)
+    prepare_env(ps4, a.pkg.stem, a.env)
     if a.no_install:
         commands = [] if a.no_kill else ["kill"]
         ctl(ps4, elf, *commands, f"uri psgm:play?id={tid}")
@@ -375,6 +399,8 @@ def main():
         prepare_perf(ps4, a.pkg.stem, False)
     if a.input is not None:
         prepare_input(ps4, a.pkg.stem, None)
+    if a.env:
+        prepare_env(ps4, a.pkg.stem, [])
     if fetch_misses(ps4, a.pkg.stem, store) and not compile_store(store):
         say("the new binaries go to the console with the next start")
     fetch_roots(ps4, a.pkg.name, work / "roots.txt")

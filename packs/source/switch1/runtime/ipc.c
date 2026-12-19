@@ -15,6 +15,55 @@
 
 static int trace = -1;
 
+#define PERF_IPC 64
+typedef struct {
+    const char *name;
+    uint64_t calls, ns;
+} PerfIpc;
+static PerfIpc perf_ipc[PERF_IPC];
+
+void perf_ipc_note(const char *name, uint64_t ns) {
+    for (int i = 0; i < PERF_IPC; i++) {
+        if (!perf_ipc[i].name) {
+            perf_ipc[i].name = name;
+            perf_ipc[i].calls = 1;
+            perf_ipc[i].ns = ns;
+            return;
+        }
+        if (!strcmp(perf_ipc[i].name, name)) {
+            perf_ipc[i].calls++;
+            perf_ipc[i].ns += ns;
+            return;
+        }
+    }
+}
+
+void perf_ipc_dump(void) {
+    PerfIpc top[10] = {{0}};
+    for (int i = 0; i < PERF_IPC; i++) {
+        if (!perf_ipc[i].calls) continue;
+        for (int k = 0; k < 10; k++)
+            if (perf_ipc[i].ns > top[k].ns) {
+                for (int j = 9; j > k; j--) top[j] = top[j - 1];
+                top[k] = perf_ipc[i];
+                break;
+            }
+        perf_ipc[i] = (PerfIpc){0};
+    }
+    for (int k = 0; k < 10 && top[k].calls; k++)
+        rt_log("[ipc] %-20s calls=%llu time=%.1fms\n", top[k].name, (unsigned long long)top[k].calls, top[k].ns / 1e6);
+}
+
+static void service_call(SObj *o, Req *r) {
+    if (!perf_active() || !perf_main_thread()) {
+        o->handle(o, r);
+        return;
+    }
+    uint64_t t0 = pal_now_ns();
+    o->handle(o, r);
+    perf_ipc_note(o->name, pal_now_ns() - t0);
+}
+
 SObj *sobj_new(const char *name, Handler h, void *state) {
     SObj *o = calloc(1, sizeof *o);
     if (!o) rt_fatal("switch1: out of memory");
@@ -255,7 +304,7 @@ void svc_send_sync_request(ThCtx *c, uint64_t msg, uint32_t handle) {
         r.in = (const uint8_t *)raw;
         r.in_size = ndata * 4;
         if (trace) rt_log("[ipc] tipc %s %u\n", s->obj->name, r.cmd);
-        s->obj->handle(s->obj, &r);
+        service_call(s->obj, &r);
         if (trace && r.rc) rt_log("[ipc]   -> result %#x\n", r.rc);
         int nm = r.nout_move + r.nout_obj;
         if (nm > 8) rt_fatal("switch1: too many handles in a reply");
@@ -318,7 +367,7 @@ void svc_send_sync_request(ThCtx *c, uint64_t msg, uint32_t handle) {
 
     if (trace) rt_log("[ipc] %s%s %u\n", is_control ? "control " : "", target->name, r.cmd);
     if (is_control) control(s, &r);
-    else target->handle(target, &r);
+    else service_call(target, &r);
     if (trace && r.rc) rt_log("[ipc]   -> result %#x\n", r.rc);
 
     // The reply. Objects go into the domain, or out as sessions (before other moved handles).
