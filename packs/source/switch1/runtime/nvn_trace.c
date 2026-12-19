@@ -18,6 +18,7 @@
 static int trace;
 static int record;
 static void get_proc(ThCtx *c, ThGuestFn original);
+static void call_adapter(ThCtx *c, uint32_t i);
 
 // An adapter saves its typed arguments from ThCtx before calling original(c). The result
 // registers belong to the guest and may also be set by an adapter replacing the call.
@@ -49,6 +50,45 @@ static pthread_mutex_t procs_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static uint64_t now_ns(void) { return pal_now_ns(); }
 
+#define PERF_NVN 64
+typedef struct {
+    const char *name;
+    uint64_t calls, ns;
+} PerfNvn;
+static PerfNvn perf_nvn[PERF_NVN];
+
+void perf_nvn_note(const char *name, uint64_t ns) {
+    for (int i = 0; i < PERF_NVN; i++) {
+        if (!perf_nvn[i].name) {
+            perf_nvn[i].name = name;
+            perf_nvn[i].calls = 1;
+            perf_nvn[i].ns = ns;
+            return;
+        }
+        if (!strcmp(perf_nvn[i].name, name)) {
+            perf_nvn[i].calls++;
+            perf_nvn[i].ns += ns;
+            return;
+        }
+    }
+}
+
+void perf_nvn_dump(void) {
+    PerfNvn top[10] = {{0}};
+    for (int i = 0; i < PERF_NVN; i++) {
+        if (!perf_nvn[i].calls) continue;
+        for (int k = 0; k < 10; k++)
+            if (perf_nvn[i].ns > top[k].ns) {
+                for (int j = 9; j > k; j--) top[j] = top[j - 1];
+                top[k] = perf_nvn[i];
+                break;
+            }
+        perf_nvn[i] = (PerfNvn){0};
+    }
+    for (int k = 0; k < 10 && top[k].calls; k++)
+        rt_log("[nvn] %-30s calls=%llu time=%.1fms\n", top[k].name, (unsigned long long)top[k].calls, top[k].ns / 1e6);
+}
+
 static ThGuestFn guest(ThCtx *c, Proc *p) {
     ThGuestFn fn = atomic_load_explicit(&p->fn, memory_order_relaxed);
     if (fn) return fn;
@@ -57,7 +97,15 @@ static ThGuestFn guest(ThCtx *c, Proc *p) {
     return fn;
 }
 
+// An adapter that replaces the guest function never runs its return, so return here: lifted
+// callers check c->pc against their return address.
 static void call(ThCtx *c, uint32_t i) {
+    uint64_t ret = c->x[30];
+    call_adapter(c, i);
+    c->pc = ret;
+}
+
+static void call_adapter(ThCtx *c, uint32_t i) {
     Proc *p = &procs[i];
     ThGuestFn original = guest(c, p);
     if (!p->adapter && record && !strncmp(p->name, "nvnCommandBuffer", 16))
@@ -66,7 +114,13 @@ static void call(ThCtx *c, uint32_t i) {
                  (unsigned long long)c->x[2], (unsigned long long)c->x[3], (unsigned long long)c->x[4],
                  (unsigned long long)c->x[5], (unsigned long long)c->x[6], (unsigned long long)c->x[7]);
     if (!trace) {
-        p->adapter(c, original);
+        if (perf_active() && perf_main_thread()) {
+            uint64_t t = now_ns();
+            p->adapter(c, original);
+            perf_nvn_note(p->name, now_ns() - t);
+        } else {
+            p->adapter(c, original);
+        }
         return;
     }
     uint64_t me = (uint64_t)pthread_self(), first = atomic_load_explicit(&p->thread, memory_order_relaxed);
@@ -95,6 +149,9 @@ static const ThGuestFn wrappers[PROCS] = {
 
 static void handed_out(const char *name, uint64_t addr) {
     if (!addr) return;
+    static int list = -1;
+    if (list < 0) list = getenv("THESEUS_NVN_PROCS") != NULL;
+    if (list) rt_log("nvn proc %#llx %s\n", (unsigned long long)addr, name);
     NvnAdapter adapter = adapter_for(name);
     if (!adapter && !trace && !(record && !strncmp(name, "nvnCommandBuffer", 16))) return;
     pthread_mutex_lock(&procs_lock);
@@ -179,10 +236,22 @@ static void *report(void *arg) {
 
 void nvn_start(void) {
     trace = getenv("THESEUS_TRACE_NVN") != NULL;
-    record = getenv("THESEUS_NVN_RECORD") != NULL;
+    // THESEUS_NVN_REPLACE=null|gnm: commands and queue operations bypass the guest driver and
+    // go to that backend.
+    const char *backend = getenv("THESEUS_NVN_REPLACE");
+    int replace = backend != NULL;
+    NvnConsume consume = NULL;
+    if (replace) {
+        if (!strcmp(backend, "null")) consume = nvn_null_consume;
+        else if (!strcmp(backend, "gnm")) consume = nvn_gnm_consume;
+        else rt_fatal("switch1: THESEUS_NVN_REPLACE=%s: the backends are null and gnm", backend);
+    }
+    record = replace || getenv("THESEUS_NVN_RECORD") != NULL;
     int ops = getenv("THESEUS_TRACE_NVN_OPS") != NULL;
     if (!trace && !ops && !record && !cfg.nvn_bootstrap) return;
-    nvn_ops_start(ops, record, NULL);
+    nvn_commands_start(replace);
+    nvn_ops_start(ops, record, replace, consume);
+    if (consume == nvn_gnm_consume) nvn_ops_fence_waiter(nvn_gnm_fence_wait), nvn_ops_fence_signaler(nvn_gnm_fence_signaled);
     if (!cfg.nvn_bootstrap) rt_fatal("switch1: NVN trace: the title has no nvnBootstrapLoader");
     rt_replace(cfg.nvn_bootstrap, bootstrap);
     if (!trace) return;

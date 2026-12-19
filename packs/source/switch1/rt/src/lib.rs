@@ -10,6 +10,7 @@ use std::ffi::{CString, c_char};
 
 mod frame;
 mod gpu;
+mod nvn_programs;
 mod ops;
 mod replay;
 
@@ -19,6 +20,8 @@ mod audio;
 mod display;
 #[cfg(feature = "renderer")]
 mod host;
+#[cfg(feature = "renderer")]
+mod nvn_textures;
 #[cfg(feature = "renderer")]
 mod perf;
 #[cfg(feature = "renderer")]

@@ -48,6 +48,10 @@ typedef struct {
     uint64_t revision;
     uint32_t count, stride;
     unsigned char stages[6 * 24];
+    // A single-stage program's workgroup size and shared memory bytes, from its control
+    // section (README.md): a compute program's.
+    uint32_t local_size[3], shared_size;
+    uint32_t constants; // its constant pool's offset in its data
 } NvnProgram;
 
 typedef struct {
@@ -58,3 +62,5 @@ typedef struct {
 typedef void (*NvnVisit)(void *, const NvnCommand *, const void *);
 void nvn_walk(const NvnLog *log, NvnVisit visit, void *state);
 const char *nvn_command_name(NvnOpcode code);
+// Live logs, their bytes, sealed handles and handles sealed again over an older log.
+void nvn_log_counts(uint64_t out[4]);

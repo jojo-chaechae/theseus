@@ -53,6 +53,8 @@ typedef struct {
     uint32_t blend;
 } State;
 
+static uint64_t tex_address; // the texture object main initializes (its bytes are hashed)
+
 static void visit(void *state, const NvnCommand *cmd, const void *data) {
     State *s = state;
     assert(cmd->pc == 0x4000);
@@ -65,7 +67,7 @@ static void visit(void *state, const NvnCommand *cmd, const void *data) {
     }
     case NVN_SetRenderTargets: {
         const NvnImage *images = data;
-        assert(cmd->size == 2 * sizeof *images && images[0].address == 8 && images[0].generation);
+        assert(cmd->size == 2 * sizeof *images && images[0].address == tex_address && images[0].generation);
         assert(images[0].builder[0x28] == 64 && images[0].view[4] == 3);
         assert(!images[1].address);
         s->targets++;
@@ -73,7 +75,7 @@ static void visit(void *state, const NvnCommand *cmd, const void *data) {
     }
     case NVN_ClearTexture: {
         const NvnRegion *dst = data;
-        assert(dst->image.address == 8 && dst->image.view[4] == 3 && dst->region[3] == 7);
+        assert(dst->image.address == tex_address && dst->image.view[4] == 3 && dst->region[3] == 7);
         assert(cmd->size == sizeof *dst + 16 && !memcmp(dst + 1, "rgba", 4));
         s->clears++;
         break;
@@ -136,7 +138,7 @@ static void recycle(ThCtx *c) {
 }
 
 int main(void) {
-    nvn_ops_start(0, 1, consume);
+    nvn_ops_start(1, 1, 0, consume); // trace on: the drain logs gaps in recordings
     unsigned char shaders[48] = {[47] = 42};
     call("nvnProgramSetShadersExt", (ThCtx){.x = {5, 2, (uintptr_t)shaders}});
     shaders[47] = 0;
@@ -168,15 +170,16 @@ int main(void) {
     ranges[3] = 0;
     CMD(BindTexturesDeferred, 2, 1, 2, 1, 0x100000123);
     unsigned char texture[128] = {[0x28] = 64}, view[40] = {[4] = 3};
-    uint64_t color = 8, ptr = (uintptr_t)view;
-    nvn_resource_adapter("nvnTextureInitialize")(&(ThCtx){.x = {8, (uintptr_t)texture}}, guest);
+    tex_address = (uintptr_t)texture;
+    uint64_t color = tex_address, ptr = (uintptr_t)view;
+    nvn_resource_adapter("nvnTextureInitialize")(&(ThCtx){.x = {(uintptr_t)texture, (uintptr_t)texture}}, guest);
     CMD(SetRenderTargets, 2, 1, (uintptr_t)&color, (uintptr_t)&ptr, 0, 0);
     uint32_t region[6] = {0, 0, 0, 7, 8, 1};
     char rgba[16] = "rgba";
-    CMD(ClearTexture, 2, 8, ptr, (uintptr_t)region, (uintptr_t)rgba, 15);
+    CMD(ClearTexture, 2, (uintptr_t)texture, ptr, (uintptr_t)region, (uintptr_t)rgba, 15);
     memset(rgba, 0, 16);
     region[3] = view[4] = texture[0x28] = 0;
-    nvn_resource_adapter("nvnTextureFinalize")(&(ThCtx){.x = {8}}, guest);
+    nvn_resource_adapter("nvnTextureFinalize")(&(ThCtx){.x = {(uintptr_t)texture}}, guest);
     seal(2, 20);
     unsigned char builder[64] = {0};
     nvn_ops_adapter("nvnQueueInitialize")(&(ThCtx){.x = {7, (uintptr_t)builder}}, guest);

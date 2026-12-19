@@ -114,7 +114,7 @@ pub mod render {
         /// Draws are not rendered yet; their programs are looked up in the compiled shader cache,
         /// so the PC can compile the ones it lacks.
         pub fn draw(&mut self, d: &Draw) {
-            self.shaders.program(Stage::Vertex, d.vertex, &d.vertex_options(0));
+            self.shaders.program(Stage::Vertex, d.vertex, &d.vertex_options_with(0, d.attribs()));
             if let Some(va) = d.fragment {
                 self.shaders.program(Stage::Fragment, va, &d.fragment_options(1));
             }
@@ -219,7 +219,7 @@ pub(crate) fn present(mem: usize, area: [u32; 4], flip_v: bool, read: impl FnOnc
     #[cfg(feature = "renderer")]
     if !shot_due && crate::gpu::present_frame(mem, area, flip_v) {
         let t2 = std::time::Instant::now();
-        crate::perf::add(&crate::perf::PRESENT_SHOW_NS, (t2 - t0).as_nanos() as u64);
+        crate::perf::add_ns(&crate::perf::PRESENT_SHOW_NS, (t2 - t0).as_nanos() as u64);
         crate::perf::frame();
         let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
         let (since, reading, showing) = stats.get_or_insert((t0, 0., 0.));
@@ -253,8 +253,8 @@ pub(crate) fn present(mem: usize, area: [u32; 4], flip_v: bool, read: impl FnOnc
     let t2 = std::time::Instant::now();
     #[cfg(feature = "renderer")]
     {
-        crate::perf::add(&crate::perf::PRESENT_READ_NS, (t1 - t0).as_nanos() as u64);
-        crate::perf::add(&crate::perf::PRESENT_SHOW_NS, (t2 - t1).as_nanos() as u64);
+        crate::perf::add_ns(&crate::perf::PRESENT_READ_NS, (t1 - t0).as_nanos() as u64);
+        crate::perf::add_ns(&crate::perf::PRESENT_SHOW_NS, (t2 - t1).as_nanos() as u64);
         crate::perf::frame();
     }
     let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
@@ -330,4 +330,62 @@ pub unsafe extern "C" fn switch1_audio_put(stream: *mut c_void, samples: *const 
 pub unsafe extern "C" fn switch1_audio_queued(stream: *mut c_void) -> u32 {
     // SAFETY: the caller supplies a live stream.
     unsafe { pal_audio_queued(stream) }
+}
+
+static SHOT_START: OnceLock<std::time::Instant> = OnceLock::new();
+
+/// 1 when `--shots` capture is on and no screenshot was taken this second, for presenters that
+/// read frames back only when one is due (runtime/nvn_gnm.c).
+#[unsafe(no_mangle)]
+pub extern "C" fn switch1_shot_due() -> i32 {
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    if shots_dir().is_none() {
+        return 0;
+    }
+    let second = SHOT_START.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    (LAST.swap(second, Ordering::Relaxed) != second) as i32
+}
+
+/// Writes RGBA8 rows `pitch` bytes apart as this second's screenshot.
+///
+/// # Safety
+/// `pixels` holds `height` rows of `pitch` bytes, `pitch >= 4 * width`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn switch1_shot(pixels: *const u8, width: u32, height: u32, pitch: u32) {
+    let Some(dir) = shots_dir() else { return };
+    let second = SHOT_START.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    let mut packed = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height as usize {
+        // SAFETY: the caller passes `height` rows of `pitch` bytes.
+        let row = unsafe { std::slice::from_raw_parts(pixels.add(y * pitch as usize), width as usize * 4) };
+        packed.extend_from_slice(row);
+    }
+    // Displays ignore alpha; titles leave anything in it.
+    packed.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 0xff);
+    let path = dir.join(format!("frame-{second:05}.png"));
+    if let Err(e) = std::fs::write(&path, crate::png::encode(&packed, width, height)) {
+        eprintln!("theseus: switch1: {}: {e}", path.display());
+    }
+}
+
+/// Writes RGBA8 rows `pitch` bytes apart as `<shots>/<name>` (runtime/nvn_gnm.c debugging dumps).
+///
+/// # Safety
+/// `name` is a C string; `pixels` holds `height` rows of `pitch` bytes, `pitch >= 4 * width`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn switch1_dump(name: *const c_char, pixels: *const u8, width: u32, height: u32, pitch: u32) {
+    let Some(dir) = shots_dir() else { return };
+    // SAFETY: the caller passes a C string.
+    let name = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+    let mut packed = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height as usize {
+        // SAFETY: the caller passes `height` rows of `pitch` bytes.
+        packed.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(pixels.add(y * pitch as usize), width as usize * 4)
+        });
+    }
+    let path = dir.join(name);
+    if let Err(e) = std::fs::write(&path, crate::png::encode(&packed, width, height)) {
+        eprintln!("theseus: switch1: {}: {e}", path.display());
+    }
 }

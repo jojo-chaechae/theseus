@@ -166,6 +166,12 @@ AnyPS5's `TechnicalDebt.md`.
   beyond 128 is fatal. The queue consumer borrows logs synchronously. Replay, host completion
   tracking for these resources, and cross-queue and surface dependencies are missing.
   [correctness] [perf]
+- `nvnSyncWait` in replace mode still ignores its timeout and answers `ALREADY_SIGNALED`
+  after waiting; a guest polling with a zero timeout blocks until the fenced GPU serial
+  passes (3 s is fatal) instead of seeing not-signaled ([nvn_ops.c](../../packs/source/switch1/runtime/nvn_ops.c)
+  `sync_wait`, [nvn_gnm.c](../../packs/source/switch1/runtime/nvn_gnm.c) `nvn_gnm_fence_wait`). In-command-buffer
+  `FenceSync`/`WaitSync` are not tracked (only `QueueFenceSync` records a serial), so a sync
+  fenced only there answers at once. [correctness]
 - Only NSP with NCA3 and common tickets: XCI, NSZ/NCZ, NCA0/NCA2 and personalized tickets are
   refused; only CTR, AES-CTR-extended (update patches) and unencrypted sections
   ([nca.rs](../../packs/source/switch1/src/nca.rs), [romfs.rs](../../packs/source/switch1/src/romfs.rs)).
@@ -311,6 +317,17 @@ AnyPS5's `TechnicalDebt.md`.
   X8B8G8R8 (pitch or block linear). Decoded frames are taken in order, whatever surface the VIC
   names. The syncpoints move at once; buffer pinning hands out 32-bit addresses that are never
   reused ([srv_nvdrv.c](../../packs/source/switch1/runtime/srv_nvdrv.c)). [partial]
+- The GNM backend ([nvn_gnm.c](../../packs/source/switch1/runtime/nvn_gnm.c)) on a second
+  title (no game pack): the VP9 intro film, beach opening, title/file/difficulty/name-entry
+  menus, save creation and loading, and hut gameplay play at ~40–56 presents/s. Region and
+  format-converting `CopyTextureToTexture` copies still run texel by texel on the CPU through
+  a malloc staging buffer (bulk WC read plus convert, ~150 ms at 1024x576 when hit); a GPU
+  blit would remove them. [correctness] [perf]
+- The GNM backend samples only the first mip level of a detiled texture, ignores polygon
+  offset and stencil state, skips region/layer copies and texels over 8 bytes and draws whose
+  program has a non-vertex/fragment stage (each logged once), and still carries
+  `THESEUS_NVN_GNM_*` debug env switches (e.g. forcing blend/depth/cull off) from the
+  black-frame hunt ([nvn_gnm.c](../../packs/source/switch1/runtime/nvn_gnm.c)). [correctness]
 - `vi`: queued buffers are taken in order at 60 Hz (the host refresh rate when a game pack asks)
   without waiting on their fences; the swap interval a title queues with is ignored; only one
   layer's frames are shown (a second is fatal) and only A8B8G8R8 surfaces; one display at

@@ -17,6 +17,17 @@ void rt_log(const char *fmt, ...) {
     va_end(ap);
 }
 
+// The adapter harness runs without the kernel or its sampling thread.
+int perf_active(void) { return 0; }
+int perf_main_thread(void) { abort(); }
+
+// The null backend (runtime/nvn_null.c) needs the draw tracker and the Rust shader
+// entry points; the harness never selects it.
+void nvn_null_consume(const NvnOp *op) {
+    (void)op;
+    rt_fatal("tests/nvn: the null backend is not linked here");
+}
+
 static unsigned calls;
 static uint64_t handles[] = {0x100000001, 0x200000002};
 
@@ -126,7 +137,7 @@ static void reenter(ThCtx *c) {
 
 int main(void) {
     dispatch();
-    nvn_ops_start(0, 0, observe);
+    nvn_ops_start(0, 0, 0, observe);
     unsigned char desc[64] = {42};
     uint64_t builder_addr = (uintptr_t)desc;
     assert(!nvn_ops_adapter("nvnUnknown"));

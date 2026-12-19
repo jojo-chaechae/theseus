@@ -1113,6 +1113,16 @@ fn build(args: &[String]) -> Result<(), String> {
     if let Some(dir) = &ffmpeg {
         cmd.arg("-DTHESEUS_PS4_FFMPEG").arg("-I").arg(dir.join("include"));
     }
+    // A switch1 application with the experimental PS4 driver also gets opengnm, for its GNM backend.
+    if let Some(dir) =
+        std::env::var_os("THESEUS_PS4_VULKAN").map(PathBuf::from).filter(|_| pack == "switch1" && t == Target::Ps4Pkg)
+    {
+        let gnm = dir.join("include");
+        if !gnm.join("gnm.h").is_file() {
+            return Err(format!("{}: no opengnm headers (rerun tools/ps4-vulkan.sh)", gnm.display()));
+        }
+        cmd.args(["-DTHESEUS_GNM", "-DOPENGNM_ORBIS"]).arg("-I").arg(gnm);
+    }
     cmd.args(c_sources(&plat)?);
     let settings = work.join("game_settings.c");
     let text = game.as_ref().map_or_else(gamepack::no_settings_c, |g| g.settings_c());

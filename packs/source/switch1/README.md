@@ -395,6 +395,46 @@ handle reuse during submit, immediate data ownership and a queue call that retur
 300 later operations. Vulkan execution, guest-visible reports and fence completion still
 use the Maxwell path.
 
+### NVN state objects
+
+Titles build state objects with the driver's setters and bind the packed words, so the replace
+backends decode the driver's own packing (from the setters in the reference driver; enum values
+as in the public NVN headers). Bits no setter owns hold whatever the title's stack held: decode
+only the fields below. `runtime/nvn_draw.c` tracks queue state from the logs and decodes it;
+`THESEUS_NVN_DRAWS` (null or gnm backend) decodes every draw and logs each distinct value once.
+
+| Object (bytes) | Packing | SetDefaults |
+|---|---|---|
+| Blend (8) | word 0: target bits 0-2, advanced mode 8-13, overlap 16-17, premultiplied source 18, normalized destination 19, RGB equation 24-26, alpha equation 28-30. Word 1: source RGB, destination RGB, source alpha, destination alpha factors, one byte each (7 bits) | `0x01020102_110c0000` |
+| Color (4) | per-target blend enable bits 8-15, logic op 16-23, alpha test function 24-27 | `0x08030000` |
+| ChannelMask (4) | four bits per target, red in bit 0 | `0xffffffff` |
+| DepthStencil (8) | word 0: depth test bit 0, depth write 1, stencil test 2, depth function 4-7. Word 1: front function 0-3, fail 4-7, depth pass 8-11, depth fail 12-15; back face the same from bit 16 | `0x11181118_00000022` |
+| Polygon (4) | cull face bits 0-1, front face 2 (1 counterclockwise), mode 3-4 (point, line, fill), offset enables 15-18 | `0x14` |
+| Multisample (24) | word 0: enable bit 0, alpha to coverage 1, its dither 2, sample locations 3, grid 4, samples 8-12, coverage modulation 13-14, raster samples 15-19, coverage to color 20, its output 21-23. Sample locations in bytes 4-19 | word 0 `5`, locations `0x88` |
+| VertexAttrib (4) | stream bits 0-4, format set bit 6, offset 7-20, NVN format from bit 21 | `0` |
+| VertexStream (8) | u32 stride, u32 divisor | `0` |
+
+Enums: comparison 1 never .. 8 always; stencil op 1 keep, 2 zero, 3 replace, 4 increment,
+5 decrement, 6 invert, 7 and 8 wrapping; blend equation 1 add, 2 subtract, 3 reverse subtract,
+4 min, 5 max; blend factors 1-0xb (zero, one, source/destination color and alpha, saturate),
+0x10-0x13 dual source, 0x61-0x64 constant color and alpha; face 1 front, 2 back, 3 both.
+
+A program's stage pairs (SetShaders) give each stage's data address. It starts with a 0x30-byte
+header (magic `0x12345678`, code size in word 1), then the SPH and code; the SPH shader type
+(bits 10-13 of word 0: 1 vertex, 5 fragment) names the stage. The stage's constant pool,
+which the driver binds as hardware constant buffer 1, follows the code at the next 256-byte
+boundary (data address + 0x30 + code size, aligned up). The driver binds the title's uniform
+buffer `i` at hardware slot `i + 3`. Texture handles go to the stage's texture constant buffer
+at `0x20 + 8 * i` for binding `i` (BindTexture writes them through LOAD_CONSTANT_BUFFER).
+Storage buffer `i` of a stage with SPH type `t` has its descriptor (address, size) in constant
+buffer 0 at `(16 * t + 1 + i) * 16` (vertex storage buffer 0 at 0x110). With these, all 486 programs
+the reference game bound in 90 s translate; only vertex and fragment stages occur.
+
+The reference game in gameplay draws about 2,800 times per present, almost all indexed
+triangle lists with 16- or 32-bit indices, a few strips, points and line strips; 4% instanced.
+It uses no stencil test, advanced blend or multisampling, 18 vertex formats and constant-color,
+min and max blending.
+
 ## Shaders
 
 A program lives at the address in 0x582/0x583 plus its stage's offset (0x801 + 0x10 * stage;

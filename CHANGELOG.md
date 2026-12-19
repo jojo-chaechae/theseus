@@ -4,6 +4,19 @@ Versions and milestones: [docs/roadmap.md](docs/roadmap.md).
 
 ## Unreleased
 
+- Added the GNM NVN backend for PS4 (`packs/source/switch1/runtime/nvn_gnm.c`,
+  `THESEUS_NVN_REPLACE=gnm`): NVN command logs become PM4 through opengnm with no Maxwell
+  methods in between; command buffers pipeline through a ring submitted without waiting
+  (`begin` waits for a slot's previous serial before reusing it), fenced syncs complete at
+  `SyncWait` (and `QueueWaitSync`/`QueueFinish`) rather than at the fence, and flips are
+  submitted by a worker once the display copy is done (`THESEUS_NVN_GNM_SYNC=1` restores
+  waiting at every submit). `CopyTextureToTexture` is one DMA copy for whole-image
+  equal-format copies and a staged CPU conversion otherwise; single-layer render-target
+  views are normalized to layer 0 (one title's views carry 39/35 there, which split targets
+  and blacked sampled frames), and the video-out crop wait is time-based so slow titles open
+  the display. A second title (no game pack) now plays its intro film, menus, save creation
+  and hut gameplay on the console (see `docs/dev/debt.md`).
+
 - `theseus build --target android-arm64` and `--target android-x64` build static bionic executables
   (API 30) with the NDK named by `ANDROID_NDK_HOME`; `tools/difftest.py --target android-arm64` runs
   the test programs under qemu-aarch64.

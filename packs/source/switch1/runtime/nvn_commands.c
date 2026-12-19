@@ -29,9 +29,23 @@ static Entry *recordings[BUCKETS], *sealed[BUCKETS], *programs[BUCKETS];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t revision;
 static _Atomic uint64_t epoch;
+static _Atomic uint64_t live_logs, live_bytes;
+static int replacing; // record without the guest driver: no Maxwell methods are written
+
+void nvn_commands_start(int replace) { replacing = replace; }
+static uint64_t sealed_count, reused_handles;
+
+// A handle is its control memory address in the low 48 bits, plus flags. Sealed handles hash
+// by 256-byte line so that reused control memory can retire the handles inside it.
+enum { LINE = 8 };
+static uint64_t handle_address(uint64_t handle) { return handle & ((1ull << 48) - 1); }
+static size_t bucket(Entry **table, uint64_t key) {
+    if (table == sealed) return (handle_address(key) >> LINE) % BUCKETS;
+    return ((key >> 4) ^ (key >> 16)) % BUCKETS;
+}
 
 static Entry **find(Entry **table, uint64_t key) {
-    Entry **p = &table[((key >> 4) ^ (key >> 16)) % BUCKETS];
+    Entry **p = &table[bucket(table, key)];
     while (*p && (*p)->key != key) p = &(*p)->next;
     return p;
 }
@@ -40,6 +54,10 @@ static void replace(Entry **table, uint64_t key, NvnLog *log, NvnProgram *progra
     Entry **p = find(table, key);
     Entry *e = *p;
     if (e) {
+        if (table == sealed) {
+            sealed_count--;
+            if (log) reused_handles++;
+        }
         nvn_release_log(e->log);
         free(e->program);
         *p = e->next;
@@ -50,6 +68,7 @@ static void replace(Entry **table, uint64_t key, NvnLog *log, NvnProgram *progra
         if (!e) rt_fatal("switch1: NVN entry allocation at %#" PRIx64, key);
         *e = (Entry){*p, key, log, program};
         *p = e;
+        if (table == sealed) sealed_count++;
     }
     if (table == recordings) atomic_fetch_add(&epoch, 1);
 }
@@ -63,6 +82,15 @@ void nvn_retain_logs(NvnLog **out, const uint64_t *handles, size_t count, const 
         out[i] = e->log;
         atomic_fetch_add_explicit(&e->log->refs, 1, memory_order_relaxed);
     }
+    pthread_mutex_unlock(&lock);
+}
+
+void nvn_log_counts(uint64_t out[4]) {
+    pthread_mutex_lock(&lock);
+    out[0] = atomic_load(&live_logs);
+    out[1] = atomic_load(&live_bytes);
+    out[2] = sealed_count;
+    out[3] = reused_handles;
     pthread_mutex_unlock(&lock);
 }
 
@@ -108,6 +136,8 @@ void nvn_walk(const NvnLog *log, NvnVisit visit, void *state) {
 void nvn_release_log(NvnLog *log) {
     if (!log || atomic_fetch_sub(&log->refs, 1) != 1) return;
     if (log->depth) walk(log, NULL, NULL);
+    atomic_fetch_sub(&live_logs, 1);
+    atomic_fetch_sub(&live_bytes, log->capacity);
     free(log->bytes);
     free(log);
 }
@@ -132,6 +162,7 @@ static void start(uint64_t address) {
     NvnLog *log = calloc(1, sizeof *log);
     if (!log) rt_fatal("switch1: NVN recording allocation at %#" PRIx64, address);
     log->refs = 1;
+    atomic_fetch_add(&live_logs, 1);
     log->cursors = cursors(address);
     pthread_mutex_lock(&lock);
     replace(recordings, address, log, NULL);
@@ -190,6 +221,13 @@ static void shaders(ThCtx *c, ThGuestFn fn, uint32_t stride) {
     p->count = count;
     p->stride = stride;
     if (count) memcpy(p->stages, (const void *)data, count * stride);
+    // The control section is the caller's to free after this call: what a launch needs is kept.
+    uint64_t control;
+    if (count == 1 && (memcpy(&control, (const uint8_t *)data + 8, 8), control)) {
+        memcpy(p->local_size, (const uint8_t *)(uintptr_t)control + 0x748, 12);
+        memcpy(&p->shared_size, (const uint8_t *)(uintptr_t)control + 0x754, 4);
+        memcpy(&p->constants, (const uint8_t *)(uintptr_t)control + 0x700, 4);
+    }
     pthread_mutex_lock(&lock);
     p->revision = ++revision;
     replace(programs, address, NULL, p);
@@ -221,7 +259,9 @@ static void *append(NvnLog *log, ThCtx *c, NvnOpcode code, uint64_t size) {
         rt_fatal("switch1: %s payload %#" PRIx64 " at %#" PRIx64, nvn_command_name(code), size, c->pc);
     size_t need = log->used + span(size);
     if (need > log->capacity) {
+        size_t old = log->capacity;
         log->capacity = need < 1024 ? 2048 : need * 2;
+        atomic_fetch_add(&live_bytes, log->capacity - old);
         log->bytes = realloc(log->bytes, log->capacity);
         if (!log->bytes) rt_fatal("switch1: %s allocation at %#" PRIx64, nvn_command_name(code), c->pc);
     }
@@ -252,7 +292,7 @@ static void check_cursors(NvnLog *log, ThCtx *c, NvnOpcode next) {
 static void end(ThCtx *c, ThGuestFn fn) {
     uint64_t address = c->x[0];
     NvnLog *log = writer(c, NVN_EndRecording);
-    check_cursors(log, c, NVN_EndRecording);
+    if (!replacing) check_cursors(log, c, NVN_EndRecording);
     fn(c);
     pthread_mutex_lock(&lock);
     Entry *e = *find(recordings, address);
@@ -261,6 +301,38 @@ static void end(ThCtx *c, ThGuestFn fn) {
     replace(recordings, address, NULL, NULL);
     replace(sealed, c->x[0], log, NULL);
     pthread_mutex_unlock(&lock);
+}
+
+// Control memory handed to a command buffer again no longer holds the commands of the
+// handles inside it, so the title cannot submit them any more.
+static void retire_handles(uint64_t memory, uint64_t size) {
+    if (!size) return;
+    uint64_t first = memory >> LINE, last = (memory + size - 1) >> LINE;
+    if (last - first >= BUCKETS) first = 0, last = BUCKETS - 1; // every bucket once
+    for (uint64_t line = first; line <= last; line++) {
+        for (Entry **p = &sealed[line % BUCKETS]; *p;) {
+            uint64_t at = handle_address((*p)->key);
+            if (at < memory || at - memory >= size) {
+                p = &(*p)->next;
+                continue;
+            }
+            Entry *e = *p;
+            *p = e->next;
+            nvn_release_log(e->log);
+            free(e);
+            sealed_count--;
+        }
+    }
+}
+
+static void add_memory(ThCtx *c, ThGuestFn fn);
+
+static void add_control(ThCtx *c, ThGuestFn fn) {
+    uint64_t memory = c->x[1], size = c->x[2];
+    pthread_mutex_lock(&lock);
+    retire_handles(memory, size);
+    pthread_mutex_unlock(&lock);
+    add_memory(c, fn);
 }
 
 static void add_memory(ThCtx *c, ThGuestFn fn) {
@@ -301,6 +373,16 @@ static void emit(NvnLog *log, ThCtx *c, NvnOpcode code) {
         NvnImage *images = append(log, c, code, (count + 1) * sizeof *images);
         const uint64_t *colors = (const void *)x[2], *views = (const void *)x[3];
         for (uint32_t i = 0; i < count; i++) nvn_image(images + i, colors[i], views ? views[i] : 0);
+        for (uint32_t i = 0; i < count && views; i++) { // debug
+            static uint64_t seen[64]; static int n;
+            int found = 0;
+            for (int k = 0; k < n; k++) found |= seen[k] == colors[i];
+            if (found || n >= 64 || !views[i]) continue;
+            seen[n++] = colors[i];
+            const uint32_t *v = (const void *)views[i];
+            rt_log("theseus: switch1: view of target %#" PRIx64 " format %#x: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                   colors[i], *(const uint32_t *)(images[i].builder + 0x38), v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]);
+        }
         nvn_image(images + count, x[4], x[5]);
         return;
     }
@@ -344,6 +426,10 @@ static void emit(NvnLog *log, ThCtx *c, NvnOpcode code) {
 static void record(ThCtx *c, ThGuestFn fn, NvnOpcode code) {
     uint64_t address = c->x[0];
     NvnLog *log = writer(c, code);
+    if (replacing) {
+        emit(log, c, code);
+        return;
+    }
     check_cursors(log, c, code);
     emit(log, c, code);
     fn(c);
@@ -369,8 +455,8 @@ NvnAdapter nvn_command_adapter(const char *name) {
     if (!strcmp(name, "nvnProgramSetShaders")) return shaders_basic;
     if (!strcmp(name, "nvnProgramSetShadersExt")) return shaders_ext;
     // The driver accounts for command and control memory, including reentrant refill callbacks.
-    if (!strcmp(name, "nvnCommandBufferAddControlMemory") || !strcmp(name, "nvnCommandBufferAddCommandMemory"))
-        return add_memory;
+    if (!strcmp(name, "nvnCommandBufferAddControlMemory")) return add_control;
+    if (!strcmp(name, "nvnCommandBufferAddCommandMemory")) return add_memory;
     if (strstr(name, "StateSet") || !strncmp(name, "nvnCommandBufferGet", 19) ||
         !strcmp(name, "nvnCommandBufferSetDebugLabel") || !strcmp(name, "nvnCommandBufferSetMemoryCallback") ||
         !strcmp(name, "nvnCommandBufferSetMemoryCallbackData") ||

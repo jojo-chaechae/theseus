@@ -355,9 +355,26 @@ save creation and into outdoor 3D gameplay on hardware at ~22–32 FPS with zero
 (though some geometry/lighting surfaces still appear dark). Live controller rising edges in
 `srv_hid.c` are latched across two presented frames so brief taps survive slower frame periods.
 
+A GPU hang right after the opening cutscene came from `DB_SHADER_CONTROL.KILL_ENABLE`.
+A discarding, blended full-screen post-effect pass, with depth testing but no depth writes,
+left every PS wave waiting at its colour export. The DB, SX, SPI and SC stayed busy even with
+colour writes masked, the depth target unbound or late Z forced. Clearing `KILL_ENABLE` let the
+same shader run. The driver now clears it at draw time when the effective depth/stencil state,
+including dynamic state, writes neither depth nor stencil. With that change and the growable
+low arena for descriptor tables, the title runs past the cutscene into the first shrine without
+a GPU timeout. To map a hang to a draw, compare the kernel log's `GFX PS` address with the
+driver breadcrumb's `PSDBG ... code=` lines. The breadcrumb also holds the last 8192 draws and
+their render targets, written when the presenter times out.
+
 ## Write watch
 
 - No `userfaultfd` (FreeBSD). `mprotect` read-only plus a SIGSEGV handler that unprotects and
   returns works: each write to a protected 16 KiB page faults once, then the write completes.
 - `mincore` reports modified bits per page but they cannot be cleared from user space, so it does
   not replace the fault-based watch.
+- It does not carry over to guest memory in the packaged app, which is direct memory mapped CPU
+  and GPU read-write (0x33). Making texture pages there read-only for the CPU while keeping GPU
+  access (`sceKernelMprotect` with 0x31), on the first scans, powered the console off twice at the
+  same point (about 45 s in, as the first textures were watched). No log, no app crash: the whole
+  console went down. So the PS4 has no write watch. Texture checks instead hash on a thread of
+  their own ("gpu texture hash"), and the render thread only compares the result.

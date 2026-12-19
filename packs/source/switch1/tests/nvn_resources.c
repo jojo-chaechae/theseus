@@ -7,6 +7,10 @@ _Noreturn void rt_fatal(const char *fmt, ...) {
     abort();
 }
 
+void rt_log(const char *fmt, ...) {
+    (void)fmt;
+}
+
 static uint64_t result = 1;
 
 static void guest(ThCtx *c) {
@@ -30,16 +34,18 @@ int main(void) {
     invoke("nvnTexturePoolInitialize", 2, 1, 32, 2);
     invoke("nvnSamplerPoolInitialize", 3, 1, 96, 1);
     Builder b = {.texture = {.pool = 1, .offset = 512, .width = 256, .levels = 8}};
-    invoke("nvnTextureInitialize", 4, (uintptr_t)&b, 0, 0);
-    uint64_t id = (*lookup(4, TEXTURE))->desc.generation;
+    static uint64_t texobj[24]; // a texture object: Initialize hashes its bytes
+    uint64_t tex = (uintptr_t)texobj;
+    invoke("nvnTextureInitialize", tex, (uintptr_t)&b, 0, 0);
+    uint64_t id = (*lookup(tex, TEXTURE))->desc.generation;
     b.texture.width = 0;
     result = 0;
-    invoke("nvnTextureInitialize", 4, (uintptr_t)&b, 0, 0);
+    invoke("nvnTextureInitialize", tex, (uintptr_t)&b, 0, 0);
     result = 1;
     View view = {.level = 2, .levels = 3, .enables = 1};
-    invoke("nvnTexturePoolRegisterTexture", 2, 1, 4, (uintptr_t)&view);
+    invoke("nvnTexturePoolRegisterTexture", 2, 1, tex, (uintptr_t)&view);
     view.level = 0;
-    invoke("nvnTextureFinalize", 4, 0, 0, 0);
+    invoke("nvnTextureFinalize", tex, 0, 0, 0);
     Registration *s = (*lookup(2, TEXTURE_POOL))->slots[1];
     assert(s->object.generation == id && s->object.builder.texture.width == 256 && s->view.level == 2);
     assert(s->object.storage_generation == (*lookup(1, MEMORY))->desc.generation);
@@ -48,8 +54,8 @@ int main(void) {
     storage[16] = 42;
     assert(!nvn_descriptor(base + 32, 1, 0, storage + 16));
     storage[16] = 0;
-    invoke("nvnTextureInitialize", 4, (uintptr_t)&b, 0, 0);
-    invoke("nvnTexturePoolRegisterTexture", 2, 1, 4, 0);
+    invoke("nvnTextureInitialize", tex, (uintptr_t)&b, 0, 0);
+    invoke("nvnTexturePoolRegisterTexture", 2, 1, tex, 0);
     assert(nvn_descriptor(base + 32, 1, 0, storage + 16) > first && s->object.generation != id);
     assert(!s->view.enables);
     SamplerBuilder sampler = {.bias = 1.5f};
@@ -62,7 +68,7 @@ int main(void) {
     Handle *h = handles[(result ^ (result >> 20)) % BUCKETS];
     assert(h->device == 5 && h->texture == 1 && h->sampler == 2 && h->value == result);
     nvn_forget_handles(5);
-    invoke("nvnTextureFinalize", 4, 0, 0, 0);
+    invoke("nvnTextureFinalize", tex, 0, 0, 0);
     invoke("nvnTexturePoolFinalize", 2, 0, 0, 0);
     invoke("nvnSamplerPoolFinalize", 3, 0, 0, 0);
     invoke("nvnMemoryPoolFinalize", 1, 0, 0, 0);

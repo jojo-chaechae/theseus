@@ -233,3 +233,9 @@ post-processing (HDR/tonemap mean RGB within ~1% of desktop). With the CPU rende
 ([dev/ps4.md](dev/ps4.md#audio)). It runs at 25 frames per second, limited by CPU work on the
 render path ([dev/ps4.md](dev/ps4.md#frame-rate)). Its VP9 movies are decoded with FFmpeg linked
 into the build ([dev/ps4.md](dev/ps4.md#movies)) but are not seen until draws are.
+Link's Awakening (THES48962, no game pack) also runs on the GNM backend with
+`THESEUS_PS4_FFMPEG` linked: its VP9 intro film and beach opening, the title screen
+(L+R), file and difficulty select and name entry, save creation and loading, and
+Marin's hut gameplay (dialogue, a controllable Link) render and play on the console
+at ~40–56 presents/s through direct GPU present; audio is clean after a startup
+burst of underruns ([dev/debt.md](dev/debt.md)).

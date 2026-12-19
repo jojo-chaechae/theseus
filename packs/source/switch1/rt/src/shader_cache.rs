@@ -74,6 +74,10 @@ fn fallback_policy() -> FallbackPolicy {
     FallbackPolicy::from_env(default).unwrap_or_else(|e| fatal(e))
 }
 
+/// The empty program header a compute program is translated with.
+#[cfg(not(feature = "host"))]
+const COMPUTE_HEADER: usize = 0x50;
+
 impl Cache {
     fn dir(&mut self) -> &PathBuf {
         self.dir.get_or_insert_with(|| {
@@ -91,7 +95,14 @@ impl Cache {
         if let Some(i) = self.unchanged(stage, va, opts) {
             return &self.programs[i];
         }
-        let code = crate::gpu::read_program(va);
+        // A compute program has no header: it gets an empty one, as the renderer gives it.
+        let code = if stage == Stage::Compute {
+            let mut code = vec![0u8; COMPUTE_HEADER];
+            code.extend(crate::gpu::read_code(va, 0));
+            code
+        } else {
+            crate::gpu::read_program(va)
+        };
         let translated = shader::translate(stage, &code, opts)
             .unwrap_or_else(|e| fatal(format!("the {stage:?} program at {va:#x}: {e}")));
         let hash = hash(&translated.spirv);
@@ -212,13 +223,14 @@ impl Cache {
     #[cfg(not(feature = "host"))]
     fn unchanged(&self, stage: Stage, va: u64, opts: &Options) -> Option<usize> {
         self.known.get(&va)?.iter().find_map(|k| {
-            let len = k.code.len() as u64;
+            let skip = if stage == Stage::Compute { COMPUTE_HEADER } else { 0 };
+            let len = (k.code.len() - skip) as u64;
             if k.stage != stage || k.opts != *opts || crate::gpu::mapped(va, len) != len {
                 return None;
             }
             // SAFETY: mapped guest memory.
             let now = unsafe { std::slice::from_raw_parts(crate::gpu::translate(va, len), len as usize) };
-            (now == k.code).then_some(k.program)
+            (now == &k.code[skip..]).then_some(k.program)
         })
     }
 }

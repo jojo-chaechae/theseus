@@ -19,12 +19,13 @@ typedef struct Pending {
 } Pending;
 
 enum { BUCKETS = 256 };
-typedef struct {
+typedef struct Stream {
     uint64_t serial, delivered, commands, draws, dispatches, gaps;
     int warned;
     Pending *head, *tail;
     int draining;
     uint64_t since, counts[ACTIONS], handles, last_waits, last_acquires;
+    struct Stream *next_all; // debug: replay worker scan list
 } Stream;
 
 #define OBSERVATIONS(X) \
@@ -61,7 +62,8 @@ typedef struct Object {
     } sync;
     struct {
         uint64_t sync;
-        int32_t slot, crop[4];
+        int32_t slot, crop[4], textures;
+        uint64_t texture[4];
         uint32_t result;
     } window;
     Sample last[METHODS];
@@ -70,15 +72,44 @@ typedef struct Object {
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static Object *objects[BUCKETS];
 static uint64_t generation;
-static int trace, record;
+static int trace, record, replacing;
 static NvnConsume consume_op;
+static void (*fence_waiter)(uint64_t, uint64_t);
+static int (*fence_signaler)(uint64_t, uint64_t);
 static uint64_t host_waits, acquires;
+static uint64_t prof_drain_ns, prof_outside_ns; // debug: drain() total vs guest-thread time outside enqueue
+static pthread_cond_t work_cond = PTHREAD_COND_INITIALIZER; // debug: replay worker wakeups
+static Stream *all_streams;
+static int replay_on;
+static uint64_t replay_lag;
+static void *replay_main(void *unused);
 
-void nvn_ops_start(int trace_ops, int record_commands, NvnConsume consumer) {
+void nvn_ops_prof(uint64_t *drain_ns, uint64_t *outside_ns) { // debug: snapshot and reset
+    *drain_ns = __atomic_exchange_n(&prof_drain_ns, 0, __ATOMIC_RELAXED);
+    *outside_ns = __atomic_exchange_n(&prof_outside_ns, 0, __ATOMIC_RELAXED);
+}
+
+void nvn_ops_fence_waiter(void (*fn)(uint64_t, uint64_t)) { fence_waiter = fn; }
+void nvn_ops_fence_signaler(int (*fn)(uint64_t, uint64_t)) { fence_signaler = fn; }
+
+void nvn_ops_start(int trace_ops, int record_commands, int replace, NvnConsume consumer) {
     record = record_commands;
+    replacing = replace;
     consume_op = consumer;
     trace = trace_ops;
+    { const char *e = getenv("THESEUS_NVN_REPLAY"); // debug: replay-thread A/B (lag in ops)
+      if (e && *e && *e != '0' && replacing) {
+          replay_lag = strtoull(e, NULL, 0);
+          if (!replay_lag) replay_lag = 2;
+          pthread_t th;
+          if (pthread_create(&th, NULL, replay_main, NULL) == 0) {
+              pthread_detach(th), replay_on = 1;
+              rt_log("switch1: NVN replay worker on (lag %" PRIu64 " ops)\n", replay_lag);
+          } else rt_log("switch1: NVN replay worker failed to start, inline drain\n");
+      } }
 }
+
+static void window_textures(Object *o, uint64_t builder);
 
 static Object **lookup(uint64_t address, enum Kind kind) {
     Object **p = &objects[(address >> 6) % BUCKETS];
@@ -93,6 +124,9 @@ static void retire(Object **p) {
     if (o->stream) {
         if (o->stream->head || o->stream->draining)
             rt_fatal("switch1: NVN queue %#" PRIx64 " retired during publication", o->address);
+        for (Stream **pp = &all_streams; *pp; pp = &(*pp)->next_all) // debug: replay worker list
+            if (*pp == o->stream) { *pp = o->stream->next_all; break; }
+        pthread_cond_broadcast(&work_cond);
         free(o->stream);
     }
     free(o);
@@ -114,9 +148,14 @@ static void lifetime(ThCtx *c, ThGuestFn original, enum Kind kind, int init) {
         o->generation = ++generation;
         if (kind == SYNC) o->device = arg;
         else memcpy(o->builder, (const void *)arg, sizeof o->builder);
+        if (kind == WINDOW) {
+            window_textures(o, arg);
+            o->window.slot = -1; // the first acquire returns texture 0, as the driver does
+        }
         if (kind == QUEUE) {
             o->stream = calloc(1, sizeof(Stream));
             if (!o->stream) rt_fatal("switch1: NVN queue allocation at %#" PRIx64, address);
+            o->stream->next_all = all_streams, all_streams = o->stream; // debug: replay worker scan list
         }
         o->next = *p;
         *p = o;
@@ -132,6 +171,80 @@ LIFETIME(queue, QUEUE)
 LIFETIME(sync, SYNC)
 LIFETIME(window, WINDOW)
 
+// The textures last set on window builders, for windows the driver does not see present.
+enum { WINDOW_TEXTURES = 4 };
+typedef struct {
+    uint64_t builder;
+    int32_t count;
+    uint64_t textures[WINDOW_TEXTURES];
+} WindowTextures;
+static WindowTextures window_counts[64];
+
+static WindowTextures *window_entry(uint64_t builder, int add) {
+    WindowTextures *free_at = NULL;
+    for (size_t i = 0; i < sizeof window_counts / sizeof *window_counts; i++) {
+        if (window_counts[i].builder == builder) return &window_counts[i];
+        if (!window_counts[i].builder && !free_at) free_at = &window_counts[i];
+    }
+    if (!add) return NULL;
+    if (!free_at) rt_fatal("switch1: NVN: more than 64 window builders");
+    *free_at = (WindowTextures){.builder = builder};
+    return free_at;
+}
+
+static void window_textures(Object *o, uint64_t builder) {
+    WindowTextures *w = window_entry(builder, 0);
+    if (!w) {
+        if (replacing) rt_fatal("switch1: NVN window builder %#" PRIx64 " without textures", builder);
+        return;
+    }
+    o->window.textures = w->count;
+    memcpy(o->window.texture, w->textures, sizeof w->textures);
+}
+
+int32_t nvn_window_slot(uint64_t texture) {
+    if (!texture) return -1;
+    pthread_mutex_lock(&lock);
+    int32_t slot = -1;
+    for (int b = 0; b < BUCKETS && slot < 0; b++)
+        for (Object *o = objects[b]; o && slot < 0; o = o->next)
+            if (o->kind == WINDOW)
+                for (int32_t i = 0; i < o->window.textures; i++)
+                    if (o->window.texture[i] == texture) slot = i;
+    pthread_mutex_unlock(&lock);
+    return slot;
+}
+
+// NVN device modes; the defaults are the driver's: depth -1..1, window origin lower left.
+static volatile int depth_zero_to_one, origin_upper_left;
+
+void nvn_device_modes(int *zero_to_one, int *upper_left) {
+    *zero_to_one = depth_zero_to_one;
+    *upper_left = origin_upper_left;
+}
+
+static void note_mode(volatile int *mode, const char *name, uint64_t value) {
+    if (value > 1) rt_fatal("switch1: NVN %s mode %" PRIu64, name, value);
+    rt_log("theseus: switch1: NVN %s mode %" PRIu64 "\n", name, value);
+    *mode = (int)value;
+}
+
+void nvn_window_crop(uint64_t window, int32_t out[4]) {
+    pthread_mutex_lock(&lock);
+    Object *o = *lookup(window, WINDOW);
+    if (o) memcpy(out, o->window.crop, sizeof o->window.crop);
+    else memset(out, 0, 4 * sizeof *out);
+    pthread_mutex_unlock(&lock);
+}
+
+uint64_t nvn_window_texture(uint64_t window, int32_t slot) {
+    pthread_mutex_lock(&lock);
+    Object *o = *lookup(window, WINDOW);
+    uint64_t texture = o && slot >= 0 && slot < o->window.textures ? o->window.texture[slot] : 0;
+    pthread_mutex_unlock(&lock);
+    return texture;
+}
+
 static void report(uint64_t address, Stream *s, const NvnOp *op) {
     uint64_t now = pal_now_ns();
     if (!s->since) {
@@ -144,15 +257,18 @@ static void report(uint64_t address, Stream *s, const NvnOp *op) {
     if (now - s->since < 1000000000) return;
     uint64_t known, unknown;
     nvn_registration_counts(&known, &unknown);
+    uint64_t logs[4];
+    nvn_log_counts(logs);
     rt_log("nvn ops: queue=%#" PRIx64 " serial=%" PRIu64 " %.3fs submit=%" PRIu64
             " handles=%" PRIu64 " fence=%" PRIu64 " wait=%" PRIu64 " flush=%" PRIu64
             " finish=%" PRIu64 " present=%" PRIu64 " global_host_waits=%" PRIu64
             " global_acquires=%" PRIu64 " registered=%" PRIu64 " unmatched=%" PRIu64
-            " commands=%" PRIu64 " draws=%" PRIu64 " dispatches=%" PRIu64 " gaps=%" PRIu64 "\n",
+            " commands=%" PRIu64 " draws=%" PRIu64 " dispatches=%" PRIu64 " gaps=%" PRIu64
+            " logs=%" PRIu64 " log_bytes=%" PRIu64 " sealed=%" PRIu64 " resealed=%" PRIu64 "\n",
             address, op->serial, (now - s->since) / 1e9,
             s->counts[SUBMIT], s->handles, s->counts[FENCE], s->counts[WAIT], s->counts[FLUSH],
             s->counts[FINISH], s->counts[PRESENT], host_waits - s->last_waits, acquires - s->last_acquires,
-            known, unknown, s->commands, s->draws, s->dispatches, s->gaps);
+            known, unknown, s->commands, s->draws, s->dispatches, s->gaps, logs[0], logs[1], logs[2], logs[3]);
     s->commands = s->draws = s->dispatches = s->gaps = 0;
     s->last_waits = host_waits;
     s->last_acquires = acquires;
@@ -195,17 +311,19 @@ static void drain(Stream *s) {
         NvnOp *op = &node->op;
         s->head = node->next;
         if (!s->head) s->tail = NULL;
+        uint64_t d0 = pal_now_ns(); // debug
         pthread_mutex_unlock(&lock);
         if (consume_op) consume_op(op);
         if (op->logs) {
             for (int32_t i = 0; i < op->count; i++) {
-                if (trace || !s->warned) nvn_walk(op->logs[i], count_command, s);
+                if (trace) nvn_walk(op->logs[i], count_command, s); // debug: counts only feed the trace report; the gap warning moved to the consumer visitor
                 nvn_release_log(op->logs[i]);
             }
         }
         free(op->logs);
         free(op->handles);
         pthread_mutex_lock(&lock);
+        __atomic_add_fetch(&prof_drain_ns, pal_now_ns() - d0, __ATOMIC_RELAXED); // debug
         s->delivered = op->serial;
         if (trace) report(op->queue, s, op);
         free(node);
@@ -213,7 +331,28 @@ static void drain(Stream *s) {
     s->draining = 0;
 }
 
+// debug: THESEUS_NVN_REPLAY drains on this worker instead of the publishing guest thread.
+// Span was fully serial (drain 24.6 + outside 23.1 = span 47.8 ms/100f, g191) while the GPU
+// idled; enqueue bounds the lag (and syncs WAIT/FINISH inline), so the worker's reads of
+// guest memory trail the guest by at most replay_lag ops.
+static void *replay_main(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&lock);
+    for (;;) {
+        Stream *s = NULL;
+        for (Stream *it = all_streams; it; it = it->next_all)
+            if (it->head && it->head->ready && !it->draining) { s = it; break; }
+        if (!s) { pthread_cond_wait(&work_cond, &lock); continue; }
+        drain(s); // lock held on return, draining cleared
+        pthread_cond_broadcast(&work_cond);
+    }
+    return NULL;
+}
+
 static void enqueue(ThCtx *c, ThGuestFn original, NvnOp op) {
+    static __thread uint64_t last_out; // debug: guest-thread time outside enqueue, per publishing thread
+    uint64_t e0 = pal_now_ns(); // debug
+    if (last_out && e0 > last_out) __atomic_add_fetch(&prof_outside_ns, e0 - last_out, __ATOMIC_RELAXED); // debug
     op.queue = c->x[0];
     Pending *node = calloc(1, sizeof *node);
     if (!node) rt_fatal("switch1: NVN queue allocation at %#" PRIx64, c->pc);
@@ -238,12 +377,33 @@ static void enqueue(ThCtx *c, ThGuestFn original, NvnOp op) {
     else s->head = node;
     s->tail = node;
     pthread_mutex_unlock(&lock);
-    original(c);
+    if (!replacing) original(c);
+    else if (op.action == WAIT) c->x[0] = 1;
     pthread_mutex_lock(&lock);
     if (op.action == WAIT) node->op.result = c->x[0];
     node->ready = 1;
-    drain(s);
+    if (replay_on) { // debug: worker drains; bound its lag, and sync WAIT/FINISH before returning
+        pthread_cond_broadcast(&work_cond);
+        uint64_t limit = op.action == WAIT || op.action == FINISH ? op.serial
+                         : op.serial > replay_lag ? op.serial - replay_lag : 0;
+        uint64_t since = pal_now_ns();
+        for (;;) {
+            Object *q = *lookup(op.queue, QUEUE); // the stream may be retired while waiting
+            if (!q || q->stream != s) break;
+            uint64_t delivered = s->delivered;
+            if (delivered >= limit) break;
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 50000000;
+            if (ts.tv_nsec >= 1000000000) ts.tv_sec++, ts.tv_nsec -= 1000000000;
+            pthread_cond_timedwait(&work_cond, &lock, &ts);
+            if (pal_now_ns() - since > 3000000000ull)
+                rt_fatal("switch1: NVN replay worker stuck behind op %" PRIu64 " (delivered %" PRIu64 ")", op.serial, delivered);
+        }
+    }
+    else drain(s);
     pthread_mutex_unlock(&lock);
+    last_out = pal_now_ns(); // debug
 }
 
 static void submit(ThCtx *c, ThGuestFn original) {
@@ -272,6 +432,17 @@ static void queue_wait(ThCtx *c, ThGuestFn original) {
 }
 
 static void present(ThCtx *c, ThGuestFn original) {
+    if (replacing) {
+        static uint64_t since, presents;
+        uint64_t now = pal_now_ns();
+        presents++;
+        if (!since) since = now;
+        if (now - since >= 1000000000) {
+            rt_log("nvn replace: %.1f presents/s\n", presents * 1e9 / (now - since));
+            since = now;
+            presents = 0;
+        }
+    }
     enqueue(c, original, (NvnOp){.action = PRESENT, .target = c->x[1], .slot = (int32_t)c->x[2]});
 }
 
@@ -285,7 +456,81 @@ static void finish(ThCtx *c, ThGuestFn original) {
 
 static void sync_wait(ThCtx *c, ThGuestFn original) {
     uint64_t address = c->x[0], timeout = c->x[1];
-    original(c);
+    if (replacing) {
+        // The guest-visible completion point for a fenced sync: wait until its fence has
+        // been delivered (the backend serial recorded), then let the backend wait for
+        // that GPU serial, without holding the lock. A best-effort drain is not enough:
+        // when another thread is the drainer it delivers nothing, and the backend would
+        // answer with a previous fence's serial (same generation) and complete the wait
+        // early, before the fenced work ran. Delivery is FIFO per queue and the active
+        // drainer needs nothing from this thread, so polling delivered is safe; help by
+        // draining when nobody else is. A nonzero timeout still blocks until done (the
+        // result stays ALREADY_SIGNALED because by the time the wait returns the work
+        // is done); a zero timeout is a poll and answers at once below. No waiter (the
+        // null backend) and a never-fenced sync keep the old immediate answer (the null
+        // backend still waits for delivery, which is what makes its "signalled at
+        // submission" answer true).
+        uint64_t generation = 0, queue = 0;
+        int fenced = 0;
+        Stream *stream = NULL;
+        uint64_t serial = 0;
+        pthread_mutex_lock(&lock);
+        Object *o = *lookup(address, SYNC);
+        if (o && o->sync.queue) {
+            Object *q = *lookup(o->sync.queue, QUEUE);
+            if (q && q->stream) stream = q->stream, serial = o->sync.serial, generation = o->generation, queue = o->sync.queue, fenced = 1;
+        }
+        pthread_mutex_unlock(&lock);
+        if (timeout == 0 && fenced) {
+            // A zero-timeout poll answers at once (TIMEOUT_EXPIRED=2 when not ready)
+            // instead of blocking: guest polling loops interleave it with other work
+            // (input among it), and blocking here would starve that work. Ready means
+            // the captured fence is delivered and its GPU serial has passed; with no
+            // backend signaler (the null backend) delivery alone is the answer, as
+            // before.
+            int ready = 0;
+            pthread_mutex_lock(&lock);
+            Object *q = *lookup(queue, QUEUE);
+            ready = q && q->stream == stream && stream->delivered >= serial;
+            pthread_mutex_unlock(&lock);
+            c->x[0] = ready && (!fence_signaler || fence_signaler(address, generation)) ? 0 : 2;
+            pthread_mutex_lock(&lock);
+            host_waits++;
+            Object *o2 = *lookup(address, SYNC);
+            if (o2) o2->sync.timeout = timeout, o2->sync.result = c->x[0];
+            pthread_mutex_unlock(&lock);
+            return;
+        }
+        // Wait for the fence captured at entry, not the latest: a re-fence by another
+        // thread during the wait must not extend it (that chases the newest fence every
+        // frame and stalls the waiter a frame at a time). The backend lookup by
+        // generation may return the newer fence's serial once delivered, which only
+        // waits for more finished GPU work. Bounded like the backend's label wait:
+        // delivery stuck for 3 s is a bug here, not a guest wait to outlast.
+        uint64_t since = pal_now_ns();
+        for (;;) {
+            uint64_t delivered = 0;
+            if (!fenced) break;
+            // Check and drain under one lock hold: the queue may be retired (stream
+            // freed) between holds. drain needs the lock on entry and returns with it.
+            pthread_mutex_lock(&lock);
+            Object *q = *lookup(queue, QUEUE);
+            if (!q || q->stream != stream) {
+                pthread_mutex_unlock(&lock);
+                break;
+            }
+            delivered = stream->delivered;
+            if (delivered < serial) drain(stream); // no-op while another thread drains
+            pthread_mutex_unlock(&lock);
+            if (delivered >= serial) break;
+            if (pal_now_ns() - since > 3000000000ull)
+                rt_fatal("switch1: NVN sync fence at %#" PRIx64 " not delivered after 3 s", address);
+            pal_sleep_ns(20000);
+        }
+        if (fenced && fence_waiter) fence_waiter(address, generation);
+        c->x[0] = 0; // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED: the wait above completed it
+    } else
+        original(c);
     pthread_mutex_lock(&lock);
     host_waits++;
     Object *o = *lookup(address, SYNC);
@@ -299,10 +544,17 @@ static void sync_wait(ThCtx *c, ThGuestFn original) {
 static void acquire(ThCtx *c, ThGuestFn original) {
     uint64_t address = c->x[0], sync = c->x[1];
     const void *slot = (const void *)c->x[2];
-    original(c);
+    if (!replacing) original(c);
     pthread_mutex_lock(&lock);
     acquires++;
     Object *o = *lookup(address, WINDOW);
+    if (replacing) {
+        if (!o || o->window.textures <= 0)
+            rt_fatal("switch1: NVN acquire on window %#" PRIx64 " without textures", address);
+        int32_t next = (o->window.slot + 1) % o->window.textures;
+        memcpy((void *)slot, &next, sizeof next);
+        c->x[0] = 0; // NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS
+    }
     if (o) {
         o->window.result = c->x[0];
         if (!o->window.result) {
@@ -330,6 +582,34 @@ static struct {
     unsigned char bytes[64];
 } builders[BUCKETS];
 
+static void builder(ThCtx *c, ThGuestFn original);
+
+static void window_builder_textures(ThCtx *c, ThGuestFn original) {
+    uint64_t address = c->x[0], textures = c->x[2];
+    int32_t count = (int32_t)c->x[1];
+    if (count < 0 || count > WINDOW_TEXTURES)
+        rt_fatal("switch1: NVN window builder %#" PRIx64 " with %d textures", address, count);
+    builder(c, original);
+    pthread_mutex_lock(&lock);
+    WindowTextures *w = window_entry(address, 1);
+    w->count = count;
+    memset(w->textures, 0, sizeof w->textures);
+    if (count) memcpy(w->textures, (const void *)textures, count * sizeof *w->textures);
+    pthread_mutex_unlock(&lock);
+}
+
+static void window_builder_active(ThCtx *c, ThGuestFn original) {
+    uint64_t address = c->x[0];
+    int32_t count = (int32_t)c->x[1];
+    builder(c, original);
+    pthread_mutex_lock(&lock);
+    WindowTextures *w = window_entry(address, 1);
+    if (count < 0 || count > w->count)
+        rt_fatal("switch1: NVN window builder %#" PRIx64 " with %d of %d textures active", address, count, w->count);
+    w->count = count;
+    pthread_mutex_unlock(&lock);
+}
+
 static void builder(ThCtx *c, ThGuestFn original) {
     uint64_t address = c->x[0];
     original(c);
@@ -352,6 +632,8 @@ static void builder(ThCtx *c, ThGuestFn original) {
             o->last[M_##method] = (Sample){a, b, c->x[0]}; \
         } \
         pthread_mutex_unlock(&lock); \
+        if (M_##method == M_DeviceSetDepthMode) note_mode(&depth_zero_to_one, "depth", a); \
+        if (M_##method == M_DeviceSetWindowOriginMode) note_mode(&origin_upper_left, "window origin", a); \
         if (M_##method == M_WindowGetPresentInterval) vi_pacing_note_interval_get((int32_t)c->x[0]); \
         if (M_##method == M_WindowSetPresentInterval) vi_pacing_note_interval_set((int32_t)a); \
     }
@@ -396,8 +678,8 @@ NvnAdapter nvn_ops_adapter(const char *name) {
         ENTRY(WindowBuilderSetDefaults, builder)
         ENTRY(WindowBuilderSetDevice, builder)
         ENTRY(WindowBuilderSetNativeWindow, builder)
-        ENTRY(WindowBuilderSetTextures, builder)
-        ENTRY(WindowBuilderSetNumActiveTextures, builder)
+        ENTRY(WindowBuilderSetTextures, window_builder_textures)
+        ENTRY(WindowBuilderSetNumActiveTextures, window_builder_active)
         ENTRY(WindowBuilderSetPresentInterval, builder)
     };
     for (size_t i = 0; i < sizeof adapters / sizeof *adapters; i++)

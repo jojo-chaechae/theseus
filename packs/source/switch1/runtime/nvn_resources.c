@@ -79,6 +79,26 @@ static Resource **lookup(uint64_t address, enum ResourceKind kind) {
     return p;
 }
 
+// Titles initialize textures into scratch objects and copy them out (NVNtexture is a plain
+// 192-byte value), so a texture can be used at an address no Initialize saw. Each Initialize's
+// result is also kept by the object's bytes, which a copy repeats.
+enum { COPIED = 128, COPIES = 65536 };
+static struct {
+    uint64_t hash, generation, storage_generation;
+    TextureBuilder builder;
+} copies[COPIES];
+static uint64_t copy_hits, copy_misses;
+
+static uint64_t object_hash(uint64_t address) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int i = 0; i < COPIED / 8; i++) {
+        uint64_t w;
+        memcpy(&w, (const void *)(uintptr_t)(address + 8ull * i), sizeof w);
+        h = (h ^ w) * 0x100000001b3ull;
+    }
+    return h | 1;
+}
+
 static void retire(Resource **p) {
     Resource *r = *p;
     if (!r) return;
@@ -145,6 +165,12 @@ static void lifetime(ThCtx *c, ThGuestFn original, enum ResourceKind kind, int i
         }
         r->next = *p;
         *p = r;
+        if (kind == TEXTURE) {
+            uint64_t h = object_hash(address);
+            __typeof__(copies[0]) *e = &copies[(h >> 20) % COPIES];
+            e->hash = h, e->generation = r->desc.generation, e->storage_generation = r->desc.storage_generation;
+            e->builder = b->texture;
+        }
     }
     pthread_mutex_unlock(&lock);
 }
@@ -205,6 +231,49 @@ uint64_t nvn_descriptor(uint64_t base, uint32_t index, int sampler, const uint32
     else misses++;
     pthread_mutex_unlock(&lock);
     return id;
+}
+
+// Bumped on every registration: pool bases cached against it (the GNM backend's
+// pool-entry cache) stay valid between registrations, when no pool is re-registered.
+uint64_t nvn_resources_generation(void) {
+    return __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
+}
+
+const uint32_t *nvn_pool_entry(uint64_t pool, int sampler, uint32_t index) {
+    pthread_mutex_lock(&lock);
+    Resource *r = *lookup(pool, sampler ? SAMPLER_POOL : TEXTURE_POOL);
+    const uint32_t *p = r && r->base && index < r->count ? (const uint32_t *)(r->base + 32ull * index) : NULL;
+    pthread_mutex_unlock(&lock);
+    return p;
+}
+
+// A pool's base and entry count in one locked lookup, for callers that index many
+// entries (the GNM backend's pool_entry cache): entries are base + 32*index.
+int nvn_pool_info(uint64_t pool, int sampler, const uint8_t **base, uint32_t *count) {
+    pthread_mutex_lock(&lock);
+    Resource *r = *lookup(pool, sampler ? SAMPLER_POOL : TEXTURE_POOL);
+    int ok = r && r->base;
+    if (ok) *base = (const uint8_t *)(uintptr_t)r->base, *count = r->count;
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+
+int nvn_pool_texture(uint64_t pool, uint32_t index, uint64_t *memory, uint64_t *offset) {
+    pthread_mutex_lock(&lock);
+    Resource *r = *lookup(pool, TEXTURE_POOL);
+    Registration *s = r && r->base && index < r->count ? r->slots[index] : NULL;
+    int ok = s && s->object.builder.texture.pool && !memcmp(s->words, (const void *)(r->base + 32ull * index), 32);
+    if (ok) *memory = s->object.builder.texture.pool, *offset = s->object.builder.texture.offset;
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+
+uint64_t nvn_memory_storage(uint64_t pool) {
+    pthread_mutex_lock(&lock);
+    Resource *r = *lookup(pool, MEMORY);
+    uint64_t base = r ? r->desc.builder.memory.base : 0;
+    pthread_mutex_unlock(&lock);
+    return base;
 }
 
 void nvn_registration_counts(uint64_t *known, uint64_t *unknown) {
@@ -293,6 +362,20 @@ void nvn_image(NvnImage *out, uint64_t address, uint64_t view) {
         out->generation = r->desc.generation;
         out->storage_generation = r->desc.storage_generation;
         memcpy(out->builder, &r->desc.builder.texture, sizeof out->builder);
+    } else {
+        uint64_t h = object_hash(address);
+        __typeof__(copies[0]) *e = &copies[(h >> 20) % COPIES];
+        if (e->hash == h) {
+            out->generation = e->generation;
+            out->storage_generation = e->storage_generation;
+            memcpy(out->builder, &e->builder, sizeof out->builder);
+            copy_hits++;
+        } else {
+            copy_misses++;
+            if (!(copy_misses & (copy_misses - 1)))
+                rt_log("theseus: switch1: NVN texture object %#" PRIx64 " is neither initialized nor a copy of one (%"
+                       PRIu64 " such uses, %" PRIu64 " copies found)\n", address, copy_misses, copy_hits);
+        }
     }
     pthread_mutex_unlock(&lock);
     if (view) memcpy(out->view, (const void *)view, sizeof out->view);
