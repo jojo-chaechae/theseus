@@ -15,20 +15,3 @@ switch1 = ""
 # A folder of your console's system NCAs (an installed firmware's registered contents), for the
 # system data titles use: switch1's shared fonts.
 switch1 = ""
-
-[consoles.ps4]
-# A jailbroken PS4 on the local network (GoldHEN or nexHEN), for running ps4 builds and their
-# tests. See docs/dev/ps4.md.
-host = ""                         # IP address or host name
-payload_port = 9090               # BIN payload loader
-elf_port = 9021                   # ELF loader: raw ELF bytes over TCP, run as a new process
-ftp_port = 2121                   # FTP, for results and files (EPSV does not work: use PASV)
-klog_port = 3232                  # kernel log stream, including crash reports
-installer_port = 12800            # package installer service (nexHEN), for tools/ps4-pkg.py
-payload_dir = "/data/nexHEN/payloads"
-work_dir = "/data/theseus"        # where test payloads write their results
-
-[tools]
-# opengnm-psbc, the SPIR-V to PS4 GPU compiler, built on this PC (docs/dev/ps4.md). Compiles the
-# console's shaders in tools/ps4-pkg.py runs.
-psbc = ""

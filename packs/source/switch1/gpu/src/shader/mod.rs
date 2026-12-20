@@ -68,7 +68,7 @@ pub enum AttribType {
 pub enum OutputType {
     #[default]
     Float,
-    /// Float output stored to a 16-bit UNORM target (PS4 compilation metadata).
+    /// Float output stored to a 16-bit UNORM target (target compilation metadata).
     Unorm16,
     Sint,
     Uint,

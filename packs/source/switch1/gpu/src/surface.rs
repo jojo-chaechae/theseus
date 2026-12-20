@@ -65,7 +65,7 @@ pub fn deswizzle_3d(
 /// Copies a block-linear surface into rows of `row_bytes`, one after another.
 ///
 /// The surface is read in order, a GOB at a time: reading along a row instead, a piece from each
-/// block of the row, took the PS4's CPU 18 ms for a 1080p frame.
+/// block of the row, took a slow CPU 18 ms for a 1080p frame.
 pub fn deswizzle(src: &[u8], row_bytes: usize, height: usize, block_height_log2: u32, out: &mut [u8]) {
     let gobs_per_row = row_bytes.div_ceil(64);
     let block_bytes = 512 << block_height_log2;

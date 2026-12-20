@@ -546,7 +546,7 @@ static pthread_rwlock_t maps_lock;
 static int maps_once;
 
 // Writers first, or a steady stream of readers (the GPU thread) holds off a map change for good:
-// glibc prefers readers unless told; FreeBSD (the PS4) prefers writers already.
+// glibc prefers readers unless told; some libcs prefer writers already.
 static void maps_init(void) {
 #if defined(__GLIBC__)
     pthread_rwlockattr_t a;

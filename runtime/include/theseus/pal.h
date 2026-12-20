@@ -2,21 +2,19 @@
 // host OS. One implementation per host OS family in runtime/pal/; the builder compiles the one for
 // the target and defines its THESEUS_PAL_<NAME> macro:
 //   posix  Linux (and later macOS, Android)
-//   orbis  PS4, as an ELF-loader payload or an installed application
 //
 // Outside the PAL, runtime C uses only what means the same on every host: the C library's string,
 // memory, formatting and environment functions, setjmp, POSIX threads (not pthread_once, whose
 // object differs in size), and the file calls whose arguments do (read, write, pread, pwrite,
 // ftruncate, close, mkdir, rmdir, unlink, rename, access with F_OK). Every call whose constants or
 // structures differ between hosts (mappings, opening and inspecting files, directories, clocks,
-// signals, error numbers) goes through here. The ps4 target compiles with the OpenOrbis headers, which carry
-// Linux values, against the console's FreeBSD-based system libraries.
+// signals, error numbers) goes through here.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 
 // The host page size: the unit of pal_map_fixed and of memory protection. 4 KiB on Linux x86-64,
-// 16 KiB on the PS4, Apple arm64 and some Android devices. Guest pages are 4 KiB, so code that maps
+// 16 KiB on Apple arm64 and some Android devices. Guest pages are 4 KiB, so code that maps
 // or protects guest ranges rounds to this, never to 4096.
 size_t pal_page_size(void);
 
@@ -48,9 +46,7 @@ int pal_map_shared(int shm, uint64_t size, uint64_t *addr);
 int pal_map_file(const char *path, const uint8_t **data, size_t *size);
 
 // The calling thread's last error (errno) in the values of the C headers runtime C is compiled
-// with, which their E* constants name: the PS4's libraries set FreeBSD's, which differ from the
-// headers' (Linux's) past 34, so the PAL translates them; one it has no translation for reads as
-// EIO. (strerror is the host's: on the PS4 it words a value past 34 as FreeBSD's.)
+// with, which their E* constants name; one it has no translation for reads as EIO.
 int pal_errno(void);
 
 // Opens a file: read-only, read-write, or created read-write (failing with EEXIST if it exists)
@@ -113,22 +109,14 @@ void pal_on_fault(void (*report)(uint64_t addr, uint64_t pc, int bus));
 void pal_on_user_signal(void (*handler)(int));
 
 // Shared libraries by name, for optional features (codecs): pal_dlopen returns NULL where the
-// library is missing or the host cannot load libraries (the PS4's ELF loader); pal_dlsym returns
-// NULL for a missing symbol.
+// library is missing or the host cannot load libraries; pal_dlsym returns NULL for a missing symbol.
 void *pal_dlopen(const char *name);
 void *pal_dlsym(void *lib, const char *symbol);
 
-// Ends the process with this exit code. Where the code does not reach whoever started the program
-// (the PS4's ELF loader), the PAL first reports it on stderr.
+// Ends the process with this exit code.
 _Noreturn void pal_exit(int code);
 
-// One pointer per host thread for the core runtime's own state. The core does not use ELF TLS
-// (__thread): the PS4's ELF loader does not set it up for the payload.
-#if defined(THESEUS_PAL_ORBIS)
-void *pal_tls(void);
-void pal_set_tls(void *p);
-#else
+// One pointer per host thread for the core runtime's own state, in pal_tls_value (__thread).
 extern __thread void *pal_tls_value;
 static inline void *pal_tls(void) { return pal_tls_value; }
 static inline void pal_set_tls(void *p) { pal_tls_value = p; }
-#endif

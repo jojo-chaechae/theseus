@@ -24,15 +24,10 @@ usage:
   theseus stats   <image> [--roots <file>] [--all] [--rank]   functions, instructions, unsupported
                                                words (--rank: by how often each word occurs)
   theseus shaders <image> [-o <dir>] [--target <t>]  extract and compile shaders ahead of time
-  theseus package <elf> -o <pkg> [--work <dir>]  a PS4 program linked as an application (for
-                                               test programs; `build --target ps4-pkg` does this)
   theseus --version
 
 build options:
-  --target <name>  linux-x64 (the default); ps4: an ELF-loader payload that carries its guest
-                   image, built with the OpenOrbis toolchain (OO_PS4_TOOLCHAIN) and the runtime
-                   library tools/ps4-rtlib.sh builds; or ps4-pkg: the same as an installable
-                   fake package (-o <name>.pkg), for tools/ps4-pkg.py; or android-arm64 and
+  --target <name>  linux-x64 (the default); or android-arm64 and
                    android-x64: a static bionic executable (API 30): the runtime and the link use
                    the NDK's clang (ANDROID_NDK_HOME), the lifted code the host clang or --cc; the
                    runtime library is tools/android-rtlib.sh's (arm64 or x64); or
@@ -40,8 +35,7 @@ build options:
                    debug-signed APK (-o <name>.apk) that NativeActivity loads, for
                    tools/difftest.py --target android-x64-apk
   --miss-log <path> where the built program logs code it had to interpret (default: <exe>.misses;
-                   for ps4 and ps4-pkg, /data/theseus/<exe name>.misses on the console; for APKs,
-                   a file in the app's files directory, read back with run-as)
+                   for APKs, a file in the app's files directory, read back with run-as)
   --roots <file>   extra function starts, one hex address per line ('#' starts a comment);
                    the <exe>.misses log a built program writes is in this format
   --keys <file>    console keys for Switch titles (default: ~/.switch/prod.keys)
@@ -53,16 +47,12 @@ build options:
                    for code that does not follow the source ABI (AAPCS64)
 
 environment:
-  OO_PS4_TOOLCHAIN  the OpenOrbis PS4 toolchain, for --target ps4 and ps4-pkg
   ANDROID_NDK_HOME  the Android NDK, for the android targets
   ANDROID_HOME     the Android SDK (or ANDROID_SDK_ROOT), for the APK targets: aapt2, zipalign,
                     apksigner and android.jar; default: the SDK the NDK lives in
   THESEUS_RUNTIME   runtime source folder (default: the repository's runtime/)
   THESEUS_RTLIB     the runtime's Rust half, libtheseus_rt.a or a platform pack's
                     (libtheseus_switch1_rt.a; default: next to this executable)
-  THESEUS_PS4_FFMPEG  a VP9-only FFmpeg built for the console (tools/ps4-ffmpeg.sh), linked into
-                    ps4 builds for Switch movies; without it they stay blank
-  THESEUS_PS4_VULKAN  experimental driver and renderer built by tools/ps4-vulkan.sh for ps4-pkg
 ";
 
 fn main() -> ExitCode {
@@ -75,7 +65,6 @@ fn main() -> ExitCode {
         Some("shaders") => shaders_cmd(&args[1..]),
         Some("title") => title(&args[1..]),
         Some("dump") => dump(&args[1..]),
-        Some("package") => package(&args[1..]),
         Some("--version" | "version") => {
             println!("theseus {} (runtime ABI {})", env!("CARGO_PKG_VERSION"), llvm::ABI_VERSION);
             return ExitCode::SUCCESS;
@@ -145,40 +134,15 @@ struct Guest {
 }
 
 fn load(a: &Args) -> Result<(PathBuf, image::Image), String> {
-    let g = load_guest(a, Target::LinuxX64)?;
+    let g = load_guest(a)?;
     Ok((g.path, g.img))
 }
 
-// Installed applications can occupy the start of the guest code region. Move every
-// module together before resolving hooks, applying relocations or lifting instructions.
-const PKG_CODE_SLIDE: u64 = 0x4000_0000 - switch1::title::CODE_BASE;
-
-fn place_modules(modules: &mut [(u64, switch1::nso::Nso)], target: Target) {
-    if target == Target::Ps4Pkg {
-        for (base, _) in modules {
-            *base += PKG_CODE_SLIDE;
-        }
-    }
-}
-
-// Accept both original discovery roots and misses from the installed build.
-fn package_roots(img: &image::Image, roots: &mut [u64]) {
-    for pc in roots {
-        if !img.is_exec(*pc)
-            && let Some(at) = pc.checked_add(PKG_CODE_SLIDE)
-            && img.is_exec(at)
-        {
-            *pc = at;
-        }
-    }
-}
-
-fn load_guest(a: &Args, target: Target) -> Result<Guest, String> {
+fn load_guest(a: &Args) -> Result<Guest, String> {
     let p = a.positional.first().ok_or("no image given")?;
     let path = std::fs::canonicalize(p).map_err(|e| format!("{p}: {e}"))?;
     let (img, run, pack, config, title) = if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("nsp")) {
-        let mut t = load_switch1(a, &path)?;
-        place_modules(&mut t.modules, target);
+        let t = load_switch1(a, &path)?;
         let modules = t
             .modules
             .iter()
@@ -187,8 +151,7 @@ fn load_guest(a: &Args, target: Target) -> Result<Guest, String> {
         let config = t.platform_config().map_err(|e| e.to_string())?;
         (t.image(), Some(t.runtime_image()), "switch1", config, Some((t.program_id, modules)))
     } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("nup")) {
-        let mut t = switch2::title::open(&path).map_err(|e| e.to_string())?;
-        place_modules(&mut t.modules, target);
+        let t = switch2::title::open(&path).map_err(|e| e.to_string())?;
         let modules = t
             .modules
             .iter()
@@ -209,19 +172,6 @@ fn load_switch1(a: &Args, path: &Path) -> Result<switch1::title::Title, String> 
     let keys = switch1::keys::Keys::load(&keys_path(a)?).map_err(|e| e.to_string())?;
     let update = a.value("--update").map(PathBuf::from);
     switch1::title::open(path, update.as_deref(), &keys).map_err(|e| e.to_string())
-}
-
-/// Packs a program linked as a PS4 application, as `build --target ps4-pkg` packs its own.
-fn package(args: &[String]) -> Result<(), String> {
-    let a = Args::parse(args, &["-o", "--work"]);
-    let elf = PathBuf::from(a.positional.first().ok_or("no program given")?);
-    let out = PathBuf::from(a.value("-o").ok_or("no output given (-o <pkg>)")?);
-    let exe_name = out.file_name().map_or("".into(), |n| n.to_string_lossy().into_owned());
-    Target::Ps4Pkg.data_name(&exe_name)?;
-    let work = a.value("--work").map_or_else(|| out.with_extension("work"), PathBuf::from);
-    std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    std::fs::copy(&elf, work.join("app.elf")).map_err(|e| format!("{}: {e}", elf.display()))?;
-    ps4_package(&work, &out, &exe_name)
 }
 
 fn title(args: &[String]) -> Result<(), String> {
@@ -390,10 +340,6 @@ fn switch1_fonts(a: &Args, work: &Path) -> Result<(), String> {
 enum Target {
     /// The build host, Linux on x86-64.
     LinuxX64,
-    /// A PS4 payload for the console's ELF loader (docs/dev/ps4.md).
-    Ps4,
-    /// A PS4 fake package (fpkg): an installed application, with far more memory than a payload.
-    Ps4Pkg,
     /// An Android executable on arm64, linked statically against bionic (tools/difftest.py runs it
     /// under qemu-aarch64).
     AndroidArm64,
@@ -420,42 +366,24 @@ impl Target {
     fn of(a: &Args) -> Result<Target, String> {
         match a.value("--target").unwrap_or("linux-x64") {
             "linux-x64" => Ok(Target::LinuxX64),
-            "ps4" => Ok(Target::Ps4),
-            "ps4-pkg" => Ok(Target::Ps4Pkg),
             "android-arm64" => Ok(Target::AndroidArm64),
             "android-x64" => Ok(Target::AndroidX64),
             "android-arm64-apk" => Ok(Target::AndroidArm64Apk),
             "android-x64-apk" => Ok(Target::AndroidX64Apk),
             t => Err(format!(
-                "unknown target {t} (linux-x64, ps4, ps4-pkg, android-arm64, android-x64, android-arm64-apk \
+                "unknown target {t} (linux-x64, android-arm64, android-x64, android-arm64-apk \
                  or android-x64-apk)"
             )),
         }
     }
-    // The uploaded package occupies <name>.pkg. Share <name>/ with the payload build.
-    fn data_name(self, exe: &str) -> Result<&str, String> {
-        if self != Target::Ps4Pkg {
-            return Ok(exe);
-        }
-        match exe.strip_suffix(".pkg") {
-            None | Some("" | "." | "..") => Err("ps4-pkg output must be <name>.pkg".into()),
-            Some(name) => Ok(name),
-        }
-    }
-
     fn name(self) -> &'static str {
         match self {
             Target::LinuxX64 => "linux-x64",
-            Target::Ps4 => "ps4",
-            Target::Ps4Pkg => "ps4-pkg",
             Target::AndroidArm64 => "android-arm64",
             Target::AndroidX64 => "android-x64",
             Target::AndroidArm64Apk => "android-arm64-apk",
             Target::AndroidX64Apk => "android-x64-apk",
         }
-    }
-    fn is_ps4(self) -> bool {
-        matches!(self, Target::Ps4 | Target::Ps4Pkg)
     }
     fn is_android(self) -> bool {
         self.android_arch().is_some()
@@ -478,31 +406,6 @@ impl Target {
             _ => "x86_64",
         }
     }
-}
-
-/// The OpenOrbis PS4 toolchain: its headers and the stubs of the console's system libraries.
-fn openorbis() -> Result<PathBuf, String> {
-    let p = PathBuf::from(
-        std::env::var_os("OO_PS4_TOOLCHAIN")
-            .ok_or("--target ps4 needs OO_PS4_TOOLCHAIN set to the OpenOrbis PS4 toolchain")?,
-    );
-    if !p.join("lib/libkernel.so").is_file() {
-        return Err(format!("OO_PS4_TOOLCHAIN={}: no lib/libkernel.so there", p.display()));
-    }
-    Ok(p)
-}
-
-/// The console's FFmpeg (THESEUS_PS4_FFMPEG, made by tools/ps4-ffmpeg.sh): its install folder.
-fn ps4_ffmpeg() -> Result<Option<PathBuf>, String> {
-    let Some(p) = std::env::var_os("THESEUS_PS4_FFMPEG").map(PathBuf::from) else {
-        return Ok(None);
-    };
-    for f in ["include/libavcodec/avcodec.h", "lib/libavcodec.a", "lib/libavutil.a"] {
-        if !p.join(f).is_file() {
-            return Err(format!("THESEUS_PS4_FFMPEG={}: no {f} there (tools/ps4-ffmpeg.sh)", p.display()));
-        }
-    }
-    Ok(Some(p))
 }
 
 /// The NDK's LLVM toolchain for this host, from ANDROID_NDK_HOME.
@@ -528,14 +431,6 @@ fn cc_flags(a: &Args, t: Target) -> Result<(String, Vec<String>), String> {
             if cfg!(target_arch = "x86_64") {
                 args.extend(["-mcx16".into(), "-mfma".into()]);
             }
-        }
-        // Jaguar (btver2): AVX and CMPXCHG16B, no AVX2 or FMA. Position-independent, as the ELF loader
-        // places the program; FreeBSD's ABI, which the console's libraries follow.
-        Target::Ps4 | Target::Ps4Pkg => {
-            args.extend(
-                ["--target=x86_64-pc-freebsd12-elf", "-march=btver2", "-fPIC", "-fno-stack-protector"]
-                    .map(String::from),
-            );
         }
         // The NDK's sysroot for this API, so that the host's headers and libraries are not used. The
         // x86-64 flags are those of linux-x64: bionic has no libatomic for 16-byte compare-and-exchange.
@@ -841,8 +736,7 @@ fn shader_stamp_for(a: &Args, base: &Path, romfs_stamp: Option<&Path>) -> String
 
 fn shaders_cmd(args: &[String]) -> Result<(), String> {
     let a = Args::parse(args, &["-o", "--work", "--target", LOAD_OPTS[0], LOAD_OPTS[1]]);
-    let t = Target::of(&a)?;
-    let Guest { path, img, pack, .. } = load_guest(&a, t)?;
+    let Guest { path, img, pack, .. } = load_guest(&a)?;
     let work = a.value("--work").map_or_else(|| path.with_extension("shaders.work"), PathBuf::from);
     let out = a.value("-o").map_or_else(|| work.join("shaders"), PathBuf::from);
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -854,8 +748,7 @@ fn shaders_cmd(args: &[String]) -> Result<(), String> {
         None
     };
     let stamp = shader_stamp_for(&a, &path, romfs_bin.as_deref().map(|p| p.with_extension("bin.stamp")).as_deref());
-    aot_shaders::extract(pack, &img, romfs_bin.as_deref(), &out, &stamp)?;
-    aot_shaders::compile_target(t, &out)
+    aot_shaders::extract(pack, &img, romfs_bin.as_deref(), &out, &stamp)
 }
 
 fn runtime_dir() -> PathBuf {
@@ -867,8 +760,7 @@ fn runtime_dir() -> PathBuf {
 
 /// The runtime's Rust half, built by cargo next to the `theseus` executable: crates/rt, or a
 /// platform pack's own library that contains it, with the system libraries that library needs.
-/// For ps4, crates/rt built for the console by tools/ps4-rtlib.sh, in the same target folder; for
-/// the android targets, built for that triple by tools/android-rtlib.sh.
+/// For the android targets, built for that triple by tools/android-rtlib.sh.
 fn rtlib(pack: &str, t: Target) -> Result<(PathBuf, &'static [&'static str]), String> {
     if pack == "switch1" && t.is_android() {
         return Err("switch1 has no android build yet (its runtime needs SDL and Vulkan for that target)".into());
@@ -877,14 +769,9 @@ fn rtlib(pack: &str, t: Target) -> Result<(PathBuf, &'static [&'static str]), St
     let (name, libs): (&str, &[&str]) = match (pack, t) {
         ("switch1", Target::LinuxX64) => ("libtheseus_switch1_rt.a", &["-lSDL3"]),
         (_, Target::LinuxX64) => ("libtheseus_rt.a", &[]),
-        ("switch1", _) => ("x86_64-theseus-ps4/release/libtheseus_switch1_rt.a", &[]),
-        (_, Target::Ps4 | Target::Ps4Pkg) => ("x86_64-theseus-ps4/release/libtheseus_rt.a", &[]),
         (_, _) => (android_lib.as_deref().expect("an android target has a library"), &[]),
     };
-    let linked = std::env::var_os("THESEUS_PS4_VULKAN")
-        .filter(|_| pack == "switch1" && t == Target::Ps4Pkg)
-        .map(|dir| PathBuf::from(dir).join("libtheseus_switch1_rt.a"));
-    let p = match std::env::var_os("THESEUS_RTLIB").map(PathBuf::from).or(linked) {
+    let p = match std::env::var_os("THESEUS_RTLIB").map(PathBuf::from) {
         Some(p) => p,
         None => {
             let exe = std::env::current_exe().map_err(|e| format!("locating the theseus executable: {e}"))?;
@@ -898,59 +785,11 @@ fn rtlib(pack: &str, t: Target) -> Result<(PathBuf, &'static [&'static str]), St
     if !p.is_file() {
         let how = match t {
             Target::LinuxX64 => "build the workspace",
-            Target::Ps4 | Target::Ps4Pkg => "run tools/ps4-rtlib.sh",
             _ => "run tools/android-rtlib.sh",
         };
         return Err(format!("runtime library {} not found ({how}, or set THESEUS_RTLIB)", p.display()));
     }
     Ok((p, libs))
-}
-
-/// The ps4 link: a position-independent executable with 16 KiB segment alignment (the console's
-/// page size), whose imports the ELF loader binds by name in the console's libkernel and C library.
-/// The loader finds those by their module names, so the OpenOrbis stubs are linked under them.
-///
-/// An application (ps4-pkg) is linked as OpenOrbis links one: with its linker script and its crt1,
-/// whose `_start` calls the PAL's `__libc_start_main`, against the stubs under their own names
-/// (`create-fself` names the modules), and with `libSceNet` for the log connection and
-/// `libSceSystemService` to exit.
-fn ps4_link_args(cmd: &mut Command, t: Target, work: &Path, image: &Path) -> Result<(), String> {
-    let tc = openorbis()?;
-    let stubs = work.join("ps4-stubs");
-    if t == Target::Ps4 {
-        std::fs::create_dir_all(&stubs).map_err(|e| format!("{}: {e}", stubs.display()))?;
-        for (module, stub) in
-            [("libkernel_sys.sprx", "libkernel.so"), ("libSceLibcInternal.sprx", "libSceLibcInternal.so")]
-        {
-            let link = stubs.join(module);
-            let _ = std::fs::remove_file(&link);
-            std::os::unix::fs::symlink(tc.join("lib").join(stub), &link)
-                .map_err(|e| format!("{}: {e}", link.display()))?;
-        }
-    }
-    cmd.arg(image_asm(work, image)?).arg("-isystem").arg(tc.join("include")).arg(format!("--sysroot={}", tc.display()));
-    cmd.args(["-nostdlib", "-fuse-ld=lld", "-Wl,-pie,--no-dynamic-linker,-e,_start,--gc-sections"]);
-    if t == Target::Ps4 {
-        cmd.args(["-Wl,-z,max-page-size=0x4000,-z,separate-code"]);
-        cmd.arg("-L").arg(&stubs).args(["-l:libkernel_sys.sprx", "-l:libSceLibcInternal.sprx"]);
-    } else {
-        if let Some(dir) = std::env::var_os("THESEUS_PS4_VULKAN").map(PathBuf::from) {
-            cmd.arg(dir.join("libvulkan-ps4.a")).arg(dir.join("libopengnm.a")).arg("-lSceGnmDriver");
-        }
-        cmd.arg(format!("-Wl,--script={},--eh-frame-hdr", tc.join("link.x").display()));
-        cmd.arg(tc.join("lib/crt1.o")).arg(tc.join("lib/crtlib.o")).arg("-L").arg(tc.join("lib")).args([
-            "-lkernel",
-            "-lSceLibcInternal",
-            "-lSceNet",
-            "-lSceSystemService",
-            "-lSceVideoOut",
-            "-lScePad",
-            "-lSceAudioOut",
-            "-lSceUserService",
-        ]);
-    }
-    cmd.arg(tc.join("lib/libclang_rt.builtins-x86_64.a"));
-    Ok(())
 }
 
 /// Assembly that carries the guest image in the program (theseus_image_data, theseus_image_size): a
@@ -1002,7 +841,7 @@ fn build(args: &[String]) -> Result<(), String> {
     if a.positional.first().is_some_and(|p| Path::new(p).extension().is_some_and(|x| x.eq_ignore_ascii_case("nup"))) {
         return Err("build: Switch 2 titles have no runtime yet; `theseus title` and `theseus stats` read them".into());
     }
-    let Guest { path, img, run, pack, config, title } = load_guest(&a, t)?;
+    let Guest { path, img, run, pack, config, title } = load_guest(&a)?;
     let game = match &title {
         Some((program, modules)) => gamepack::select(&gamepack::packs_dir(), *program, modules)?,
         None => None,
@@ -1012,7 +851,6 @@ fn build(args: &[String]) -> Result<(), String> {
     }
     let out = PathBuf::from(a.value("-o").ok_or("build needs -o <exe>")?);
     let exe_name = out.file_name().map_or("".into(), |n| n.to_string_lossy().into_owned());
-    let data_name = t.data_name(&exe_name)?;
     if t.is_apk() && out.extension().is_none_or(|x| x != "apk") {
         return Err(format!("{} output must be <name>.apk", t.name()));
     }
@@ -1023,9 +861,6 @@ fn build(args: &[String]) -> Result<(), String> {
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
 
     let mut extra = roots(&a)?;
-    if t == Target::Ps4Pkg && title.is_some() {
-        package_roots(&img, &mut extra);
-    }
     if let Some(g) = &game {
         extra.extend(g.hooks.keys());
     }
@@ -1058,25 +893,18 @@ fn build(args: &[String]) -> Result<(), String> {
             let shader_stamp = shader_stamp_for(&a, &path, Some(&work.join("romfs.bin.stamp")));
             let shader_dir = work.join("shaders");
             aot_shaders::extract(pack, &img, Some(&work.join("romfs.bin")), &shader_dir, &shader_stamp)?;
-            aot_shaders::compile_target(t, &shader_dir)?;
         }
     }
     let meta = llvm::ModuleMeta {
         entry: img.entry,
         // Where the runtime looks for the files written beside the image (romfs.bin, fonts.bin,
-        // save data). The ps4 build embeds the image itself; the runner sends the rest
-        // (tools/ps4-run.py or tools/ps4-pkg.py).
-        image_path: if t.is_ps4() {
-            format!("/data/theseus/{data_name}/guest.elf")
-        } else {
-            image_path.display().to_string()
-        },
+        // save data).
+        image_path: image_path.display().to_string(),
         miss_log: match (a.value("--miss-log"), t) {
             (Some(m), _) => m.to_string(),
             // An APK's log is a file name: the app puts it in its files directory (see
             // runtime/pal/android_activity.c), and tools/difftest.py reads it from there.
             (None, _) if t.is_apk() => format!("{exe_name}.misses"),
-            (None, Target::Ps4 | Target::Ps4Pkg) => format!("/data/theseus/{exe_name}.misses"),
             (None, _) => format!("{}.misses", out_abs.display()),
         },
         sync: sync_policy(&a),
@@ -1097,21 +925,12 @@ fn build(args: &[String]) -> Result<(), String> {
     cmd.args(c_sources(&rt)?);
     match t {
         Target::LinuxX64 => cmd.arg("-DTHESEUS_PAL_POSIX").arg(rt.join("pal/posix.c")),
-        Target::Ps4 => cmd.arg("-DTHESEUS_PAL_ORBIS").arg(rt.join("pal/orbis.c")),
-        Target::Ps4Pkg => cmd.args(["-DTHESEUS_PAL_ORBIS", "-DTHESEUS_PAL_ORBIS_APP"]).arg(rt.join("pal/orbis.c")),
         Target::AndroidArm64 | Target::AndroidX64 | Target::AndroidArm64Apk | Target::AndroidX64Apk => {
             cmd.arg("-DTHESEUS_PAL_POSIX").arg(rt.join("pal/posix.c"))
         }
     };
     if t.is_apk() {
         cmd.arg(rt.join("pal/android_activity.c"));
-    }
-    if t.is_ps4() {
-        cmd.arg(rt.join("pal/orbis_media.c"));
-    }
-    let ffmpeg = if t.is_ps4() { ps4_ffmpeg()? } else { None };
-    if let Some(dir) = &ffmpeg {
-        cmd.arg("-DTHESEUS_PS4_FFMPEG").arg("-I").arg(dir.join("include"));
     }
     cmd.args(c_sources(&plat)?);
     let settings = work.join("game_settings.c");
@@ -1122,9 +941,6 @@ fn build(args: &[String]) -> Result<(), String> {
         // A game pack's C sees its source platform pack's runtime headers.
         cmd.arg("-I").arg(&plat).args(g.sources()?);
     }
-    if let Some(dir) = &ffmpeg {
-        cmd.arg(dir.join("lib/libavcodec.a")).arg(dir.join("lib/libavutil.a"));
-    }
     let (lib, libs) = rtlib(pack, t)?;
     cmd.arg(lib).args(libs);
     match t {
@@ -1133,7 +949,6 @@ fn build(args: &[String]) -> Result<(), String> {
         Target::LinuxX64 => {
             cmd.args(["-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl"]);
         }
-        Target::Ps4 | Target::Ps4Pkg => ps4_link_args(&mut cmd, t, &work, &image_path)?,
         // Static, so that the executable runs without bionic's dynamic linker, which a device
         // would not have for it. 16 KiB segments run on 4 KiB and 16 KiB page kernels alike.
         Target::AndroidArm64 | Target::AndroidX64 => {
@@ -1146,10 +961,7 @@ fn build(args: &[String]) -> Result<(), String> {
             cmd.args(["-shared", "-Wl,-z,max-page-size=16384", "-lm", "-llog"]);
         }
     }
-    // A ps4 payload goes over the network and into the console through the loader's debugger
-    // interface, both slow: it is sent without debug information, which stays in the work folder.
     let linked = match t {
-        Target::Ps4 | Target::Ps4Pkg => work.join("payload.debug.elf"),
         Target::AndroidArm64Apk | Target::AndroidX64Apk => {
             let _ = std::fs::remove_dir_all(apk_root(&work));
             let so = apk_root(&work).join("lib").join(t.apk_abi()).join("libtheseus.so");
@@ -1163,21 +975,6 @@ fn build(args: &[String]) -> Result<(), String> {
     let st = cmd.status().map_err(|e| format!("running the compiler: {e}"))?;
     if !st.success() {
         return Err(format!("compiler failed ({st})"));
-    }
-    if t.is_ps4() {
-        let stripped = if t == Target::Ps4 { out.clone() } else { work.join("app.elf") };
-        let st = Command::new("llvm-objcopy")
-            .arg("--strip-debug")
-            .arg(&linked)
-            .arg(&stripped)
-            .status()
-            .map_err(|e| format!("running llvm-objcopy: {e}"))?;
-        if !st.success() {
-            return Err(format!("llvm-objcopy failed ({st})"));
-        }
-    }
-    if t == Target::Ps4Pkg {
-        ps4_package(&work, &out, &exe_name)?;
     }
     if t.is_apk() {
         android_package(&work, &out, t)?;
@@ -1201,87 +998,6 @@ fn run_quiet(cmd: &mut Command) -> Result<(), String> {
     if !out.status.success() {
         return Err(format!("{name} failed ({})\n{}", out.status, String::from_utf8_lossy(&out.stderr)));
     }
-    Ok(())
-}
-
-/// The title ID and content ID of a ps4-pkg build: THES and five digits from the program's name,
-/// and a label of its first 16 letters and digits, so that different programs install side by side.
-fn ps4_ids(exe_name: &str) -> (String, String) {
-    let hash = exe_name.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-    let title = format!("THES{:05}", hash % 100000);
-    let mut label: String =
-        exe_name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).take(16).collect();
-    while label.len() < 16 {
-        label.push('0');
-    }
-    (title.clone(), format!("IV0000-{title}_00-{label}"))
-}
-
-/// Packs `<work>/app.elf` as an fpkg at `out`, with OpenOrbis's tools: the program signed as a
-/// fake SELF (eboot.bin), param.sfo, and the files every OpenOrbis package carries, taken from its
-/// hello_world sample (the license notice, icon, and the libc and Fios2 modules).
-fn ps4_package(work: &Path, out: &Path, exe_name: &str) -> Result<(), String> {
-    let tc = openorbis()?;
-    let bin = tc.join("bin/linux");
-    let dir = work.join("pkg");
-    let _ = std::fs::remove_dir_all(&dir);
-    for d in ["sce_sys/about", "sce_module"] {
-        std::fs::create_dir_all(dir.join(d)).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    let sample = tc.join("samples/hello_world");
-    let files = ["sce_sys/about/right.sprx", "sce_sys/icon0.png", "sce_module/libc.prx", "sce_module/libSceFios2.prx"];
-    for f in files {
-        std::fs::copy(sample.join(f), dir.join(f)).map_err(|e| format!("{}: {e}", sample.join(f).display()))?;
-    }
-    run_tool(
-        Command::new(bin.join("create-fself"))
-            .arg(format!("-in={}", work.join("app.elf").display()))
-            .arg(format!("-out={}", work.join("app.oelf").display()))
-            .arg("--eboot")
-            .arg(dir.join("eboot.bin"))
-            .arg("--paid")
-            .arg("0x3800000000000011"),
-    )?;
-    let (title_id, content_id) = ps4_ids(exe_name);
-    let sfo = "sce_sys/param.sfo";
-    let pkgtool = bin.join("PkgTool.Core");
-    run_tool(Command::new(&pkgtool).current_dir(&dir).args(["sfo_new", sfo]))?;
-    for (key, ty, max, value) in [
-        ("APP_TYPE", "Integer", "4", "1"),
-        ("APP_VER", "Utf8", "8", "01.00"),
-        ("ATTRIBUTE", "Integer", "4", "0"),
-        ("CATEGORY", "Utf8", "4", "gd"),
-        ("CONTENT_ID", "Utf8", "48", &content_id),
-        ("DOWNLOAD_DATA_SIZE", "Integer", "4", "0"),
-        ("SYSTEM_VER", "Integer", "4", "0"),
-        ("TITLE", "Utf8", "128", exe_name),
-        ("TITLE_ID", "Utf8", "12", &title_id),
-        ("VERSION", "Utf8", "8", "01.00"),
-    ] {
-        run_tool(Command::new(&pkgtool).current_dir(&dir).args([
-            "sfo_setentry",
-            sfo,
-            key,
-            "--type",
-            ty,
-            "--maxsize",
-            max,
-            "--value",
-            value,
-        ]))?;
-    }
-    let listed = ["eboot.bin", sfo].into_iter().chain(files).collect::<Vec<_>>().join(" ");
-    run_tool(Command::new(bin.join("create-gp4")).current_dir(&dir).args([
-        "-out",
-        "pkg.gp4",
-        &format!("--content-id={content_id}"),
-        "--files",
-        &listed,
-    ]))?;
-    run_tool(Command::new(&pkgtool).current_dir(&dir).args(["pkg_build", "pkg.gp4", "."]))?;
-    let built = dir.join(format!("{content_id}.pkg"));
-    std::fs::rename(&built, out).map_err(|e| format!("{} to {}: {e}", built.display(), out.display()))?;
-    eprintln!("theseus: {} is title {title_id}", out.display());
     Ok(())
 }
 
@@ -1441,40 +1157,6 @@ fn android_manifest() -> String {
 </manifest>
 "#
     )
-}
-
-#[test]
-fn package_and_payload_share_data_directory() {
-    assert_eq!(Target::Ps4Pkg.data_name("test.v1.pkg").unwrap(), Target::Ps4.data_name("test.v1").unwrap());
-    assert_eq!(Target::Ps4.data_name("test.pkg").unwrap(), "test.pkg");
-    for bad in ["test", ".pkg", "..pkg", "...pkg"] {
-        assert!(Target::Ps4Pkg.data_name(bad).is_err());
-    }
-}
-
-#[test]
-fn package_moves_modules_and_original_roots_together() {
-    use switch1::title::{CODE_BASE, Title};
-    let module = |name: &str| switch1::nso::Nso {
-        name: name.into(),
-        build_id: [0; 32],
-        segments: [(0, vec![0; 16]), (0x1000, vec![0; 8]), (0x2000, vec![0; 8])],
-        bss_size: 0,
-    };
-    let mut title = Title {
-        program_id: 0,
-        npdm: vec![],
-        modules: vec![(CODE_BASE, module("rtld")), (CODE_BASE + 0x3000, module("main"))],
-    };
-    place_modules(&mut title.modules, Target::Ps4);
-    assert_eq!(title.image().entry, CODE_BASE);
-    place_modules(&mut title.modules, Target::Ps4Pkg);
-    let img = title.image();
-    assert_eq!(img.entry, 0x4000_0000);
-    assert_eq!(title.runtime_image().entry, img.entry);
-    let mut roots = [CODE_BASE + 0x3004, img.entry + 8, CODE_BASE + 0x1000, u64::MAX];
-    package_roots(&img, &mut roots);
-    assert_eq!(roots, [img.entry + 0x3004, img.entry + 8, CODE_BASE + 0x1000, u64::MAX]);
 }
 
 #[cfg(test)]

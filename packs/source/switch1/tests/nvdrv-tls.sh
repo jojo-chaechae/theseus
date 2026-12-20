@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The ioctl scratch buffer used to add 64 KiB of static TLS to every thread.
-# Keep the driver's TLS within one 16 KiB host page (docs/dev/ps4.md).
+# Keep the driver's TLS within one 16 KiB host page.
 set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 obj=$(mktemp)

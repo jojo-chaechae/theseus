@@ -15,7 +15,7 @@ cargo fmt --all --check
 
 step "clippy"
 cargo clippy --release --all-targets --quiet -- -D warnings
-# The switch1 runtime without SDL and Vulkan, as for ps4.
+# The switch1 runtime without SDL and Vulkan (the portable presenter).
 cargo clippy --release --quiet -p theseus-switch1-rt --no-default-features -- -D warnings
 
 # The linked Vulkan renderer uses platform devices without SDL.
@@ -33,30 +33,9 @@ clang -O2 -ffunction-sections -fdata-sections -Iruntime/include -DTHESEUS_PAL_PO
 target/runtime-tests/lookup
 
 step "Video frame queue"
-mkdir -p target/ps4-tools
-clang -O2 -ffunction-sections -fdata-sections -Iruntime/include tools/test_video_queue.c -Wl,--gc-sections -o target/ps4-tools/test-video-queue
-target/ps4-tools/test-video-queue
-
-step "PS4 application heap"
-# Keep the PAL libc replacements local to the test object.
-mkdir -p target/ps4-tools
-clang -O2 -ffreestanding -ffunction-sections -Iruntime/include -c tools/ps4/test_heap.c -o target/ps4-tools/test-heap.o
-llvm-objcopy --keep-global-symbol=main target/ps4-tools/test-heap.o
-clang -Wl,--gc-sections target/ps4-tools/test-heap.o -o target/ps4-tools/test-heap
-target/ps4-tools/test-heap
-
-step "Stereo mixer"
-clang -O2 -Wall -Wextra -Werror tools/ps4/test_pcm.c -o target/ps4-tools/test-pcm
-
-step "Fused multiply-add without FMA"
-clang -O2 -mfma -Wall -Wextra -Werror tools/ps4/test_fmaf.c -lm -o target/ps4-tools/test-fmaf
-target/ps4-tools/test-fmaf
-target/ps4-tools/test-pcm
-
-step "PS4 runner tests"
-python3 -B tools/test_ps4_data.py
-python3 -B tools/test_ps4_shaders.py
-python3 -B tools/test_ps4_pkg.py
+mkdir -p target/test-tools
+clang -O2 -ffunction-sections -fdata-sections -Iruntime/include tools/test_video_queue.c -Wl,--gc-sections -o target/test-tools/test-video-queue
+target/test-tools/test-video-queue
 
 step "NVN adapter tests"
 packs/source/switch1/tests/nvn.sh

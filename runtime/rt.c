@@ -27,8 +27,8 @@ extern const uint64_t theseus_entry;
 extern const char theseus_image_path[];
 extern const uint32_t theseus_abi_version;
 extern const char theseus_miss_log[];
-// A build that carries the guest image in the program defines these (ps4 payloads, which run
-// without the build's files).
+// A build that carries the guest image in the program defines these (which run without the
+// build's files).
 extern const uint8_t theseus_image_data[] __attribute__((weak));
 extern const uint64_t theseus_image_size __attribute__((weak));
 
@@ -191,7 +191,7 @@ void rt_svc(ThCtx *c, uint32_t imm, uint64_t pc) {
 
 // The host FP mode for a guest FPCR: the GIR mode (round to nearest even, exceptions masked), with
 // FTZ and DAZ for FZ. Set in full when a guest thread starts: a host's initial mode need not be
-// the GIR one (on the PS4 it is not).
+// the GIR one (on some hosts it is not).
 static void host_fp_mode(uint32_t fpcr) {
 #if defined(__x86_64__)
     _mm_setcsr(0x1f80u | (fpcr >> 24 & 1 ? 0x8040u : 0u));

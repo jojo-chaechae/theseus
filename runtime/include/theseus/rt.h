@@ -61,7 +61,7 @@ void rt_replace(uint64_t addr, ThGuestFn fn);
 ThGuestFn rt_lookup_guest(ThCtx *c, uint64_t addr);
 _Noreturn void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 // Writes to stderr, as fprintf(stderr, ...) would, through write(2): the C library's stdio
-// streams are not the same object on every host (the PS4's libc has its own).
+// streams are not the same object on every host.
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 // Runs f once, however many threads call this with the same state (zero to begin with), as

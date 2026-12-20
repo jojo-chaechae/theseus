@@ -6,9 +6,6 @@
 int pal_media_available(void);
 int pal_video_present(const uint8_t *rgba, uint32_t width, uint32_t height, uint32_t pitch);
 
-// The GPU's mode, which compiled shaders must match: 1 on a PS4 Pro in its Pro mode, else 0.
-int pal_gpu_neo(void);
-
 // Read from a single sampling thread. Bits 0..15 in order: east, south, north, west,
 // stick clicks L/R, shoulders L/R, triggers L/R, start, back, left, up, right, down.
 // Axes LX, LY, RX, RY are signed, up positive, with full deflection at +/-32767.

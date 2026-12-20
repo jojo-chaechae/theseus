@@ -210,7 +210,7 @@ int gpu_copy_normal(void *dst, uint64_t addr, uint64_t size) {
 }
 
 // ---- host pages --------------------------------------------------------------------------
-// Horizon maps in 4 KiB pages; a host page can be larger (16 KiB on the PS4 and Apple arm64) and
+// Horizon maps in 4 KiB pages; a host page can be larger (16 KiB on Apple arm64) and
 // then backs several guest pages. Per host page of the address space, host_pages holds how many
 // guest pages it backs (HP_COUNT) and whether it is mapped (HP_MAPPED; mapped while it backs
 // none: what an unmap left to the GPU, or the rest of an image segment's last page), or HP_SHARED

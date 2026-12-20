@@ -1,8 +1,8 @@
 //! Programs compiled ahead of time for the target GPU, with configurable miss fallback.
 //!
 //! Offline extraction (`theseus shaders` / `theseus build`) populates `<shaders>/spv/<hash>.<stage>.spv`
-//! and target compilers (e.g. `tools/ps4_shaders.py` / `opengnm-psbc`) compile them into
-//! `<shaders>/<mode>/<hash>.<stage>.sb`. `THESEUS_SHADER_FALLBACK` selects runtime behavior on a
+//! and target compilers compile them into `<shaders>/<mode>/<hash>.<stage>.sb`.
+//! `THESEUS_SHADER_FALLBACK` selects runtime behavior on a
 //! cache miss (`compile`, `miss`, or `strict`).
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
@@ -50,8 +50,6 @@ pub struct Cache {
 
 unsafe extern "C" {
     fn beside_image(out: *mut c_char, size: usize, name: *const c_char);
-    #[cfg(not(feature = "host"))]
-    fn pal_gpu_neo() -> i32;
 }
 
 /// The name the compiler gives the stage.
@@ -158,14 +156,13 @@ impl Cache {
             self.binaries.insert(key, binary);
         }
         let data = self.binaries[&key].as_ref()?;
-        // opengnm-psbc puts GnmShaderFileHeader after a 36-byte container header.
+        // The target compiler puts its shader header after a 36-byte container header.
         let kind = match stage {
             Stage::Vertex => 1,
             Stage::Fragment => 2,
             Stage::Compute => 4,
         };
-        // SAFETY: the process GPU mode is fixed at launch.
-        let mode = if unsafe { pal_gpu_neo() } != 0 { 2 } else { 1 };
+        let mode = 1;
         if data.len() < 56
             || !data.len().is_multiple_of(4)
             || &data[36..40] != b"Shdr"
@@ -181,8 +178,7 @@ impl Cache {
     /// The binary for SPIR-V `hash` from the cache; without one, handle per [`FallbackPolicy`].
     #[cfg(not(feature = "host"))]
     fn load(&mut self, hash: u64, name: &str, spirv: &[u32]) -> Option<Arc<[u8]>> {
-        // SAFETY: no arguments.
-        let mode = if unsafe { pal_gpu_neo() } != 0 { "neo" } else { "base" };
+        let mode = "base";
         let dir = self.dir().join(mode);
         if let Ok(b) = std::fs::read(dir.join(format!("{hash:016x}.{name}.sb"))) {
             if self.binaries.values().all(Option::is_none) {
